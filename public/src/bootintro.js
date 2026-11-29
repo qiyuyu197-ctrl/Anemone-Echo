@@ -3,7 +3,7 @@
  *
  * Stage 1 — a six-second cut of the game's own opening movie (muted) covers
  * the load. Stage 2 — the MementoMori title screen: the flower-field loop,
- * the official watercolour wordmark and "-点击开始-". The title screen waits
+ * the official watercolour wordmark and "点击开始". The title screen waits
  * for the tap, then leaves through a ripple, a light sweep, gold motes and a
  * paper bloom into the theatre.
  *
