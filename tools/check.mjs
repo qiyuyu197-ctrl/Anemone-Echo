@@ -107,10 +107,16 @@ async function main() {
     return '154 阿尔托莉亚 · 155 亚历珊卓 · 156 埃尔芙琳黛 · 157 拉米斯';
   });
   await expect('MementoMori UI icon pack', async () => {
-    for (const name of ['icon_home_on.png', 'icon_characters_on.png', 'icon_music.png', 'art_projector.png', 'music_play.png', 'paper_game.png']) {
+    for (const name of ['icon_home_on.png', 'icon_characters_on.png', 'icon_music.png', 'art_projector.png', 'music_play.png', 'paper_game.png', 'memento_logo_cn.png']) {
       if (!await exists(path.join(PUBLIC, 'assets/gameui', name))) throw new Error(name);
     }
-    return 'original game icons + paper texture';
+    return 'original game icons + paper texture + Chinese wordmark';
+  });
+  await expect('cinematic title assets', async () => {
+    for (const name of ['opening-clip.mp4', 'opening-poster.jpg', 'theme.m4a', 'title-poster.jpg', 'title-loop.mp4']) {
+      if (!await exists(path.join(PUBLIC, 'assets/memento/title', name))) throw new Error(name);
+    }
+    return 'opening film + title loop + theme audio';
   });
   await expect('138 lament poems', async () => {
     for (const language of ['ja', 'en']) {

@@ -9,7 +9,10 @@ import {
 } from './lyrics.js';
 import { MemoryTheater } from './memory.js';
 import { StageFx } from './stagefx.js';
+import { bootIntro } from './bootintro.js';
 
+// The title card starts painting immediately, before the library loads.
+bootIntro.init();
 await restoreDesktopPreferences();
 
 const PAGE_META = {
@@ -392,7 +395,8 @@ function renderTheatreMeta(character) {
   const artNode = $('#theatreArt');
   if (artNode) artNode.alt = '';
   if (frame) frame.dataset.tone = String((character.number % 5) + 1);
-  $('#theatreName').textContent = character.name || '';
+  const nameNode = $('#theatreName');
+  if (nameNode) nameNode.textContent = character.name || '';
   const captionAvatar = $('#captionAvatar');
   if (captionAvatar) {
     captionAvatar.src = thumbOf(character);
@@ -2045,6 +2049,7 @@ async function boot() {
   bootLog('正在铺开纸页与金箔…', 34);
   state.boot = bootstrap;
   $('#appVersion').textContent = `Anemone Echo ${bootstrap.app.version}`;
+  bootIntro.setVersion(bootstrap.app.version);
   state.audit = bootstrap.audit || null;
   state.assetAudit = bootstrap.audit || null;
   lyricBook = new LyricBook(bootstrap);
@@ -2151,10 +2156,7 @@ async function boot() {
     try { playPetSong(JSON.parse(event.newValue)); } catch { /* invalid storage event */ }
   });
   bootLog('一切就绪', 100);
-  setTimeout(() => {
-    $('#boot')?.classList.add('is-done');
-    setTimeout(() => { const bootNode = $('#boot'); if (bootNode) bootNode.hidden = true; }, 900);
-  }, 520);
+  bootIntro.done();
 }
 
 // Small, read-only diagnostics surface for local QA / CDP checks.

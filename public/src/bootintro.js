@@ -1,0 +1,334 @@
+/**
+ * Opening sequence · Anemone Echo
+ *
+ * Stage 1 — a six-second cut of the game's own opening movie (muted) covers
+ * the load. Stage 2 — the MementoMori title screen: the flower-field loop,
+ * the official watercolour wordmark and "-点击开始-". The title screen waits
+ * for the tap, then leaves through a ripple, a light sweep, gold motes and a
+ * paper bloom into the theatre.
+ *
+ * Loading text/progress stay owned by app.js (#bootLog / #bootLine); this
+ * module builds the dust, petals and motes and drives the hand-over.
+ */
+
+/** Gap between the tap and the paper bloom starting to open. */
+const LEAVE_DELAY_MS = 240;
+/** From the tap to the boot being removed. Keep the paper flash brief. */
+const OUTRO_MS = 1500;
+/** Hard stop if the opening clip never ends. */
+const INTRO_MAX_MS = 8000;
+/** If autoplay is refused, do not hold the viewer on a still frame. */
+const INTRO_START_CHECK_MS = 1500;
+/** Start dissolving into the title before the clip's last beat (seconds). */
+const INTRO_CROSSFADE_AT = 5.15;
+
+const REDUCED_MOTION = (() => {
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  } catch {
+    return false;
+  }
+})();
+
+/** Tiny deterministic PRNG so dust and petals settle the same way each run. */
+function mulberry32(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function make(tag, className) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  return node;
+}
+
+function buildDust(host, rnd) {
+  if (!host) return;
+  const fragment = document.createDocumentFragment();
+  for (let i = 0; i < 36; i += 1) {
+    const speck = make('i');
+    const size = 0.8 + rnd() * 1.8;
+    speck.style.cssText = [
+      `left:${(4 + rnd() * 92).toFixed(2)}%`,
+      `top:${(4 + rnd() * 56).toFixed(2)}%`,
+      `width:${size.toFixed(2)}px`,
+      `height:${size.toFixed(2)}px`,
+      `--tw:${(3 + rnd() * 4.5).toFixed(1)}s`,
+      `--td:${(-rnd() * 6).toFixed(1)}s`,
+    ].join(';');
+    fragment.append(speck);
+  }
+  host.append(fragment);
+}
+
+function buildPetals(host, rnd) {
+  if (!host) return;
+  const fragment = document.createDocumentFragment();
+  for (let i = 0; i < 16; i += 1) {
+    const petal = make('i', 'boot__petal');
+    const size = 7 + rnd() * 13;
+    petal.style.cssText = [
+      `--x:${(-2 + rnd() * 104).toFixed(2)}%`,
+      `--w:${size.toFixed(1)}px`,
+      `--h:${(size * (0.6 + rnd() * 0.5)).toFixed(1)}px`,
+      `--o:${(0.32 + rnd() * 0.36).toFixed(2)}`,
+      `--blur:${(rnd() * 1.6).toFixed(2)}px`,
+      `--dur:${(20 + rnd() * 20).toFixed(1)}s`,
+      `--delay:${(-rnd() * 30).toFixed(1)}s`,
+      `--sway:${(-8 + rnd() * 16).toFixed(1)}vw`,
+      `--dx:${(-12 + rnd() * 24).toFixed(1)}vw`,
+      `--rot:${(rnd() * 360).toFixed(0)}deg`,
+    ].join(';');
+    fragment.append(petal);
+  }
+  host.append(fragment);
+}
+
+/** Gold dust tearing off the page when the theatre opens. */
+function buildMotes(host) {
+  if (!host) return;
+  host.replaceChildren();
+  const rnd = mulberry32(0x51f2c3a7);
+  const inks = ['#f6e6c6', '#e8c98f', '#fff8ea', '#d9a6a6', '#c9a86b'];
+  const fragment = document.createDocumentFragment();
+  for (let i = 0; i < 34; i += 1) {
+    const mote = make('i', 'boot__mote');
+    const size = 4 + rnd() * 6;
+    mote.style.cssText = [
+      `--x:${(16 + rnd() * 68).toFixed(2)}%`,
+      `--y:${(56 + rnd() * 36).toFixed(2)}%`,
+      `--s:${size.toFixed(1)}px`,
+      `--dx:${(-16 + rnd() * 32).toFixed(1)}vw`,
+      `--dy:${(-40 - rnd() * 36).toFixed(1)}vh`,
+      `--dur:${(1.3 + rnd() * 0.9).toFixed(2)}s`,
+      `--delay:${(rnd() * 0.25).toFixed(2)}s`,
+      `--c:${inks[Math.floor(rnd() * inks.length)]}`,
+    ].join(';');
+    fragment.append(mote);
+  }
+  host.append(fragment);
+}
+
+export const bootIntro = {
+  ready: false,
+  loaded: false,
+  titleShown: false,
+  finished: false,
+  startedAt: 0,
+  introTimer: 0,
+  hiddenTimer: 0,
+  themeFadeToken: 0,
+
+  init() {
+    if (this.ready) return;
+    const boot = document.getElementById('boot');
+    if (!boot) return;
+    this.ready = true;
+    this.boot = boot;
+    this.startedAt = performance.now();
+
+    const rnd = mulberry32(0x2f6e1b93);
+    buildDust(document.getElementById('bootDust'), rnd);
+    if (!REDUCED_MOTION) buildPetals(document.getElementById('bootPetals'), rnd);
+
+    this.intro = document.getElementById('bootIntro');
+    this.introFilm = document.getElementById('bootIntroFilm');
+    this.titleFilm = document.getElementById('bootFilm');
+    this.theme = document.getElementById('bootTheme');
+    this.prompt = document.getElementById('bootPrompt');
+    if (this.titleFilm) {
+      this.titleFilm.addEventListener('playing', () => this.boot?.classList.add('is-playing'), { once: true });
+    }
+
+    this.onPointer = (event) => this.handleTap(event);
+    this.onClick = (event) => this.handleTap(event);
+    this.onKey = (event) => {
+      if (event.key !== 'Escape' && event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      this.handleTap(event);
+    };
+    boot.addEventListener('pointerdown', this.onPointer, { passive: true });
+    boot.addEventListener('click', this.onClick);
+    window.addEventListener('keydown', this.onKey, true);
+
+    this.startTheme();
+
+    if (REDUCED_MOTION) {
+      this.showTitle({ instant: true });
+      return;
+    }
+
+    const intro = this.introFilm;
+    if (!intro) {
+      this.showTitle();
+      return;
+    }
+    intro.addEventListener('playing', () => this.intro?.classList.add('is-playing'), { once: true });
+    intro.addEventListener('ended', () => this.showTitle());
+    intro.addEventListener('error', () => this.showTitle());
+    intro.addEventListener('timeupdate', () => {
+      if (intro.currentTime >= INTRO_CROSSFADE_AT) this.showTitle();
+    });
+    const attempt = intro.play();
+    if (attempt?.catch) attempt.catch(() => { /* poster stays */ });
+    this.introTimer = setTimeout(() => this.showTitle(), INTRO_MAX_MS);
+    setTimeout(() => {
+      if (!this.titleShown && this.introFilm && this.introFilm.paused) this.showTitle();
+    }, INTRO_START_CHECK_MS);
+  },
+
+  /** Swap the opening clip for the title screen. */
+  showTitle({ instant = false } = {}) {
+    if (this.titleShown || this.finished) return;
+    this.titleShown = true;
+    clearTimeout(this.introTimer);
+    this.boot?.classList.add('is-title');
+    this.intro?.classList.add('is-gone');
+    if (instant) {
+      if (this.intro) this.intro.hidden = true;
+      try { this.introFilm?.pause(); } catch { /* not started */ }
+    } else {
+      setTimeout(() => {
+        try { this.introFilm?.pause(); } catch { /* not started */ }
+        if (this.intro) this.intro.hidden = true;
+      }, 1150);
+    }
+    if (!REDUCED_MOTION && this.titleFilm) {
+      const attempt = this.titleFilm.play();
+      if (attempt?.catch) attempt.catch(() => { /* poster stays */ });
+    }
+    if (this.loaded) this.markReady();
+  },
+
+  markReady() {
+    if (!this.boot || this.boot.classList.contains('is-ready')) return;
+    this.boot?.classList.add('is-ready');
+    this.boot?.setAttribute('aria-busy', 'false');
+    this.boot?.removeAttribute('aria-hidden');
+    if (this.prompt) this.prompt.disabled = false;
+    requestAnimationFrame(() => this.prompt?.focus({ preventScroll: true }));
+  },
+
+  /** Called by app.js once the library and the first model are ready. */
+  done() {
+    if (this.loaded || this.finished) return;
+    this.loaded = true;
+    if (this.titleShown) this.markReady();
+  },
+
+  handleTap(event) {
+    if (this.finished) return;
+    if (!this.titleShown) {
+      // The opening clip is skippable; the title screen still waits for its tap.
+      this.boot?.classList.add('is-settled');
+      if (this.theme?.paused) this.startTheme();
+      this.showTitle();
+      return;
+    }
+    if (this.loaded) this.finish(event);
+  },
+
+  /** app.js hands over the real build number once the bootstrap lands. */
+  setVersion(version) {
+    const node = document.getElementById('bootVersion');
+    if (node && version) node.textContent = `Ver.${version}`;
+  },
+
+  /** The game's opening theme, faded in under the clip and title screen. */
+  startTheme() {
+    const audio = this.theme;
+    if (!audio || this.finished) return;
+    try { audio.volume = 0; } catch { /* ignore */ }
+    const attempt = audio.play();
+    if (attempt?.catch) attempt.catch(() => { this.themeBlocked = true; });
+    this.fadeTheme(0.42, 1800);
+  },
+
+  fadeTheme(target, ms, onDone) {
+    const audio = this.theme;
+    if (!audio) return;
+    this.themeFadeToken += 1;
+    const token = this.themeFadeToken;
+    const from = audio.volume;
+    const started = performance.now();
+    const step = () => {
+      if (token !== this.themeFadeToken) return;
+      const k = Math.min(1, (performance.now() - started) / Math.max(1, ms));
+      try {
+        audio.volume = Math.max(0, Math.min(1, from + (target - from) * k));
+      } catch { /* ignore */ }
+      if (k < 1) requestAnimationFrame(step);
+      else if (typeof onDone === 'function') onDone();
+    };
+    requestAnimationFrame(step);
+  },
+
+  finish(event) {
+    if (this.finished) return;
+    this.finished = true;
+    clearTimeout(this.introTimer);
+    if (this.onPointer) this.boot?.removeEventListener('pointerdown', this.onPointer);
+    if (this.onClick) this.boot?.removeEventListener('click', this.onClick);
+    if (this.onKey) window.removeEventListener('keydown', this.onKey, true);
+
+    const boot = this.boot;
+    if (!boot) return;
+    if (this.prompt) {
+      this.prompt.disabled = true;
+      if (document.activeElement === this.prompt) this.prompt.blur();
+    }
+    boot.setAttribute('aria-hidden', 'true');
+    boot.setAttribute('aria-busy', 'false');
+    const width = Math.max(1, window.innerWidth);
+    const height = Math.max(1, window.innerHeight);
+    const hasPoint = Number.isFinite(event?.clientX) && Number.isFinite(event?.clientY);
+    const x = hasPoint ? event.clientX : width * 0.5;
+    const y = hasPoint ? event.clientY : height * 0.82;
+    const px = `${(Math.min(Math.max(x, 0), width) / width * 100).toFixed(2)}%`;
+    const py = `${(Math.min(Math.max(y, 0), height) / height * 100).toFixed(2)}%`;
+    boot.style.setProperty('--wx', px);
+    boot.style.setProperty('--wy', py);
+
+    const ripple = document.getElementById('bootRipple');
+    if (ripple) {
+      ripple.style.left = px;
+      ripple.style.top = py;
+      ripple.hidden = false;
+    }
+    buildMotes(document.getElementById('bootMotes'));
+    boot.classList.add('is-leaving');
+    this.fadeTheme(0, 1200, () => {
+      try { this.theme?.pause(); } catch { /* ignore */ }
+    });
+
+    setTimeout(() => {
+      boot.classList.add('is-done');
+    }, LEAVE_DELAY_MS);
+
+    const app = document.getElementById('app');
+    setTimeout(() => {
+      if (!app) return;
+      app.classList.add('is-arriving');
+      setTimeout(() => app.classList.remove('is-arriving'), 1400);
+    }, REDUCED_MOTION ? 0 : 420);
+
+    this.hiddenTimer = setTimeout(() => {
+      try { this.introFilm?.pause(); } catch { /* ignore */ }
+      try { this.titleFilm?.pause(); } catch { /* ignore */ }
+      boot.hidden = true;
+      this.boot?.classList.remove('is-leaving');
+      document.getElementById('bootMotes')?.replaceChildren();
+      // The theatre was inert while the title screen owned the tab order.
+      if (app) app.inert = false;
+      const brand = document.querySelector('.topbar .brand');
+      const handoff = brand && brand.getClientRects().length ? brand : document.getElementById('main');
+      handoff?.focus({ preventScroll: true });
+    }, REDUCED_MOTION ? 480 : OUTRO_MS);
+  },
+};

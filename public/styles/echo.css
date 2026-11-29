@@ -251,10 +251,13 @@
 /* The game art is a white speech bubble drawn on white paper; deepen its
    ink so the note still reads at seal size. */
 .stage__monologue img {
-  width: 26px;
-  height: 26px;
-  opacity: .96;
-  filter: contrast(1.9) brightness(.62) sepia(.25) drop-shadow(0 1px 0 rgba(255, 255, 255, .7));
+  width: 27px;
+  height: 27px;
+  opacity: .94;
+  /* Multiply drops the white speech bubble into the cream seal and keeps
+     only the ink note, so the mark reads as a seal rather than a coin. */
+  mix-blend-mode: multiply;
+  filter: contrast(1.3) brightness(.86) sepia(.3) saturate(1.35);
 }
 .stage__monologue:hover { box-shadow: 0 12px 28px rgba(54, 34, 22, .26), inset 0 0 0 3px rgba(255, 255, 255, .6); }
 
@@ -1103,5 +1106,71 @@
   .stage__identity, .stage__profile span, .playerbar, .player-dock__cover,
   .song-card, .archive-card__art, .song-card__beat i { transition: none; }
   .lyric-card__disc.is-spinning, .song-card__beat i { animation: none; }
+}
+
+/* ---- stage: frameless controls and floating lyrics -----------------------
+   The home page keeps only the illustrations and the type: no card frames on
+   the top-right controls, no paper veil or active-line rule behind the
+   lyrics. The stray 1px white edge above the lyrics was the inherited
+   height:1px from the old scroll's gold rule, so the veil is removed whole. */
+
+.app[data-current-route="stage"] :is(.top-status, .top-icon) {
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+.app[data-current-route="stage"] .top-status { padding: 0 4px; }
+.app[data-current-route="stage"] :is(.top-status, .top-icon):hover {
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--echo-wine);
+}
+.app[data-current-route="stage"] .top-icon:hover img {
+  opacity: .95;
+  filter: grayscale(.15) brightness(.42) sepia(.3);
+}
+.app[data-current-route="stage"] .window-controls {
+  border-left: 0;
+  margin-left: 0;
+  padding-left: 0;
+}
+.app[data-current-route="stage"] .window-control {
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+.app[data-current-route="stage"] .window-control:hover {
+  background: none;
+  color: var(--echo-wine);
+  box-shadow: none;
+}
+.app[data-current-route="stage"] .stage__tools button {
+  border: 0;
+  background: none;
+  box-shadow: none;
+  padding: 0 6px;
+}
+.app[data-current-route="stage"] .stage__tools button:hover,
+.app[data-current-route="stage"] .stage__tools button[aria-pressed="true"] {
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--echo-wine);
+}
+.app[data-current-route="stage"] .stage__tools button[aria-pressed="true"] img {
+  filter: brightness(.4) sepia(.4) saturate(1.5);
+}
+.app[data-current-route="stage"] .stage-lyrics::before { content: none; }
+.app[data-current-route="stage"] .stage-lyrics__songs {
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+.app[data-current-route="stage"] .lyric-line:is(:hover, :focus-visible) { background: none; }
+.app[data-current-route="stage"] .lyric-line.is-active {
+  background: none;
+  box-shadow: none;
 }
 

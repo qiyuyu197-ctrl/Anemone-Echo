@@ -44,15 +44,59 @@
   </div>
   <div class="grain" aria-hidden="true"></div>
 
-  <div class="boot" id="boot" aria-hidden="true">
-    <div class="boot__seal"><img src="/assets/brand/app-icon.png" alt=""></div>
-    <div class="boot__name">ANEMONE ECHO</div>
-    <div class="boot__sub">MEMENTO MEMORY PLAYER</div>
-    <div class="boot__line"><i id="bootLine"></i></div>
-    <div class="boot__log" id="bootLog">正在唤醒回声…</div>
+  <div class="boot" id="boot" aria-hidden="true" aria-busy="true" aria-label="MementoMori 标题画面">
+    <div class="boot__stage">
+      <img class="boot__poster" src="/assets/memento/title/title-poster.jpg" alt="" draggable="false">
+      <video class="boot__film" id="bootFilm" muted loop playsinline preload="auto" poster="/assets/memento/title/title-poster.jpg" aria-hidden="true">
+        <source src="/assets/memento/title/title-loop.mp4" type="video/mp4">
+      </video>
+      <div class="boot__mist" aria-hidden="true"></div>
+      <div class="boot__glow" aria-hidden="true"></div>
+      <div class="boot__dust" id="bootDust" aria-hidden="true"></div>
+      <div class="boot__petals" id="bootPetals" aria-hidden="true"></div>
+      <div class="boot__paper" aria-hidden="true"></div>
+      <div class="boot__grain" aria-hidden="true"></div>
+    </div>
+
+    <div class="boot__intro" id="bootIntro">
+      <img class="boot__intro-poster" src="/assets/memento/title/opening-poster.jpg" alt="" draggable="false">
+      <video class="boot__intro-film" id="bootIntroFilm" muted playsinline preload="auto" poster="/assets/memento/title/opening-poster.jpg" aria-hidden="true">
+        <source src="/assets/memento/title/opening-clip.mp4" type="video/mp4">
+      </video>
+      <div class="boot__intro-veil" aria-hidden="true"></div>
+    </div>
+
+    <div class="boot__bleach" aria-hidden="true"></div>
+
+    <header class="boot__brand">
+      <img class="boot__logo" src="/assets/gameui/memento_logo_cn.png" alt="Memento Mori" draggable="false">
+      <p class="boot__name">Anemone Echo</p>
+      <p class="boot__sub">Memento Memory Player</p>
+    </header>
+
+    <div class="boot__dock">
+      <div class="boot__load" id="bootLoad">
+        <span class="boot__rail"><i id="bootLine"></i></span>
+        <p class="boot__log" id="bootLog">正在唤醒回声…</p>
+      </div>
+      <button type="button" class="boot__prompt" id="bootPrompt" disabled aria-label="进入 Anemone Echo 回声舞台">点击开始</button>
+    </div>
+
+    <p class="boot__skip" id="bootSkip">点击任意处 · 跳过开场</p>
+
+    <div class="boot__foot" aria-hidden="true">
+      <span>© Bank of Innovation, Inc.</span>
+      <span id="bootVersion">Ver.1.4.2</span>
+    </div>
+
+    <div class="boot__sweep" aria-hidden="true"></div>
+    <span class="boot__ripple" id="bootRipple" aria-hidden="true"></span>
+    <div class="boot__motes" id="bootMotes" aria-hidden="true"></div>
+    <div class="boot__washout" aria-hidden="true"></div>
+    <audio class="boot__theme" id="bootTheme" src="/assets/memento/title/theme.m4a" preload="auto" loop aria-hidden="true"></audio>
   </div>
 
-  <div class="app" id="app" hidden data-current-route="stage">
+  <div class="app" id="app" hidden inert data-current-route="stage">
     <header class="topbar" id="topbar">
       <a class="brand" href="#stage" data-route="stage" aria-label="回到回声舞台">
         <span class="brand__seal"><img src="/assets/brand/app-icon.png" alt=""></span>
@@ -80,7 +124,7 @@
       </div>
     </header>
 
-    <main class="main" id="main">
+    <main class="main" id="main" tabindex="-1">
       <section class="view stage-view" id="view-stage" data-view="stage">
         <div class="stage" id="theatreFrame">
           <div class="stage__halo" aria-hidden="true"></div>
@@ -89,13 +133,6 @@
           <div class="stage__petals" id="stagePetals" aria-hidden="true"></div>
           <canvas class="stage__fx stage__fx--front" id="stageFxFront" aria-hidden="true"></canvas>
           <div class="stage__loading" id="theatreLoading"><span></span><p>正在唤醒她…</p></div>
-
-          <div class="stage__intro">
-            <div class="stage__identity" id="stageIdentity" role="button" tabindex="0" aria-label="查看角色档案" title="查看角色档案">
-              <h2 id="theatreName">伊利亚</h2>
-              <span class="stage__profile">角色档案 <span aria-hidden="true">↗</span></span>
-            </div>
-          </div>
 
           <div class="stage__tools">
             <button type="button" id="btnToggleLyrics" title="显示或隐藏歌词" aria-controls="stageLyrics" aria-pressed="true"><img src="/assets/gameui/icon_music.png" alt=""><span>歌词</span></button>
