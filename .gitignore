@@ -1,0 +1,16 @@
+node_modules/
+app/desktop/node_modules/
+.cache/
+.shots/
+.tmp/
+data/lyrics-overrides.json
+*.log
+
+# Unpacked Live2D models, voices and artwork are local runtime data (~5 GB),
+# and .backup holds dated pre-change snapshots; neither belongs in Git.
+public/assets/
+.backup/
+
+# Python bytecode from the tooling scripts.
+__pycache__/
+*.pyc

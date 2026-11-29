@@ -1,0 +1,27 @@
+{
+  "name": "anemone-echo",
+  "productName": "Anemone Echo",
+  "version": "1.4.2",
+  "private": true,
+  "type": "module",
+  "description": "Anemone Echo - MementoMori memory theatre, character song player and desktop familiar",
+  "scripts": {
+    "start": "node server.mjs",
+    "dev": "node server.mjs",
+    "desktop": "node app/desktop/launch.cjs",
+    "import:memory": "py tools/import_memory.py",
+    "check": "node tools/check.mjs",
+    "dist": "node tools/package-desktop.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "mementomori",
+    "live2d",
+    "music",
+    "player",
+    "desktop-pet"
+  ],
+  "license": "UNLICENSED"
+}

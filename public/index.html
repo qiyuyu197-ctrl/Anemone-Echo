@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="memento">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#f2ece2">
+  <title>Anemone Echo · Memento Memory Player</title>
+  <meta name="description" content="Anemone Echo — MementoMori 角色、回忆、歌声与桌宠的本地播放器。">
+  <link rel="icon" href="/assets/brand/icon-64.png" sizes="64x64" type="image/png">
+  <link rel="apple-touch-icon" href="/assets/brand/icon-256.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="preload" href="/assets/memento/fonts/memento-serif.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="preload" href="/assets/memento/fonts/memento-display.otf" as="font" type="font/otf" crossorigin>
+  <link rel="stylesheet" href="/styles/app.css">
+  <link rel="stylesheet" href="/styles/game-ui.css">
+  <link rel="stylesheet" href="/styles/echo.css">
+</head>
+<body>
+  <div class="world" aria-hidden="true">
+    <div class="world__artwrap">
+      <img class="world__art" id="theatreArt" alt="" draggable="false">
+      <img class="world__art" id="theatreArtNext" alt="" draggable="false">
+    </div>
+    <div class="world__rays" aria-hidden="true"></div>
+    <div class="world__clouds" aria-hidden="true">
+      <img class="world__cloud world__cloud--red" src="/assets/memento/stage/cloud-ink-red.png" alt="" draggable="false">
+      <img class="world__cloud world__cloud--teal" src="/assets/memento/stage/watercolor-cloud.png" alt="" draggable="false">
+      <img class="world__cloud world__cloud--gold" src="/assets/memento/stage/cloud-gold.png" alt="" draggable="false">
+      <img class="world__cloud world__cloud--ink" src="/assets/memento/stage/cloud-ink.png" alt="" draggable="false">
+    </div>
+    <canvas class="world__bokeh" id="worldBokeh" aria-hidden="true"></canvas>
+    <div class="world__paper"></div>
+    <div class="world__bloom world__bloom--a"></div>
+    <div class="world__bloom world__bloom--b"></div>
+    <div class="world__bloom world__bloom--c"></div>
+    <div class="world__wash"></div>
+    <div class="world__mist world__mist--a"></div>
+    <div class="world__mist world__mist--b"></div>
+    <div class="world__mist world__mist--c"></div>
+    <div class="world__gold"></div>
+    <div class="world__vignette"></div>
+    <div class="world__petals" id="worldPetals"></div>
+  </div>
+  <div class="grain" aria-hidden="true"></div>
+
+  <div class="boot" id="boot" aria-hidden="true">
+    <div class="boot__seal"><img src="/assets/brand/app-icon.png" alt=""></div>
+    <div class="boot__name">ANEMONE ECHO</div>
+    <div class="boot__sub">MEMENTO MEMORY PLAYER</div>
+    <div class="boot__line"><i id="bootLine"></i></div>
+    <div class="boot__log" id="bootLog">正在唤醒回声…</div>
+  </div>
+
+  <div class="app" id="app" hidden data-current-route="stage">
+    <header class="topbar" id="topbar">
+      <a class="brand" href="#stage" data-route="stage" aria-label="回到回声舞台">
+        <span class="brand__seal"><img src="/assets/brand/app-icon.png" alt=""></span>
+        <span class="brand__copy"><strong>Anemone Echo</strong><small>MEMENTO MEMORY PLAYER</small></span>
+      </a>
+
+      <div class="topbar__title">
+        <span class="eyebrow" id="pageKicker">MEMENTO THEATRE</span>
+        <h1 id="pageTitle">回声舞台</h1>
+      </div>
+
+      <div class="top-actions">
+        <button type="button" class="top-status sync-pill" id="syncPill" data-route="sync" title="查看角色名册核对">
+          <span class="sync-pill__dot"></span>
+          <span id="syncPillText">名册完整</span>
+        </button>
+        <button type="button" class="top-icon" id="btnTopPet" title="唤出桌宠" aria-label="唤出桌宠"><img src="/assets/gameui/icon_pet.png" alt=""></button>
+        <button type="button" class="top-icon" id="btnSettings" title="设置" aria-label="设置"><img src="/assets/gameui/icon_gear.png" alt=""></button>
+        <div class="window-controls" role="group" aria-label="窗口控制">
+          <button type="button" class="window-control" id="btnFullscreen" aria-label="进入全屏" title="进入全屏（F11）" aria-pressed="false"><i class="window-glyph window-glyph--screen" aria-hidden="true"></i></button>
+          <button type="button" class="window-control window-control--native" id="btnWindowMin" aria-label="最小化" title="最小化" hidden><i class="window-glyph window-glyph--min" aria-hidden="true"></i></button>
+          <button type="button" class="window-control window-control--native" id="btnWindowMax" aria-label="最大化" title="最大化" hidden><i class="window-glyph window-glyph--max" aria-hidden="true"></i></button>
+          <button type="button" class="window-control window-control--native window-control--close" id="btnWindowClose" aria-label="关闭窗口" title="关闭窗口" hidden><i class="window-glyph window-glyph--close" aria-hidden="true"></i></button>
+        </div>
+      </div>
+    </header>
+
+    <main class="main" id="main">
+      <section class="view stage-view" id="view-stage" data-view="stage">
+        <div class="stage" id="theatreFrame">
+          <div class="stage__halo" aria-hidden="true"></div>
+          <canvas class="stage__fx stage__fx--back" id="stageFxBack" aria-hidden="true"></canvas>
+          <div class="stage__live2d" id="live2dHost"></div>
+          <div class="stage__petals" id="stagePetals" aria-hidden="true"></div>
+          <canvas class="stage__fx stage__fx--front" id="stageFxFront" aria-hidden="true"></canvas>
+          <div class="stage__loading" id="theatreLoading"><span></span><p>正在唤醒她…</p></div>
+
+          <div class="stage__intro">
+            <div class="stage__identity" id="stageIdentity" role="button" tabindex="0" aria-label="查看角色档案" title="查看角色档案">
+              <h2 id="theatreName">伊利亚</h2>
+              <span class="stage__profile">角色档案 <span aria-hidden="true">↗</span></span>
+            </div>
+          </div>
+
+          <div class="stage__tools">
+            <button type="button" id="btnToggleLyrics" title="显示或隐藏歌词" aria-controls="stageLyrics" aria-pressed="true"><img src="/assets/gameui/icon_music.png" alt=""><span>歌词</span></button>
+            <button type="button" id="btnStageExpand" title="隐藏界面（H）" aria-label="隐藏界面"><span class="stage-eye" aria-hidden="true"></span></button>
+            <button type="button" id="btnStageActions" title="角色操作（舞台右键）" aria-label="角色操作" aria-expanded="false" aria-controls="stageActions" aria-haspopup="menu"><span class="stage-orbit" aria-hidden="true"></span></button>
+          </div>
+
+          <button type="button" class="stage__monologue" id="btnStageMonologue" hidden title="独白 · Monologue" aria-label="独白">
+            <img src="/assets/gameui/icon_monologue.png" alt="">
+          </button>
+
+          <div class="stage__caption theatre__caption" id="theatreCaption" aria-live="polite">
+            <img class="stage__caption-avatar" id="captionAvatar" alt="">
+            <div>
+              <span class="stage__caption-name" id="captionName"></span>
+              <p id="captionText"></p>
+            </div>
+          </div>
+
+          <aside class="stage-lyrics" id="stageLyrics" aria-label="歌词">
+            <div class="lyrics-scroll" id="lyricsScroll" tabindex="0" aria-label="滚动歌词">
+              <div class="lyrics-list" id="lyricsList"></div>
+            </div>
+          </aside>
+
+          <div class="stage__bottom-fade" aria-hidden="true"></div>
+        </div>
+
+        <section class="cast-drawer" id="castDrawer" hidden aria-label="选择角色">
+          <div class="cast-drawer__head">
+            <div>
+              <h2>选择角色</h2>
+            </div>
+            <div class="cast-drawer__meta"><label class="search-box cast-search"><img src="/assets/gameui/icon_search.png" alt=""><input id="castSearch" type="search" placeholder="角色名 / 编号" aria-label="搜索角色"></label><span id="railIndex"></span><button type="button" id="btnCastClose" aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button></div>
+          </div>
+          <div class="theatre__rail" id="characterRail" aria-label="可选角色"></div>
+        </section>
+
+        <aside class="ledger-drawer" id="ledger" hidden>
+          <button type="button" class="ledger-drawer__close" id="btnLedgerClose" aria-label="关闭">×</button>
+          <div class="ledger__top">
+            <span class="eyebrow">CHARACTER RECORD</span>
+            <h2 class="ledger__name" id="ledgerName">—</h2>
+            <p class="ledger__reading" id="ledgerReading">—</p>
+          </div>
+          <div class="ledger__portrait"><img id="ledgerArt" alt=""><span class="ledger__stamp">MEMORY KEEPER</span></div>
+          <dl class="ledger__facts" id="ledgerFacts"></dl>
+          <div class="ledger__quote" id="ledgerQuote"></div>
+          <div class="ledger__chapters">
+            <div class="mini-head"><span>回忆章节</span><span id="ledgerChapterCount">0</span></div>
+            <div id="ledgerChapters"></div>
+          </div>
+        </aside>
+      </section>
+
+      <section class="view page-view" id="view-songs" data-view="songs" hidden>
+        <div class="page-shell">
+          <div class="section-head">
+            <div class="section-head__title">
+              <span class="section-mark"><img src="/assets/gameui/icon_music.png" alt=""></span>
+              <div>
+                <span class="eyebrow">CHARACTER SONGS</span>
+                <h2>全部歌曲</h2>
+                <p>每一首角色曲，都是她留在世界上的一封回声。</p>
+              </div>
+            </div>
+            <div class="section-tools">
+              <label class="search-box"><img src="/assets/gameui/icon_search.png" alt=""><input id="songSearch" type="search" placeholder="搜索角色 / 歌名 / 歌手"></label>
+              <div class="segmented" id="songLangFilter"><button type="button" data-value="ja" class="is-active">日本語</button><button type="button" data-value="en">English</button></div>
+            </div>
+          </div>
+          <div class="song-summary" id="songSummary"></div>
+          <div class="song-grid" id="songGrid"></div>
+        </div>
+      </section>
+
+      <section class="view page-view" id="view-memory" data-view="memory" hidden>
+        <div class="page-shell">
+          <div class="section-head">
+            <div class="section-head__title">
+              <span class="section-mark"><img src="/assets/gameui/art_projector.png" alt=""></span>
+              <div>
+                <span class="eyebrow">MEMORY ARCHIVE</span>
+                <h2>回忆目录</h2>
+                <p>逐句重现游戏里的回忆：原声、字幕、表情与镜头，一并收进这张纸页。</p>
+              </div>
+            </div>
+            <div class="section-tools">
+              <label class="search-box"><img src="/assets/gameui/icon_search.png" alt=""><input id="memorySearch" type="search" placeholder="寻找一段记忆…"></label>
+              <span class="memory-progress" id="memoryProgress"></span>
+            </div>
+          </div>
+          <div class="memory-layout">
+            <aside class="memory-characters">
+              <div class="mini-head"><span>记忆持有者</span><span id="memoryCharCount"></span></div>
+              <div class="memory-characters__list" id="memoryCharacters"></div>
+            </aside>
+            <section class="memory-book">
+              <div class="memory-feature" id="memoryFeature">
+                <div class="memory-feature__art"><img id="memoryHeroArt" alt=""></div>
+                <div class="memory-feature__body">
+                  <span class="eyebrow">MEMORY SUBJECT</span>
+                  <h3 id="memoryHeroName">—</h3>
+                  <p id="memoryHeroMeta">—</p>
+                  <div class="memory-feature__actions">
+                    <button type="button" class="action-btn action-btn--primary" id="btnMemoryContinue">开始阅读</button>
+                    <button type="button" class="soft-btn" id="btnMemoryFirst">从第一话开始</button>
+                  </div>
+                </div>
+              </div>
+              <div class="chapter-head"><h3>回忆章节</h3><span id="chapterHeadNote">—</span></div>
+              <div class="chapter-grid" id="chapterGrid"></div>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <section class="view page-view" id="view-archive" data-view="archive" hidden>
+        <div class="page-shell">
+          <div class="section-head">
+            <div class="section-head__title">
+              <span class="section-mark"><img src="/assets/gameui/icon_characters_on.png" alt=""></span>
+              <div>
+                <span class="eyebrow">THE COMPLETE ROSTER</span>
+                <h2>全部角色</h2>
+                <p>立绘、档案、独白与首页语音。</p>
+              </div>
+            </div>
+            <div class="section-tools">
+              <label class="search-box"><img src="/assets/gameui/icon_search.png" alt=""><input id="archiveSearch" type="search" placeholder="角色名 / 编号"></label>
+              <div class="segmented" id="archiveFilter"><button type="button" data-value="all" class="is-active">全部</button><button type="button" data-value="ready">立绘</button><button type="button" data-value="missing">缺口</button></div>
+            </div>
+          </div>
+          <div class="archive-summary" id="archiveSummary"></div>
+          <div class="archive-grid" id="archiveGrid"></div>
+        </div>
+      </section>
+
+      <section class="view page-view" id="view-sync" data-view="sync" hidden>
+        <div class="page-shell">
+          <div class="section-head">
+            <div class="section-head__title">
+              <span class="section-mark"><img src="/assets/gameui/icon_sync.png" alt=""></span>
+              <div>
+                <span class="eyebrow">ROSTER COMPLETENESS</span>
+                <h2>名册核对</h2>
+                <p>根据游戏名册快照核对本机模型、回忆与原声语音。</p>
+              </div>
+            </div>
+            <div class="section-tools">
+              <span class="scan-note" id="auditStamp">等待扫描</span>
+              <button type="button" class="action-btn action-btn--primary" id="btnRescan"><img src="/assets/gameui/icon_sync.png" alt="">重新核对</button>
+            </div>
+          </div>
+          <div class="audit-hero">
+            <div class="audit-score">
+              <div class="audit-score__ring" id="auditRing"><span id="auditPercent">—</span></div>
+              <div>
+                <span class="eyebrow">ROSTER COVERAGE</span>
+                <h3 id="auditVerdict">正在比对…</h3>
+                <p id="auditSummaryText">—</p>
+              </div>
+            </div>
+            <div class="audit-cards" id="auditCards"></div>
+          </div>
+          <div class="audit-body">
+            <section class="audit-missing">
+              <div class="mini-head"><span>游戏母库中存在、但播放器未收录</span><span class="badge badge--warn" id="missingCount">0</span></div>
+              <div id="missingList" class="missing-list"></div>
+            </section>
+            <aside class="audit-notes">
+              <span class="eyebrow">WHERE THE RECORDS COME FROM</span>
+              <h3>核对的三个世界</h3>
+              <ol>
+                <li><b>本机角色库</b><span>Anemone Echo 当前的 Live2D 模型与名单</span></li>
+                <li><b>游戏母库</b><span>CharacterMB / Addressables 目录里的全部记录</span></li>
+                <li><b>素材目录</b><span>模型、图标、动作、语音是否真正存在</span></li>
+              </ol>
+              <p class="source-paths" id="auditPaths"></p>
+            </aside>
+          </div>
+          <div class="audit-completeness">
+            <div class="mini-head"><span>回忆与语音完整性</span><span class="badge" id="memoryBadge">—</span></div>
+            <div class="meter-grid" id="meterGrid"></div>
+            <p class="import-hint">重新核对会扫描本机资料库，并沿用已导入的游戏名册快照。</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="game-footer" id="gameFooter">
+      <div class="game-footer__ink" aria-hidden="true"></div>
+      <nav class="game-nav" id="railNav" aria-label="主导航">
+        <button type="button" class="rail__item is-active" data-route="stage" aria-current="page">
+          <span class="game-nav__ico"><img class="ico-off" src="/assets/gameui/game/nav-home.png" alt=""><img class="ico-on" src="/assets/gameui/game/nav-home-on.png" alt=""></span>
+          <em>舞台</em>
+        </button>
+        <button type="button" class="rail__item" data-route="songs">
+          <span class="game-nav__ico"><img class="ico-off" src="/assets/gameui/game/nav-music.png" alt=""><img class="ico-on" src="/assets/gameui/game/nav-music.png" alt=""></span>
+          <em>歌曲</em>
+        </button>
+        <button type="button" class="rail__item" data-route="memory">
+          <span class="game-nav__ico"><img class="ico-off" src="/assets/gameui/game/nav-memory.png" alt=""><img class="ico-on" src="/assets/gameui/game/nav-memory.png" alt=""></span>
+          <em>回忆</em>
+        </button>
+        <button type="button" class="rail__item" data-route="archive">
+          <span class="game-nav__ico"><img class="ico-off" src="/assets/gameui/game/nav-party.png" alt=""><img class="ico-on" src="/assets/gameui/game/nav-party-on.png" alt=""></span>
+          <em>档案</em>
+        </button>
+        <button type="button" class="rail__item rail__item--pet" id="btnPet" title="打开桌宠" aria-label="打开桌宠">
+          <span class="game-nav__ico"><img src="/assets/gameui/icon_pet.png" alt=""></span>
+          <em>桌宠</em>
+        </button>
+        <div class="player-dock" id="playerbar">
+          <button type="button" class="player-dock__cover" id="playerCover" title="展开播放器" aria-label="展开播放器" aria-expanded="false" aria-controls="playerPanel">
+            <img id="playerThumb" alt="">
+            <svg class="player-dock__ring" viewBox="0 0 56 56" aria-hidden="true">
+              <circle cx="28" cy="28" r="25" pathLength="100"></circle>
+              <circle class="player-dock__played" id="playerRing" cx="28" cy="28" r="25" pathLength="100"></circle>
+            </svg>
+          </button>
+        </div>
+      </nav>
+      <section class="playerbar" id="playerPanel" aria-label="播放设置" inert>
+        <div class="playerbar__meta"><strong id="playerTitle">—</strong><span id="playerArtist">—</span></div>
+        <div class="playerbar__center">
+          <div class="playerbar__buttons">
+            <button type="button" class="transport" id="btnPrev" aria-label="上一首"><img src="/assets/gameui/music_back.png" alt=""></button>
+            <button type="button" class="transport transport--play" id="btnPlay" aria-label="播放"><img class="icon-play" src="/assets/gameui/music_play.png" alt=""><img class="icon-pause" src="/assets/gameui/music_stop.png" alt=""></button>
+            <button type="button" class="transport" id="btnNext" aria-label="下一首"><img src="/assets/gameui/music_forward.png" alt=""></button>
+          </div>
+          <div class="progress-row"><span id="timeNow">0:00</span><div class="progress" id="progress" role="slider" tabindex="0" aria-label="播放进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="progress__fill" id="progressFill"></span><span class="progress__thumb" id="progressThumb"></span></div><span id="timeTotal">0:00</span></div>
+        </div>
+        <div class="playerbar__right">
+          <div class="volume"><button type="button" id="btnMute" aria-label="静音"><img class="icon-sound" src="/assets/gameui/icon_sound_on.png" alt=""><img class="icon-muted" src="/assets/gameui/icon_sound_off.png" alt=""></button><input type="range" id="volume" min="0" max="100" step="1" value="78" aria-label="音量"></div>
+          <div class="lyric-card__lang" role="group" aria-label="歌词与歌曲语言">
+            <button type="button" data-lang="ja" class="is-active">JP</button>
+            <button type="button" data-lang="en">EN</button>
+          </div>
+          <button type="button" class="soft-btn" id="btnSongMode" title="切换播放模式"><img src="/assets/gameui/music_repeat.png" alt=""><span id="songModeLabel">列表</span></button>
+          <button type="button" class="playerbar__mode" id="btnPlayerLyrics" title="编辑歌词" aria-label="编辑歌词"><img src="/assets/gameui/icon_edit.png" alt=""></button>
+        </div>
+      </section>
+    </footer>
+
+    <div class="stage-wheel" id="stageActions" role="menu" aria-label="角色操作" hidden>
+      <div class="stage-wheel__hub" aria-hidden="true"><span>✦</span></div>
+      <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnOpenMemory"><img src="/assets/gameui/art_projector.png" alt=""><span>回忆</span></button>
+      <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnPoem"><img src="/assets/gameui/icon_lament.png" alt=""><span>抒情诗</span></button>
+      <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnTapVoice"><img src="/assets/gameui/icon_sound_on.png" alt=""><span>听她说</span></button>
+      <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnPetStage"><img src="/assets/gameui/icon_pet.png" alt=""><span>桌宠</span></button>
+      <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnCast"><img src="/assets/gameui/icon_switch.png" alt=""><span>换人</span></button>
+      <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnMotionPreview" aria-haspopup="dialog"><img src="/assets/gameui/music_play.png" alt=""><span>动作</span></button>
+    </div>
+
+  </div>
+
+  <div class="sheet-backdrop" id="sheetBackdrop" hidden></div>
+
+  <section class="sheet" id="settingsSheet" hidden aria-label="设置">
+    <header class="sheet__head">
+      <div><span class="eyebrow">PREFERENCES</span><h2>回声设置</h2></div>
+      <button type="button" class="icon-btn sheet__close" data-close-sheet aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button>
+    </header>
+    <div class="sheet__body">
+      <div class="setting-row">
+        <div><strong>按钮音效</strong><p>使用游戏内 UI 音效（SE_001001–001005）。</p></div>
+        <label class="switch"><input type="checkbox" id="settingSfx" checked><span></span></label>
+      </div>
+      <div class="setting-row">
+        <div><strong>Live2D 大小</strong><p>舞台、回忆剧场与桌宠共享偏好。</p></div>
+        <div class="inline-range"><input type="range" id="settingScale" min="62" max="180" step="1" value="100"><output id="settingScaleValue">100%</output></div>
+      </div>
+      <div class="setting-row">
+        <div><strong>回忆自动播放</strong><p>语音结束后自动进入下一句。</p></div>
+        <label class="switch"><input type="checkbox" id="settingAuto" checked><span></span></label>
+      </div>
+      <div class="setting-row">
+        <div><strong>回忆字幕语言</strong><p>官方简体中文或日文原文，语音始终保持日语原声。</p></div>
+        <div class="segmented segmented--small" id="settingMemoryLang"><button type="button" data-value="cn" class="is-active">简中</button><button type="button" data-value="jp">日本語</button></div>
+      </div>
+      <div class="setting-row">
+        <div><strong>弱化环境装饰</strong><p>减少纸张纹理与金箔层，适合低配设备。</p></div>
+        <label class="switch"><input type="checkbox" id="settingLow"><span></span></label>
+      </div>
+      <div class="setting-row">
+        <div><strong>桌宠位置</strong><p>如果它跑到屏幕外，可以放回主显示器右下角。</p></div>
+        <button type="button" class="soft-btn" id="btnPetReset">重置桌宠位置</button>
+      </div>
+      <div class="sheet__foot">
+        <button type="button" class="soft-btn" id="btnOpenData">查看数据目录</button>
+        <span class="sheet__version" id="appVersion"></span>
+      </div>
+    </div>
+  </section>
+
+  <section class="sheet sheet--wide" id="lyricsSheet" hidden aria-label="歌词编辑">
+    <header class="sheet__head">
+      <div><span class="eyebrow">LYRIC HAND</span><h2>删改歌词</h2><p class="sheet__sub" id="lyricsSheetSong">—</p></div>
+      <button type="button" class="icon-btn sheet__close" data-close-sheet aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button>
+    </header>
+    <div class="lyrics-editor">
+      <div class="lyrics-editor__bar">
+        <span class="badge" id="lyricsEditState">官方歌词</span>
+        <div class="lyrics-editor__tools">
+          <button type="button" class="soft-btn" id="btnLyricsAdd">＋ 新行</button>
+          <button type="button" class="soft-btn" id="btnLyricsImport">导入 .lrc</button>
+          <button type="button" class="soft-btn" id="btnLyricsExport">导出 .lrc</button>
+          <button type="button" class="soft-btn soft-btn--danger" id="btnLyricsReset">恢复官方</button>
+          <button type="button" class="action-btn action-btn--primary" id="btnLyricsSave">保存修改</button>
+        </div>
+      </div>
+      <div class="lyrics-editor__head"><span>#</span><span>时间</span><span>歌词文本（清空即删除）</span><span></span></div>
+      <div class="lyrics-editor__list" id="lyricsEditorList"></div>
+      <p class="lyrics-editor__hint">歌词修改保存在本机，可随时恢复官方歌词。</p>
+      <input type="file" id="lyricsFileInput" accept=".lrc,.txt,text/plain" hidden>
+    </div>
+  </section>
+
+  <section class="sheet motion-sheet" id="motionSheet" hidden role="dialog" aria-labelledby="motionTitle">
+    <header class="sheet__head"><h2 id="motionTitle">动作预览</h2>
+      <button type="button" class="icon-btn sheet__close" data-close-sheet aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button>
+    </header>
+    <div class="sheet__body motion-list" id="motionList"></div>
+  </section>
+
+  <section class="sheet sheet--wide" id="archiveSheet" hidden aria-label="角色详情"><div id="archiveDetail"></div></section>
+
+  <section class="sheet poem-sheet" id="poemSheet" hidden aria-label="角色抒情诗">
+    <header class="sheet__head">
+      <div><span class="eyebrow">CHARACTER LAMENT</span><h2 id="poemTitle">角色抒情诗</h2><p class="sheet__sub" id="poemArtist">—</p></div>
+      <div class="poem-sheet__lang"><div class="segmented segmented--small"><button type="button" data-poem-lang="ja" class="is-active">日本語</button><button type="button" data-poem-lang="en">English</button></div><button type="button" class="icon-btn sheet__close" data-close-sheet aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button></div>
+    </header>
+    <div class="poem-sheet__body" id="poemBody"></div>
+    <p class="poem-sheet__note">诗页来自角色档案；有独白动作的角色会切到专属的 Monologue Live2D 姿态。</p>
+  </section>
+
+  <section class="memory-theater" id="memoryTheater" tabindex="-1" hidden aria-label="回忆剧场">
+    <div class="mt-bg" id="memoryBg"></div>
+    <div class="mt-bg-wash" aria-hidden="true"></div>
+    <div class="mt-fog mt-fog--a" aria-hidden="true"></div>
+    <div class="mt-fog mt-fog--b" aria-hidden="true"></div>
+    <div class="mt-petals" id="mtPetals" aria-hidden="true"></div>
+
+    <header class="memory-head">
+      <button type="button" class="memory-icon" id="mtClose" aria-label="退出回忆剧场"><img src="/assets/gameui/icon_back.png" alt=""></button>
+      <div class="memory-head__chapter">
+        <span id="mtChapter">MEMORY</span>
+        <b id="mtCharacter">—</b>
+        <small id="mtEpisode">—</small>
+      </div>
+      <div class="memory-head__tools">
+        <button type="button" class="memory-pill" id="mtLang">简中</button>
+        <button type="button" class="memory-pill is-on" id="mtAuto" title="自动播放"><img src="/assets/gameui/icon_auto.png" alt=""><span>AUTO</span></button>
+        <button type="button" class="memory-pill memory-pill--skip" id="mtSkip" title="跳过本话" disabled><span>SKIP</span><i aria-hidden="true"></i><i aria-hidden="true"></i></button>
+      </div>
+    </header>
+
+    <div class="memory-stage" id="mtStage">
+      <div class="memory-canvas" id="mtLive2dHost"></div>
+      <img class="memory-fallback" id="mtArt" alt="">
+    </div>
+
+    <div class="memory-scene-fade" id="mtSceneFade" aria-hidden="true"></div>
+
+    <div class="memory-copy" id="mtCaption" aria-live="polite">
+      <div class="memory-copy__lines" id="mtText"></div>
+      <p class="memory-copy__original" id="mtTextJp" hidden></p>
+    </div>
+
+    <div class="mt-intro" id="mtIntro" hidden>
+      <span class="mt-intro__kicker">MEMENTO MEMORY</span>
+      <strong id="mtIntroTitle">第1话</strong>
+      <em id="mtIntroName">—</em>
+      <i class="mt-intro__line" aria-hidden="true"></i>
+    </div>
+
+    <footer class="memory-foot">
+      <button type="button" class="memory-foot__arrow" id="mtPrev" aria-label="上一段" disabled><img src="/assets/gameui/icon_back.png" alt=""></button>
+      <div class="memory-foot__seek">
+        <label for="mtSeek">对白进度</label>
+        <input type="range" id="mtSeek" min="1" max="1" value="1" disabled>
+        <output id="mtMark" for="mtSeek" aria-hidden="true">— / —</output>
+      </div>
+      <button type="button" class="memory-foot__arrow" id="mtNext" aria-label="下一段" disabled><img src="/assets/gameui/icon_next.png" alt=""></button>
+    </footer>
+
+    <div class="mt-end" id="mtEnd" hidden>
+      <div class="mt-end__panel">
+        <span class="mt-end__kicker">MEMORY COMPLETE</span>
+        <h2 id="mtEndTitle">本话终</h2>
+        <p id="mtEndText">—</p>
+        <div class="mt-end__actions">
+          <button type="button" class="soft-btn" id="mtEndReplay">重读本话</button>
+          <button type="button" class="action-btn action-btn--primary" id="mtEndNext">下一话</button>
+          <button type="button" class="soft-btn" id="mtEndClose">合上书页</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="memory-theater__loading" id="mtLoading"><span></span><p>正在展开发黄的记忆…</p></div>
+  </section>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+  <script type="module" src="/src/app.js"></script>
+</body>
+</html>

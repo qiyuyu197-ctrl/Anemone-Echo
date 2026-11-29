@@ -1,0 +1,15 @@
+{
+  "name": "anemone-echo-desktop",
+  "productName": "Anemone Echo",
+  "version": "1.4.2",
+  "private": true,
+  "description": "Anemone Echo - MementoMori memory player and desktop familiar",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist": "node ../../tools/package-desktop.mjs"
+  },
+  "devDependencies": {
+    "electron": "34.0.0"
+  }
+}
