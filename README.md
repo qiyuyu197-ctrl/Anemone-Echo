@@ -1,4 +1,4 @@
-# ANEMONE ECHO · 记忆回声
+# ANEMONE ECHO · 银莲花回响
 
 **一个 MementoMori 桌面播放器 + 桌宠。**
 

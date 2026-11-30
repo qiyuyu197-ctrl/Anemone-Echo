@@ -8,7 +8,9 @@ import { copyFileSync, existsSync, mkdirSync, openSync, readSync, statSync, writ
 import path from 'node:path';
 
 const [payloadZip, stub, outDir, versionArg] = process.argv.slice(2);
-const PART_SIZE = 2_800_000_000; // 2.8 GB per slice, comfortably under the 4 GB PE limit
+// 切片大小：GitHub Release 的单个附件上限是 2 GB，所以统一切成 1.8 GB。
+// 安装端会把 payload.* 按文件名顺序拼成一条流，切几片都行。
+const PART_SIZE = 1_800_000_000;
 
 if (!payloadZip || !existsSync(payloadZip)) {
   console.error(`payload zip not found: ${payloadZip}`);
@@ -26,7 +28,9 @@ if (!outDir) {
 rmSync(outDir, { recursive: true, force: true });
 mkdirSync(outDir, { recursive: true });
 
-copyFileSync(stub, path.join(outDir, '安装 Anemone Echo.exe'));
+// GitHub 会把附件名里的空格换成点（"安装 Anemone Echo.exe" → "Anemone.Echo.exe"），
+// 所以统一用不含空格的名字，本地和 Release 完全一致。
+copyFileSync(stub, path.join(outDir, 'Anemone-Echo-Setup.exe'));
 
 const total = statSync(payloadZip).size;
 const parts = Math.ceil(total / PART_SIZE);
@@ -55,15 +59,16 @@ closeSync(fd);
 
 const appVersion = versionArg || (String(payloadZip).match(/(\d+\.\d+\.\d+)/) || [])[1] || '';
 const readme = [
-  `Anemone Echo ${appVersion} · 记忆回声`,
+  `Anemone Echo ${appVersion} · 银莲花回响`,
   '',
   '安装方法',
-  `  1. 双击「安装 Anemone Echo.exe」；`,
-  `  2. 选择安装位置（默认 %LOCALAPPDATA%\\Programs\\Anemone Echo），点「安装」；`,
-  '  3. 装完会在桌面和开始菜单自动创建快捷方式。',
+  '  1. 把全部文件（Anemone-Echo-Setup.exe + payload.001…）放在同一个文件夹里；',
+  '  2. 双击 Anemone-Echo-Setup.exe；',
+  '  3. 选择安装位置（默认 %LOCALAPPDATA%\\Programs\\Anemone Echo），点「安装」；',
+  '  4. 装完会在桌面和开始菜单自动创建快捷方式。',
   '',
   '注意',
-  '  · 安装数据分成了 payload.001、payload.002…，必须和 Setup 放在同一个文件夹里，不要单独移动。',
+  `  · 安装数据分成了 ${slices.length} 个分卷（payload.001…），必须和 Setup 放在同一个文件夹，不要单独移动或改名。`,
   '  · 需要约 12 GB 空闲空间（安装包 5.8 GB + 安装后 5.8 GB）。',
   '  · 卸载：开始菜单 →「卸载 Anemone Echo」，或删除安装目录。你的聊天记录与设定保存在 %APPDATA%\\Anemone Echo。',
   '',
