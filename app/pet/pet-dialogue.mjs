@@ -153,6 +153,26 @@ function extractField(source, name) {
     .replace(/\\\\/g, '\\');
 }
 
+/**
+ * 统一的回复形状：任何一条解析路径都必须带上 segments / actions / memories，
+ * 否则调用方读 parsed.segments.length 会抛 TypeError，最后退成离线台词。
+ */
+function replyShape(partial = {}) {
+  const text = clean(partial.text || '', MAX_REPLY);
+  const speech = clean(partial.speech || '', MAX_SPEECH);
+  const mood = normalizeMood(partial.mood);
+  const pace = normalizePace(partial.pace);
+  return {
+    text,
+    speech,
+    mood,
+    pace,
+    segments: normalizeSegments({ ...partial, text, speech, mood }),
+    actions: Array.isArray(partial.actions) ? partial.actions : [],
+    memories: Array.isArray(partial.memories) ? partial.memories : [],
+  };
+}
+
 /** 把模型给的 segments 收成 1~3 段；没给就退回单段的 text/speech。 */
 function normalizeSegments(parsed) {
   const list = Array.isArray(parsed?.segments) ? parsed.segments : [];
@@ -188,31 +208,28 @@ function parseJsonReply(content) {
     try {
       const parsed = JSON.parse(attempt);
       if (parsed && typeof parsed === 'object') {
-        return {
-          text: clean(parsed.text || parsed.reply || parsed.zh || '', MAX_REPLY),
-          speech: clean(parsed.speech || parsed.japanese || parsed.ja || '', MAX_SPEECH),
-          mood: normalizeMood(parsed.mood || parsed.emotion),
-          pace: normalizePace(parsed.pace || parsed.speed || parsed.rate),
-          segments: normalizeSegments(parsed),
+        return replyShape({
+          text: parsed.text || parsed.reply || parsed.zh || '',
+          speech: parsed.speech || parsed.japanese || parsed.ja || '',
+          mood: parsed.mood || parsed.emotion,
+          pace: parsed.pace || parsed.speed || parsed.rate,
+          segments: parsed.segments,
           // 不支持 function calling 的端点可以让模型把动作写在回复里。
-          actions: Array.isArray(parsed.actions) ? parsed.actions : [],
-          memories: Array.isArray(parsed.memories) ? parsed.memories : [],
-        };
+          actions: parsed.actions,
+          memories: parsed.memories,
+        });
       }
     } catch { /* 不是合法 JSON 就继续 */ }
   }
   // 模型把 JSON 写坏（尾逗号、缺括号）时，字段其实还在：直接按 key 取，别走「中文 + 日语」猜测。
   const fieldText = extractField(text, 'text') || extractField(text, 'reply') || extractField(text, 'zh');
   if (fieldText) {
-    return {
-      text: clean(fieldText, MAX_REPLY),
-      speech: clean(
-        extractField(text, 'speech') || extractField(text, 'japanese') || extractField(text, 'ja'),
-        MAX_SPEECH,
-      ),
-      mood: normalizeMood(extractField(text, 'mood') || extractField(text, 'emotion')),
-      pace: normalizePace(extractField(text, 'pace')),
-    };
+    return replyShape({
+      text: fieldText,
+      speech: extractField(text, 'speech') || extractField(text, 'japanese') || extractField(text, 'ja'),
+      mood: extractField(text, 'mood') || extractField(text, 'emotion'),
+      pace: extractField(text, 'pace'),
+    });
   }
   // 模型偶尔不按 JSON 回：把「中文 + 空格 + 日语」拆开，至少别让日语进中文气泡。
   const plain = text
@@ -233,12 +250,12 @@ function parseJsonReply(content) {
         break;
       }
     }
-    return {
-      text: clean(chars.slice(0, splitAt).join('').replace(/[，,、\s]+$/, ''), MAX_REPLY),
-      speech: clean(chars.slice(splitAt).join('').replace(/^[\s、，,]+/, ''), MAX_SPEECH),
-    };
+    return replyShape({
+      text: chars.slice(0, splitAt).join('').replace(/[，,、\s]+$/, ''),
+      speech: chars.slice(splitAt).join('').replace(/^[\s、，,]+/, ''),
+    });
   }
-  return { text: clean(plain, MAX_REPLY), speech: '' };
+  return replyShape({ text: plain });
 }
 
 /** 从「The supported API model names are a, b」里取出可用模型 */
@@ -1057,7 +1074,7 @@ export function createPetDialogue({ dataDir, personaDir = '', personaStore = nul
           ];
           const result = await converse(endpoint, messages, settings, signal, { characterId });
           const parsed = parseJsonReply(redact(result.content, settings.apiKey));
-          let segments = parsed.segments;
+          let segments = Array.isArray(parsed.segments) ? parsed.segments : [];
           if (!segments.length) throw new Error('模型回复为空');
           // 逐段补日语：某段没给 speech 或给成中文时，单独翻一次，别让整段没声音。
           for (const segment of segments) {
@@ -1168,7 +1185,7 @@ export function createPetDialogue({ dataDir, personaDir = '', personaStore = nul
           ];
           const result = await converse(endpoint, messages, settings, signal, { characterId });
           const parsed = parseJsonReply(redact(result.content, settings.apiKey));
-          const segments = parsed.segments;
+          const segments = Array.isArray(parsed.segments) ? parsed.segments : [];
           if (!segments.length) throw new Error('主动消息为空');
           for (const segment of segments) {
             if (!/[ぁ-ヺ]/.test(segment.speech || '')) {

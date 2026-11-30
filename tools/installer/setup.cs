@@ -18,7 +18,7 @@ static class Setup
     const string Magic = "AECHSFX1";
     const int TrailerSize = 24;
     const string AppName = "Anemone Echo";
-    const string AppVersion = "2.5.1";
+    const string AppVersion = "2.5.2";
     const string ExeName = "Anemone Echo.exe";
 
     [STAThread]

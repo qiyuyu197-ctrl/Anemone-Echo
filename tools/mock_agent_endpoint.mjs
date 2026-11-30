@@ -45,6 +45,15 @@ const server = createServer(async (req, res) => {
     return;
   }
 
+  // mock-plain：模型不按 JSON 回，只给一段纯文本，用来验证解析兜底不会退成离线台词。
+  if (model === 'mock-plain') {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      model,
+      choices: [{ message: { role: 'assistant', content: '嗯……今天也辛苦了。' } }],
+    }));
+    return;
+  }
   if (model === 'mock-novision' && JSON.stringify(body.messages || []).includes('image_url')) {
     res.writeHead(400, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: { message: 'invalid content: image_url not supported' } }));
