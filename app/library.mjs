@@ -4,6 +4,11 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { createPetDialogue } from './pet/pet-dialogue.mjs';
 import { createPetVoice } from './pet/pet-voice.mjs';
+import { createPetMemory } from './pet/pet-memory.mjs';
+import { createPetTools } from './pet/pet-tools.mjs';
+import { createOcr } from './pet/pet-ocr.mjs';
+import { createPersonaStore } from './persona-store.mjs';
+import { createNeteaseService } from './netease/service.mjs';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -39,8 +44,33 @@ export function createLibrary({ publicDir, dataDir, version }) {
   let lyricQueue = Promise.resolve();
 
   let bootstrapCache = null;
-  const petDialogue = createPetDialogue({ dataDir: DATA_DIR, personaDir: path.join(PUBLIC_DIR, 'assets', 'memento', 'personas') });
+  const personaStore = createPersonaStore({
+    dataDir: DATA_DIR,
+    personaDir: path.join(PUBLIC_DIR, 'assets', 'memento', 'personas'),
+  });
+  const petMemory = createPetMemory({ dataDir: DATA_DIR });
+  const petOcr = createOcr({ dataDir: DATA_DIR });
+  // 工具需要名册与曲库；bootstrap 里已经有，做成惰性读取。
+  const petTools = createPetTools({
+    memory: petMemory,
+    getLibrary: () => {
+      const data = bootstrapCache;
+      const songBook = data?.songs?.songs || {};
+      return {
+        characters: data?.characters || [],
+        songs: Object.values(songBook).filter((song) => song && song.number),
+      };
+    },
+  });
+  const petDialogue = createPetDialogue({
+    dataDir: DATA_DIR,
+    personaDir: path.join(PUBLIC_DIR, 'assets', 'memento', 'personas'),
+    personaStore,
+    memory: petMemory,
+    tools: petTools,
+  });
   const petVoice = createPetVoice({ dataDir: DATA_DIR, publicDir: PUBLIC_DIR });
+  const netease = createNeteaseService({ dataDir: DATA_DIR });
 
   async function readJson(file, fallback) {
     try {
@@ -82,18 +112,25 @@ export function createLibrary({ publicDir, dataDir, version }) {
 
   async function bootstrap() {
     if (bootstrapCache) return bootstrapCache;
-    const [charactersRaw, songsRaw, manifest, audit, lyrics] = await Promise.all([
+    const [charactersRaw, songsRaw, manifest, audit, lyrics, voiceInfo] = await Promise.all([
       readJson(path.join(PUBLIC_DIR, 'assets', 'memento', 'characters.json'), { characters: [] }),
       readJson(path.join(PUBLIC_DIR, 'assets', 'memento', 'songs.json'), { songs: {} }),
       readJson(path.join(MEMORY_DIR, 'manifest.json'), null),
       readJson(path.join(MEMORY_DIR, 'audit.json'), null),
       readLyrics(),
+      readJson(path.join(PUBLIC_DIR, 'assets', 'memento', 'us-voice.json'), null),
     ]);
-    const characters = (charactersRaw.characters || []).map((entry) => ({
+    const usVoice = await scanUsVoice(voiceInfo);
+    const characters = await Promise.all((charactersRaw.characters || []).map(async (entry) => ({
       ...entry,
+      // 英配首页语音与日配逐条同号（CV_US_<编号>_Mypage_00x），缺号时该位为空串，前端回落日配。
+      voicesUs: await Promise.all((entry.voices || []).map(async (src) => {
+        const us = src.replace('/CV_JP_', '/CV_US_');
+        return await usVoice.has(us.replace(/^\.\//, '')) ? us : '';
+      })),
       art: `/assets/memento/art/${entry.id}.png`,
       ep: Number(entry.id.slice(-6)) || 0,
-    }));
+    })));
     bootstrapCache = {
       version: 1,
       app: {
@@ -107,8 +144,43 @@ export function createLibrary({ publicDir, dataDir, version }) {
       memory: manifest ? { ...manifest, ...scanResult?.memory } : null,
       audit: audit ? { ...audit, ...scanResult?.audit } : null,
       lyrics,
+      voices: usVoice.summary,
     };
     return bootstrapCache;
+  }
+
+  /** 英配（US）语音资产清单。只做定点探测，不整树扫描。 */
+  async function scanUsVoice(declared) {
+    const probe = async (relative) => {
+      try {
+        const stat = await fs.stat(path.join(PUBLIC_DIR, 'assets', 'memento', relative));
+        return stat.isFile() && stat.size > 1000;
+      } catch {
+        return false;
+      }
+    };
+    const [memorySentinel, mypageSentinel] = await Promise.all([
+      probe('memory/voice_us/CHR_000001/01/001.ogg'),
+      probe('characters/CHR_000001/voice/CV_US_000001_Mypage_002.ogg'),
+    ]);
+    const present = new Map();
+    const summary = {
+      memory: memorySentinel,
+      mypage: mypageSentinel,
+      memoryClips: Number(declared?.memoryClips) || 0,
+      mypageClips: Number(declared?.mypageClips) || 0,
+      generatedAt: declared?.generatedAt || '',
+      languages: [
+        { id: 'jp', label: '日语原声', available: true },
+        { id: 'us', label: '英语配音', available: memorySentinel || mypageSentinel },
+      ],
+    };
+    return { has: async (key) => {
+      if (present.has(key)) return present.get(key);
+      const ok = await probe(key);
+      present.set(key, ok);
+      return ok;
+    }, summary };
   }
 
   async function handlePet(request, url) {
@@ -135,6 +207,16 @@ export function createLibrary({ publicDir, dataDir, version }) {
         case 'POST voice-config': return json(200, petVoice.configure(input));
         case 'POST models': return json(200, await petDialogue.fetchModels({ force: true, signal }));
         case 'POST start-voice': return json(200, await petVoice.startEngine());
+        case 'POST warm-voice': {
+          // 后台预热：不阻塞界面，先把引擎拉起来，第一条回复就不用等模型加载。
+          petVoice.startEngine().catch(() => {});
+          return json(200, { warming: true });
+        }
+        case 'POST ocr': {
+          if (!petOcr.available()) return json(400, { error: '这台机器没有可用的 Windows OCR' });
+          const result = await petOcr.recognize(input.image);
+          return json(200, result);
+        }
       }
       const characterId = request.method === 'GET' ? url.searchParams.get('characterId') : input.characterId;
       const character = (await bootstrap()).characters.find(({ id }) => id === characterId);
@@ -145,15 +227,32 @@ export function createLibrary({ publicDir, dataDir, version }) {
         case 'POST clear':
           petDialogue.resetHistory(characterId);
           return json(200, { turns: [] });
-        case 'POST chat': return json(200, await petDialogue.chat({ characterId, character, message: input.message }, { signal }));
+        case 'POST chat': return json(200, await petDialogue.chat({
+          characterId, character, message: input.message, attachments: input.attachments,
+        }, { signal }));
+        case 'POST proactive': return json(200, await petDialogue.proactive({
+          characterId, character, idleMinutes: input.idleMinutes, hint: input.hint,
+        }, { signal }));
         case 'POST test': return json(200, await petDialogue.testConnection(character, { signal }));
         case 'GET voice-status':
           await petVoice.probe();
           return json(200, petVoice.status(characterId));
+        case 'GET prompt':
+          return json(200, {
+            prompt: petDialogue.systemPromptFor(characterId, character.name || ''),
+          });
+        case 'GET facts':
+          return json(200, { facts: petMemory.list(characterId) });
+        case 'POST facts':
+          if (input.clear) return json(200, petMemory.clear(characterId));
+          if (input.fact) return json(200, petMemory.remember(characterId, input.fact));
+          if (input.remove) return json(200, petMemory.forget(characterId, String(input.remove)));
+          return json(400, { error: '要记住或删除一条事实' });
         case 'POST speak': {
           const voice = await petVoice.synthesize(input.text, {
             characterId, mood: input.mood, speed: input.rate, fragmentInterval: input.fragmentInterval,
-            signal, autoStart: false,
+            // 引擎还没起时顺手拉起来，而不是直接报错让她没声音。
+            signal, autoStart: true,
           });
           signal.throwIfAborted();
           return new Response(voice.buffer, { headers: { 'content-type': 'audio/wav', 'cache-control': 'no-store' } });
@@ -166,9 +265,76 @@ export function createLibrary({ publicDir, dataDir, version }) {
     }
   }
 
+  /**
+   * 角色设定 / 角色卡 / 记忆的导入导出。
+   * 只允许应用本地访问，写操作限制在 data 目录里的两份 JSON。
+   */
+  async function handleStudio(request, url) {
+    const origin = request.headers.get('origin');
+    const expectedOrigin = `${url.protocol}//${url.host}`;
+    const fetchSite = request.headers.get('sec-fetch-site');
+    if (request.headers.get('x-anemone-pet') !== '1'
+      || (origin && origin !== expectedOrigin)
+      || (fetchSite && fetchSite !== 'same-origin')) {
+      return json(403, { error: '角色设定只允许应用本地访问。' });
+    }
+    const parts = url.pathname.split('/').filter(Boolean); // api, <group>, <action|id>, ...
+    const group = parts[1];
+    let input = {};
+    if (request.method === 'POST' || request.method === 'PUT') {
+      try { input = await bodyJson(request); } catch { return json(400, { error: '请求内容格式不正确。' }); }
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        return json(400, { error: '请求内容格式不正确。' });
+      }
+    }
+    try {
+      if (group === 'persona') {
+        const id = String(parts[2] || '').toUpperCase();
+        if (request.method === 'GET') return json(200, personaStore.describe(id));
+        if (request.method === 'PUT' || request.method === 'POST') {
+          if (parts[3] === 'reset') return json(200, personaStore.reset(id));
+          return json(200, personaStore.save(id, input));
+        }
+        return json(405, { error: '不支持的方法' });
+      }
+      if (group === 'cards') {
+        const id = String(parts[2] || '').toUpperCase();
+        if (request.method === 'GET' && id) return json(200, personaStore.exportCard(id));
+        if (request.method === 'POST' && (parts[2] === 'import' || parts[2] === undefined)) {
+          const saved = personaStore.importCard(input.card ?? input, { targetId: input.targetId });
+          return json(200, saved);
+        }
+        return json(400, { error: '角色卡请求格式不正确' });
+      }
+      if (group === 'memory-io') {
+        if (request.method === 'GET') {
+          const id = String(url.searchParams.get('characterId') || '').toUpperCase();
+          return json(200, personaStore.exportMemory(id));
+        }
+        if (request.method === 'POST') {
+          const mode = input.mode === 'replace' ? 'replace' : 'merge';
+          const result = personaStore.importMemory(input.memory ?? input, { mode, targetId: input.targetId });
+          petDialogue.reloadHistory();
+          return json(200, result);
+        }
+        return json(405, { error: '不支持的方法' });
+      }
+      return json(404, { error: '找不到角色设定接口' });
+    } catch (error) {
+      return json(400, { error: String(error?.message || error).slice(0, 240) });
+    }
+  }
+
   async function handleApi(request, url) {
     const { pathname } = url;
     if (pathname.startsWith('/api/pet/')) return handlePet(request, url);
+    if (pathname.startsWith('/api/persona/')
+      || pathname.startsWith('/api/cards/')
+      || pathname === '/api/memory-io'
+      || pathname.startsWith('/api/memory-io/')) {
+      return handleStudio(request, url);
+    }
+    if (pathname === '/api/netease' || pathname.startsWith('/api/netease/')) return netease.handle(request, url);
     if (pathname === '/api/health') {
       return json(200, { ok: true, app: 'anemone-echo', time: new Date().toISOString() });
     }
@@ -225,7 +391,9 @@ export function createLibrary({ publicDir, dataDir, version }) {
       if (!incoming || typeof incoming !== 'object') return json(400, { error: 'bad payload' });
       const songId = String(incoming.songId || '');
       const language = incoming.language === 'en' ? 'en' : 'ja';
-      if (!/^\d{1,4}$/.test(songId)) return json(400, { error: 'bad song id' });
+      // Local character songs use their numeric catalogue number; NetEase and
+      // imported local tracks keep a prefixed key so both worlds can coexist.
+      if (!/^(?:\d{1,4}|ne-\d{1,20}|lm-[A-Za-z0-9_-]{1,80})$/.test(songId)) return json(400, { error: 'bad song id' });
       if (!current.songs) current.songs = {};
       if (!current.songs[songId]) current.songs[songId] = {};
       const operation = incoming.operation || 'save';

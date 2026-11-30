@@ -180,6 +180,36 @@ async function main() {
     if (empty) throw new Error(`${empty} empty chapters`);
     return `${beats.toLocaleString('en-US')} beats · all referenced audio present`;
   });
+  await expect('scene timelines', async () => {
+    let pages = 0;
+    let captions = 0;
+    let layout = 0;
+    const missingBgm = new Set();
+    for (const file of chapterFiles) {
+      const chapter = JSON.parse(await fs.readFile(file, 'utf8'));
+      const timeline = chapter.timeline;
+      if (!timeline || timeline.version < 3 || !timeline.pages?.length) throw new Error(`${file} has no v3 timeline`);
+      pages += timeline.pages.length;
+      for (const map of Object.values(timeline.layout || {})) layout += Object.keys(map || {}).length;
+      for (const page of timeline.pages) {
+        for (const cue of page.captions || []) if (!cue.off) captions += 1;
+        for (const cue of [page.bgm]) {
+          if (cue?.src && !await exists(path.join(PUBLIC, cue.src.replace(/^\//, '')))) missingBgm.add(cue.src);
+        }
+      }
+    }
+    if (missingBgm.size) throw new Error(`${missingBgm.size} BGM/SE files missing`);
+    if (!pages || !captions) throw new Error('empty scene timeline');
+    return `${chapterFiles.length} chapters · ${pages.toLocaleString('en-US')} pages · ${captions.toLocaleString('en-US')} lines · ${layout.toLocaleString('en-US')} layout slots`;
+  });
+  await expect('memory audio + particles', async () => {
+    const map = JSON.parse(await fs.readFile(path.join(MEMORY, 'audio-map.json'), 'utf8'));
+    for (const ref of [...Object.values(map.bgm || {}), ...Object.values(map.se || {})]) {
+      if (ref.src && !await exists(path.join(PUBLIC, ref.src.replace(/^\//, '')))) throw new Error(ref.src);
+    }
+    if (!await exists(path.join(MEMORY, 'particles', 'memory_particle.png'))) throw new Error('memory_particle.png');
+    return `${Object.keys(map.bgm || {}).length} BGM refs · particle texture`;
+  });
   let voiceCount = 0;
   await expect('voice files', async () => {
     const chars = await fs.readdir(path.join(MEMORY, 'voice'));
@@ -255,6 +285,23 @@ async function main() {
     await expect('lyrics override file', async () => {
       if (!await exists(path.join(ROOT, 'data', 'lyrics-overrides.json'))) throw new Error('missing');
       return 'data/lyrics-overrides.json';
+    });
+    await expect('lyrics prefixed keys · netease / local', async () => {
+      const marker = `__CHECK_NE_${Date.now()}`;
+      for (const songId of ['ne-1234567890', 'lm-mfa0test-track']) {
+        const save = await (await fetch(`${BASE}/api/lyrics`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ songId, language: 'ja', operation: 'save', lines: [{ time: 2, text: marker }] }),
+        })).json();
+        if (!save.ok) throw new Error(`${songId} save rejected`);
+        if (save.songs?.[songId]?.ja?.lines?.[0]?.text !== marker) throw new Error(`${songId} not stored`);
+        const reset = await (await fetch(`${BASE}/api/lyrics`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ songId, language: 'ja', operation: 'reset' }),
+        })).json();
+        if (!reset.ok || reset.songs?.[songId]) throw new Error(`${songId} reset failed`);
+      }
+      return 'ne-* / lm-* round-trip OK';
     });
   } catch (error) {
     fail('server checks', error.message);

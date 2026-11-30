@@ -10,6 +10,18 @@
   <link rel="icon" href="/assets/brand/icon-64.png" sizes="64x64" type="image/png">
   <link rel="apple-touch-icon" href="/assets/brand/icon-256.png">
   <link rel="manifest" href="/manifest.webmanifest">
+  <!-- Critical shell styles: the opening frame must already fill the window
+       before the external stylesheets arrive (first paint is the loading page). -->
+  <style>
+    html, body { margin: 0; height: 100%; background: #f6f0e6; overflow: hidden; }
+    #boot { position: fixed; inset: 0; z-index: 120; overflow: hidden; background: #f6f0e6; }
+    #boot > .boot__stage, #boot > .boot__intro { position: absolute; inset: 0; overflow: hidden; }
+    #boot .boot__poster, #boot .boot__film,
+    #boot .boot__intro-poster, #boot .boot__intro-film {
+      position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 50% 50%;
+    }
+    #boot .boot__intro-poster, #boot .boot__film, #boot .boot__intro-film { z-index: 1; }
+  </style>
   <link rel="preload" href="/assets/memento/fonts/memento-serif.ttf" as="font" type="font/ttf" crossorigin>
   <link rel="preload" href="/assets/memento/fonts/memento-display.otf" as="font" type="font/otf" crossorigin>
   <link rel="stylesheet" href="/styles/app.css">
@@ -86,7 +98,7 @@
 
     <div class="boot__foot" aria-hidden="true">
       <span>© Bank of Innovation, Inc.</span>
-      <span id="bootVersion">Ver.1.4.2</span>
+      <span id="bootVersion">Ver.2.5.0</span>
     </div>
 
     <div class="boot__sweep" aria-hidden="true"></div>
@@ -140,10 +152,6 @@
             <button type="button" id="btnStageActions" title="角色操作（舞台右键）" aria-label="角色操作" aria-expanded="false" aria-controls="stageActions" aria-haspopup="menu"><span class="stage-orbit" aria-hidden="true"></span></button>
           </div>
 
-          <button type="button" class="stage__monologue" id="btnStageMonologue" hidden title="独白 · Monologue" aria-label="独白">
-            <img src="/assets/gameui/icon_monologue.png" alt="">
-          </button>
-
           <div class="stage__caption theatre__caption" id="theatreCaption" aria-live="polite">
             <img class="stage__caption-avatar" id="captionAvatar" alt="">
             <div>
@@ -160,6 +168,38 @@
 
           <div class="stage__bottom-fade" aria-hidden="true"></div>
         </div>
+
+        <aside class="stage-chat" id="petChat" hidden aria-labelledby="petChatName">
+          <header class="stage-chat__head">
+            <img class="stage-chat__avatar" id="petChatAvatar" alt="" hidden>
+            <div class="stage-chat__identity">
+              <span class="stage-chat__kicker">DIALOGUE · 桌宠 AI</span>
+              <h2 id="petChatName">对话</h2>
+              <p id="petChatMode">离线台词</p>
+            </div>
+            <button type="button" class="stage-chat__tool" id="petChatSettings" title="桌宠 AI 设置" aria-label="桌宠 AI 设置">
+              <img src="/assets/gameui/icon_gear.png" alt="">
+            </button>
+            <button type="button" class="stage-chat__tool" id="petChatClear" title="清空当前角色的对话" disabled>清空</button>
+            <button type="button" class="stage-chat__tool stage-chat__tool--close" id="petChatClose" aria-label="关闭对话">
+              <img src="/assets/gameui/icon_close.png" alt="">
+            </button>
+          </header>
+          <div class="stage-chat__log" id="petChatLog" role="log" aria-label="聊天记录" tabindex="0"></div>
+          <p class="stage-chat__status" id="petChatStatus" role="status" hidden></p>
+          <form class="stage-chat__compose" id="petChatForm">
+            <div class="pet-attach" id="petChatAttachments" hidden aria-label="待发送的附件"></div>
+            <textarea id="petChatInput" rows="2" maxlength="300" placeholder="和她说一句话，或把图片/文件拖进来…" aria-label="聊天消息"></textarea>
+            <div class="stage-chat__actions">
+              <button type="button" class="stage-chat__tool stage-chat__tool--attach" id="petChatAttach" title="附带图片或文件" aria-label="附带图片或文件">
+                <svg viewBox="0 0 16 16" aria-hidden="true" width="14" height="14"><path d="M9.5 3.5 5 8a2.12 2.12 0 0 0 3 3l4.6-4.6a3.18 3.18 0 0 0-4.5-4.5L3.2 6.8a4.24 4.24 0 0 0 6 6L13.4 8.6" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+              </button>
+              <input type="file" id="petChatAttachInput" accept="image/*,.pdf,.txt,.md,.json,.csv,.log,.yaml,.yml,.xml,.html,.css,.js,.py,.ts,.c,.cpp,.cs,.go,.rs,.sh,.ps1,.srt,.lrc" multiple hidden>
+              <small>Enter 发送 · Shift+Enter 换行</small>
+              <button type="submit" class="stage-chat__send" id="petChatSend" disabled>发送</button>
+            </div>
+          </form>
+        </aside>
 
         <section class="cast-drawer" id="castDrawer" hidden aria-label="选择角色">
           <div class="cast-drawer__head">
@@ -202,10 +242,45 @@
             <div class="section-tools">
               <label class="search-box"><img src="/assets/gameui/icon_search.png" alt=""><input id="songSearch" type="search" placeholder="搜索角色 / 歌名 / 歌手"></label>
               <div class="segmented" id="songLangFilter"><button type="button" data-value="ja" class="is-active">日本語</button><button type="button" data-value="en">English</button></div>
+              <button type="button" class="soft-btn" id="btnLocalMedia" title="导入并播放自己的音频"><img src="/assets/gameui/music_play.png" alt="">本地曲目</button>
             </div>
           </div>
           <div class="song-summary" id="songSummary"></div>
           <div class="song-grid" id="songGrid"></div>
+        </div>
+      </section>
+
+      <section class="view page-view" id="view-playlists" data-view="playlists" hidden>
+        <div class="page-shell">
+          <div class="section-head">
+            <div class="section-head__title">
+              <span class="section-mark"><img src="/assets/gameui/music_player.png" alt=""></span>
+              <div>
+                <span class="eyebrow">NETEASE PLAYLISTS</span>
+                <h2>网易云歌单</h2>
+                <p>连接你的网易云账号，在这里打开自己的歌单；点一首歌就会接进底部播放器。</p>
+              </div>
+            </div>
+            <div class="section-tools" id="neteaseAccountTools"></div>
+          </div>
+          <div class="netease-search" id="neteaseSearch">
+            <label class="search-box netease-search__box">
+              <img src="/assets/gameui/icon_search.png" alt="">
+              <input id="neteaseSearchInput" type="search" placeholder="搜索网易云曲目 / 歌手 / 专辑，回车开始搜" aria-label="搜索网易云曲目" autocomplete="off">
+            </label>
+            <button type="button" class="action-btn action-btn--primary" id="neteaseSearchGo">搜索</button>
+          </div>
+          <div class="netease-search-panel" id="neteaseSearchPanel" hidden>
+            <div class="netease-search-head">
+              <span id="neteaseSearchMeta"></span>
+              <button type="button" class="soft-btn" id="neteaseSearchClose">收起</button>
+            </div>
+            <div class="netease-search-list" id="neteaseSearchList"></div>
+            <div class="netease-search-more" id="neteaseSearchMore" hidden>
+              <button type="button" class="soft-btn" id="neteaseSearchMoreBtn">加载更多</button>
+            </div>
+          </div>
+          <div class="netease-page" id="neteasePage"></div>
         </div>
       </section>
 
@@ -334,6 +409,10 @@
           <span class="game-nav__ico"><img class="ico-off" src="/assets/gameui/game/nav-music.png" alt=""><img class="ico-on" src="/assets/gameui/game/nav-music.png" alt=""></span>
           <em>歌曲</em>
         </button>
+        <button type="button" class="rail__item" data-route="playlists">
+          <span class="game-nav__ico"><img class="ico-off" src="/assets/gameui/music_player.png" alt=""><img class="ico-on" src="/assets/gameui/music_player.png" alt=""></span>
+          <em>歌单</em>
+        </button>
         <button type="button" class="rail__item" data-route="memory">
           <span class="game-nav__ico"><img class="ico-off" src="/assets/gameui/game/nav-memory.png" alt=""><img class="ico-on" src="/assets/gameui/game/nav-memory.png" alt=""></span>
           <em>回忆</em>
@@ -380,15 +459,17 @@
 
     <div class="stage-wheel" id="stageActions" role="menu" aria-label="角色操作" hidden>
       <div class="stage-wheel__hub" aria-hidden="true"><span>✦</span></div>
-      <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnOpenMemory"><img src="/assets/gameui/art_projector.png" alt=""><span>回忆</span></button>
+      <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnOpenMemory"><img src="/assets/gameui/icon_memory.png" alt=""><span>回忆</span></button>
       <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnPoem"><img src="/assets/gameui/icon_lament.png" alt=""><span>抒情诗</span></button>
       <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnTapVoice"><img src="/assets/gameui/icon_sound_on.png" alt=""><span>听她说</span></button>
-      <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnPetStage"><img src="/assets/gameui/icon_pet.png" alt=""><span>桌宠</span></button>
+      <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnStageChat" aria-controls="petChat" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="M7 9h10M7 13h6"/></svg><span>对话</span></button>
       <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnCast"><img src="/assets/gameui/icon_switch.png" alt=""><span>换人</span></button>
-      <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnMotionPreview" aria-haspopup="dialog"><img src="/assets/gameui/music_play.png" alt=""><span>动作</span></button>
+      <button type="button" role="menuitem" tabindex="-1" class="stage-tool" id="btnMotionPreview" aria-haspopup="dialog"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5-11-6.5Z"/></svg><span>动作</span></button>
     </div>
 
   </div>
+
+  <div class="entry-fx" id="entryFx" aria-hidden="true"></div>
 
   <div class="sheet-backdrop" id="sheetBackdrop" hidden></div>
 
@@ -411,12 +492,24 @@
         <label class="switch"><input type="checkbox" id="settingAuto" checked><span></span></label>
       </div>
       <div class="setting-row">
-        <div><strong>回忆字幕语言</strong><p>官方简体中文或日文原文，语音始终保持日语原声。</p></div>
+        <div><strong>回忆字幕语言</strong><p>官方简体中文或日文原文；字幕与配音是两件事。</p></div>
         <div class="segmented segmented--small" id="settingMemoryLang"><button type="button" data-value="cn" class="is-active">简中</button><button type="button" data-value="jp">日本語</button></div>
+      </div>
+      <div class="setting-row" id="settingVoiceRow">
+        <div><strong>角色配音</strong><p id="settingVoiceHint">首页语音、回忆语音与桌宠共用的配音语种。</p></div>
+        <div class="segmented segmented--small" id="settingVoiceLang"><button type="button" data-value="jp" class="is-active">日语原声</button><button type="button" data-value="us">英语配音</button></div>
       </div>
       <div class="setting-row">
         <div><strong>弱化环境装饰</strong><p>减少纸张纹理与金箔层，适合低配设备。</p></div>
         <label class="switch"><input type="checkbox" id="settingLow"><span></span></label>
+      </div>
+      <div class="setting-row">
+        <div><strong>主动搭话</strong><p>安静一段时间后，她会自己开口说一句；有互动就重新计时。</p></div>
+        <label class="switch"><input type="checkbox" id="settingProactive" checked><span></span></label>
+      </div>
+      <div class="setting-row">
+        <div><strong>桌宠 AI</strong><p>接入兼容接口；首页「对话」与桌宠窗口共用这套设置。</p></div>
+        <button type="button" class="soft-btn" id="btnDialogueSettings">对话设置</button>
       </div>
       <div class="setting-row">
         <div><strong>桌宠位置</strong><p>如果它跑到屏幕外，可以放回主显示器右下角。</p></div>
@@ -427,6 +520,95 @@
         <span class="sheet__version" id="appVersion"></span>
       </div>
     </div>
+  </section>
+
+  <section class="sheet stage-chat-sheet" id="dialogueSheet" hidden aria-label="桌宠 AI 设置">
+    <header class="sheet__head">
+      <div>
+        <span class="eyebrow">DESKTOP FAMILIAR · DIALOGUE</span>
+        <h2>桌宠 AI</h2>
+        <p class="sheet__sub">接入兼容 OpenAI 的接口；未配置时她会用角色原声台词回应。</p>
+      </div>
+      <button type="button" class="icon-btn sheet__close" data-close-sheet aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button>
+    </header>
+    <div class="sheet__body">
+      <nav class="stage-chat-sheet__tabs" aria-label="设置分类">
+        <button type="button" class="soft-btn" data-pet-settings-tab="dialogue" aria-pressed="true">AI 对话</button>
+        <button type="button" class="soft-btn" data-pet-settings-tab="voice" aria-pressed="false">语音</button>
+      </nav>
+      <form id="petDialogueForm" data-pet-settings-page="dialogue" autocomplete="off">
+        <label class="pet-field"><span>兼容接口地址</span><input class="pet-text-input" id="petAiUrl" type="url" placeholder="https://…/v1" spellcheck="false"></label>
+        <label class="pet-field"><span>模型</span><input class="pet-text-input" id="petAiModel" type="text" spellcheck="false"></label>
+        <label class="pet-field"><span>接口密钥</span><input class="pet-text-input" id="petAiKey" type="password" autocomplete="new-password"></label>
+        <label class="pet-field pet-field--row"><span>清除已保存的密钥</span><input class="pet-check" id="petAiClearKey" type="checkbox"></label>
+        <div class="pet-setting-actions">
+          <button type="submit" class="soft-btn">保存</button>
+          <button type="button" class="soft-btn" id="petAiModels">列出模型</button>
+          <button type="button" class="soft-btn" id="petAiTest">测试连接</button>
+        </div>
+        <div class="pet-setting-actions" id="petModelOptions" hidden></div>
+        <p class="pet-setting-message" id="petAiMessage" role="status"></p>
+      </form>
+      <form id="petVoiceForm" data-pet-settings-page="voice" hidden>
+        <label class="pet-field pet-field--row"><span>播放对话语音</span><input class="pet-check" id="petVoiceEnabled" type="checkbox" checked></label>
+        <label class="pet-field"><span>本机语音接口</span><input class="pet-text-input" id="petVoiceUrl" type="url" placeholder="http://127.0.0.1:9880" spellcheck="false"></label>
+      <label class="pet-field"><span>语音引擎目录（可选：GPT-SoVITS 仓库或 SakuraTTS 整合包）</span><input class="pet-text-input" id="petVoiceEngineDir" type="text" placeholder="例：D:\\GPT-SoVITS；留空则自动查找" spellcheck="false"></label>
+        <div class="pet-setting-actions">
+          <button type="submit" class="soft-btn">保存</button>
+          <button type="button" class="soft-btn" id="petVoiceStart">启动引擎</button>
+          <button type="button" class="soft-btn" id="petVoiceTest">试听</button>
+        </div>
+        <p class="pet-setting-message" id="petVoiceMessage" role="status"></p>
+      </form>
+      <p class="stage-chat-sheet__note">设置保存在本机；首页「对话」与桌宠窗口共用同一套接口与语音引擎。</p>
+    </div>
+  </section>
+
+  <section class="sheet netease-login-sheet" id="neteaseLoginSheet" hidden aria-label="连接网易云">
+    <header class="sheet__head">
+      <div>
+        <span class="eyebrow">NETEASE CLOUD</span>
+        <h2>连接网易云</h2>
+        <p class="sheet__sub">扫码登录，或粘贴浏览器里的 MUSIC_U Cookie。</p>
+      </div>
+      <button type="button" class="icon-btn sheet__close" data-close-sheet aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button>
+    </header>
+    <div class="sheet__body netease-login">
+      <nav class="netease-tabs" aria-label="登录方式">
+        <button type="button" class="soft-btn is-active" data-netease-tab="qr">扫码登录</button>
+        <button type="button" class="soft-btn" data-netease-tab="cookie">Cookie 登录</button>
+      </nav>
+      <div class="netease-login__page" data-netease-page="qr">
+        <div class="netease-qr" id="neteaseQrBox"><p class="netease-qr__placeholder">正在生成二维码…</p></div>
+        <p class="netease-status" id="neteaseQrStatus" role="status">正在连接网易云…</p>
+        <div class="netease-login__acts"><button type="button" class="soft-btn" id="neteaseQrRefresh">刷新二维码</button></div>
+      </div>
+      <div class="netease-login__page" data-netease-page="cookie" hidden>
+        <p class="netease-hint">在浏览器登录 music.163.com → F12 → Application → Cookies，复制 <code>MUSIC_U=…</code> 整行粘贴。</p>
+        <textarea class="netease-cookie-input" id="neteaseCookieInput" rows="4" spellcheck="false" placeholder="MUSIC_U=..."></textarea>
+        <div class="netease-login__acts"><button type="button" class="action-btn action-btn--primary" id="neteaseCookieSubmit">使用 Cookie 连接</button></div>
+        <p class="netease-status" id="neteaseCookieStatus" role="status"></p>
+      </div>
+      <p class="netease-risk" id="neteaseRiskNotice"></p>
+    </div>
+  </section>
+
+  <section class="sheet sheet--wide netease-playlist-sheet" id="neteasePlaylistSheet" hidden aria-label="网易云歌单详情">
+    <header class="sheet__head netease-pl-head">
+      <div class="netease-pl-id">
+        <span class="netease-pl-cover"><img id="neteasePlCover" alt=""></span>
+        <div>
+          <span class="eyebrow">NETEASE PLAYLIST</span>
+          <h2 id="neteasePlTitle">—</h2>
+          <p class="sheet__sub" id="neteasePlMeta">—</p>
+        </div>
+      </div>
+      <div class="netease-pl-actions">
+        <button type="button" class="action-btn action-btn--primary" id="neteasePlayAll" disabled>播放全部</button>
+        <button type="button" class="icon-btn sheet__close" data-close-sheet aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button>
+      </div>
+    </header>
+    <div class="sheet__body netease-tracks" id="neteaseTrackList"></div>
   </section>
 
   <section class="sheet sheet--wide" id="lyricsSheet" hidden aria-label="歌词编辑">
@@ -447,8 +629,29 @@
       </div>
       <div class="lyrics-editor__head"><span>#</span><span>时间</span><span>歌词文本（清空即删除）</span><span></span></div>
       <div class="lyrics-editor__list" id="lyricsEditorList"></div>
-      <p class="lyrics-editor__hint">歌词修改保存在本机，可随时恢复官方歌词。</p>
+      <p class="lyrics-editor__hint">角色曲、网易云曲目与本地导入曲目的歌词修改都保存在本机，可随时恢复官方或清除修改。</p>
       <input type="file" id="lyricsFileInput" accept=".lrc,.txt,text/plain" hidden>
+    </div>
+  </section>
+
+  <section class="sheet sheet--wide local-media-sheet" id="localMediaSheet" hidden aria-label="本地曲目">
+    <header class="sheet__head">
+      <div>
+        <span class="eyebrow">LOCAL AUDIO · 本机曲目</span>
+        <h2>本地曲目</h2>
+        <p class="sheet__sub">导入自己的音频文件接进底部播放器；其中一首可以设为等待开始页面的主题曲。</p>
+      </div>
+      <button type="button" class="icon-btn sheet__close" data-close-sheet aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button>
+    </header>
+    <div class="sheet__body local-media">
+      <div class="local-media__bar">
+        <button type="button" class="action-btn action-btn--primary" id="btnLocalImport">＋ 导入音频</button>
+        <span class="local-media__theme" id="localThemeState">开场主题曲：官方 Anemone</span>
+        <button type="button" class="soft-btn" id="btnLocalThemeReset" hidden>恢复官方主题曲</button>
+        <input type="file" id="localAudioInput" accept="audio/*,.mp3,.m4a,.aac,.flac,.wav,.ogg,.oga,.opus,.weba" multiple hidden>
+      </div>
+      <p class="local-media__hint">文件只保存在这台设备（IndexedDB），不会上传，也不会写入游戏素材目录；清空浏览器数据会一并移除。</p>
+      <div class="local-media__list" id="localTrackList"></div>
     </div>
   </section>
 
@@ -460,6 +663,59 @@
   </section>
 
   <section class="sheet sheet--wide" id="archiveSheet" hidden aria-label="角色详情"><div id="archiveDetail"></div></section>
+
+  <section class="sheet sheet--wide persona-sheet" id="personaSheet" hidden aria-label="角色设定与角色卡">
+    <header class="sheet__head">
+      <div>
+        <span class="eyebrow">CHARACTER STUDIO</span>
+        <h2 id="personaTitle">角色设定</h2>
+        <p class="sheet__sub" id="personaSubtitle">改的是本机这份设定，随时可以恢复官方版本。</p>
+      </div>
+      <button type="button" class="icon-btn sheet__close" data-close-sheet aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button>
+    </header>
+    <div class="sheet__body persona-sheet__body" id="personaBody">
+      <div class="persona-grid">
+        <label class="persona-field"><span>显示名</span><input class="pet-text-input" id="personaName" type="text" maxlength="40" placeholder="沿用官方名字"></label>
+        <label class="persona-field"><span>她对你的称呼</span><input class="pet-text-input" id="personaAddress" type="text" maxlength="24" placeholder="例如：领主人 / 主人 / 老大"></label>
+      </div>
+      <label class="persona-field"><span>人物介绍</span><textarea class="pet-text-input persona-input--area" id="personaDescription" rows="4" maxlength="1200" placeholder="留空则使用官方介绍。"></textarea></label>
+      <label class="persona-field"><span>性格与设定（会写进对话提示词）</span><textarea class="pet-text-input persona-input--area" id="personaPersonality" rows="3" maxlength="1200" placeholder="她怎么想事情、在意什么、会为什么生气或心软。"></textarea></label>
+      <label class="persona-field"><span>说话方式</span><textarea class="pet-text-input persona-input--area" id="personaStyle" rows="3" maxlength="800" placeholder="句子长短、称呼、口癖、标点习惯。"></textarea></label>
+      <label class="persona-field"><span>开场白</span><textarea class="pet-text-input persona-input--area" id="personaGreeting" rows="2" maxlength="400" placeholder="第一次打开对话时她会说的那句话。"></textarea></label>
+      <label class="persona-field"><span>示例对话</span><textarea class="pet-text-input persona-input--area" id="personaExample" rows="3" maxlength="1200" placeholder="用户：…… / 她：……"></textarea></label>
+      <label class="persona-field"><span>口吻样本（每行一句，最多 12 行）</span><textarea class="pet-text-input persona-input--area" id="personaVoiceLines" rows="4" maxlength="2400" placeholder="留空则沿用官方首页台词。"></textarea></label>
+      <label class="persona-field"><span>补充说明</span><textarea class="pet-text-input persona-input--area" id="personaNotes" rows="2" maxlength="800" placeholder="任何要她记住的设定。"></textarea></label>
+
+      <div class="persona-actions">
+        <button type="button" class="soft-btn" id="personaSave">保存设定</button>
+        <button type="button" class="soft-btn" id="personaReset">恢复官方</button>
+        <button type="button" class="soft-btn" id="personaPreview">看一眼提示词</button>
+      </div>
+
+      <section class="persona-cards">
+        <h3>角色卡 <span>导出/导入这一个角色的设定</span></h3>
+        <div class="persona-actions">
+          <button type="button" class="soft-btn" id="personaExportJson">导出角色卡 · JSON</button>
+          <button type="button" class="soft-btn" id="personaExportPng">导出角色卡 · PNG</button>
+          <button type="button" class="soft-btn" id="personaImport">导入角色卡</button>
+          <input type="file" id="personaImportFile" accept=".json,.png,application/json,image/png" hidden>
+        </div>
+      </section>
+
+      <section class="persona-cards">
+        <h3>角色记忆 <span>只在本机，导出后可以带走到别的设备</span></h3>
+        <div class="persona-actions">
+          <button type="button" class="soft-btn" id="personaMemoryExport">导出这段记忆</button>
+          <button type="button" class="soft-btn" id="personaMemoryImport">导入记忆</button>
+          <input type="file" id="personaMemoryFile" accept=".json,application/json" hidden>
+        </div>
+        <label class="persona-field persona-field--row"><span>导入时合并到现有记录（不勾选则整体替换）</span><input class="pet-check" id="personaMemoryMerge" type="checkbox" checked></label>
+      </section>
+
+      <pre class="persona-prompt" id="personaPrompt" hidden></pre>
+      <p class="persona-status" id="personaStatus" role="status"></p>
+    </div>
+  </section>
 
   <section class="sheet poem-sheet" id="poemSheet" hidden aria-label="角色抒情诗">
     <header class="sheet__head">
@@ -475,6 +731,8 @@
     <div class="mt-bg-wash" aria-hidden="true"></div>
     <div class="mt-fog mt-fog--a" aria-hidden="true"></div>
     <div class="mt-fog mt-fog--b" aria-hidden="true"></div>
+    <div class="mt-particles" id="mtParticles" aria-hidden="true"></div>
+    <div class="mt-grain" aria-hidden="true"></div>
     <div class="mt-petals" id="mtPetals" aria-hidden="true"></div>
 
     <header class="memory-head">
@@ -502,6 +760,8 @@
       <div class="memory-copy__lines" id="mtText"></div>
       <p class="memory-copy__original" id="mtTextJp" hidden></p>
     </div>
+
+    <i class="mt-next-hint" id="mtNextHint" aria-hidden="true"></i>
 
     <div class="mt-intro" id="mtIntro" hidden>
       <span class="mt-intro__kicker">MEMENTO MEMORY</span>

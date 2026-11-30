@@ -11,8 +11,8 @@ const RUNTIME_SCRIPTS = [
   '/assets/memento/vendor/live2d-engine.min.js',
 ];
 
-const MODEL_SCALE_MIN = 0.62;
-const MODEL_SCALE_MAX = 1.8;
+const MODEL_SCALE_MIN = 0.55;
+const MODEL_SCALE_MAX = 2.4;
 
 // Cubism motion cross-fade lengths, in seconds. The game's motion files are
 // authored with FadeInTime / FadeOutTime = 0, which makes every transition snap
@@ -152,11 +152,14 @@ export function expressionLabel(group) {
 }
 
 export class Live2DActor {
-  constructor(host, { onStatus = () => {}, maxFPS = 60, resolution = 1.5 } = {}) {
+  constructor(host, { onStatus = () => {}, maxFPS = 60, resolution = 1.5, hideBackdrop = true } = {}) {
     this.host = host;
     this.onStatus = onStatus;
     this.maxFPS = maxFPS;
     this.resolution = resolution;
+    // 模型里烤着的 MyPage 背景：舞台默认藏掉；桌宠可以让用户选择显示。
+    this.hideBackdrop = hideBackdrop !== false;
+    this.showBackdrop = !this.hideBackdrop;
     this.app = null;
     this.model = null;
     this.character = null;
@@ -218,6 +221,8 @@ export class Live2DActor {
     this.onFit = null;
     this.backdropCore = null;
     this.backdropIndices = [];
+    this.backdropOriginals = null;
+    this.backdropPartOriginals = null;
     this.backdropDrawableIds = new Set([
       'ef_back_main2',
       'ef_back_picture_frame_g_a',
@@ -520,7 +525,9 @@ export class Live2DActor {
       // Game Memory framing: keep the authored camera, captions own the left.
       const mobileMemory = width < 640;
       const fitWidth = width * (mobileMemory ? 1 : 0.94);
-      const fitHeight = height * (wide ? 0.85 : mobileMemory ? 0.66 : 0.96);
+      // The game gives the top of the head a little air; 96% was clipping
+      // tall hairstyles at the very top of the viewport.
+      const fitHeight = height * (wide ? 0.85 : mobileMemory ? 0.66 : 0.87);
       const fitScale = Math.min(fitWidth / rotatedWidth, fitHeight / rotatedHeight);
       autoFitScale = fitScale / Math.max(1, layoutScale);
       scale = autoFitScale * layoutScale * this.displayScale * this.focus.zoom;
@@ -540,6 +547,7 @@ export class Live2DActor {
         : Math.max(renderedHeight * 0.5 + inset, Math.min(height - renderedHeight * 0.5 - inset, desiredY));
       // Phones stack the character above the caption card instead of behind it.
       if (mobileMemory && !wide) centerY = height * 0.4 + this.focus.y * height * 0.7;
+      else if (memory && !wide) centerY += height * 0.02;
       this.model.position.set(centerX - rotatedOffsetX, centerY - rotatedOffsetY);
     } else if (this.frameMode === 'game') {
       // MementoMori's own MyPage camera, ported from lucky-koi's memento mode:
@@ -573,19 +581,23 @@ export class Live2DActor {
       centerX = positionX + rotatedOffsetX;
       centerY = positionY + rotatedOffsetY;
     } else {
-      // Bounds-hugging framing used by the desktop pet: she fills the window and
-      // her head keeps a margin, regardless of how wide her props are.
-      const rel = clamp((layoutScale - 0.55) / 0.55, 0, 1);
-      const targetHeight = height * (0.955 + 0.045 * rel) * this.displayScale * this.focus.zoom;
-      const targetWidth = width * (this.frameBleed ?? (width < 700 ? 1.26 : 1.16));
-      scale = Math.min(targetHeight / rotatedHeight, targetWidth / rotatedWidth);
+      // Desktop pet framing, aligned with lucky-koi: the whole model is fitted
+      // inside the stage with a small margin on both axes (no cropping), then
+      // centred and nudged by the authored MyPage offset.
+      const fitScale = Math.min(width * 0.92 / rotatedWidth, height * 0.94 / rotatedHeight);
+      scale = fitScale * this.displayScale * this.focus.zoom;
       autoFitScale = scale;
+      const renderedWidth = rotatedWidth * scale;
       const renderedHeight = rotatedHeight * scale;
-      centerX = width * this.frameAnchorX + offsetX * height * 0.5 + this.focus.x * width;
-      const headMargin = clamp(height * (0.032 - offsetY * 0.32), 0, height * 0.18) + this.focus.y * height;
-      const bottomTop = height * 0.985 - renderedHeight;
-      const top = Math.max(headMargin, bottomTop);
-      centerY = top + renderedHeight * 0.5;
+      const inset = 2;
+      const desiredX = width * 0.5 + offsetX * height + this.focus.x * width;
+      const desiredY = height * 0.5 - offsetY * height + this.focus.y * height;
+      centerX = renderedWidth >= width
+        ? width * 0.5
+        : Math.max(renderedWidth * 0.5 + inset, Math.min(width - renderedWidth * 0.5 - inset, desiredX));
+      centerY = renderedHeight >= height
+        ? height * 0.5
+        : Math.max(renderedHeight * 0.5 + inset, Math.min(height - renderedHeight * 0.5 - inset, desiredY));
       const rotatedOffsetX = (cos * (localCenterX - pivotX) - sin * (localCenterY - pivotY)) * scale;
       const rotatedOffsetY = (sin * (localCenterX - pivotX) + cos * (localCenterY - pivotY)) * scale;
       this.model.position.set(centerX - rotatedOffsetX, centerY - rotatedOffsetY);
@@ -719,9 +731,12 @@ export class Live2DActor {
     this.memoryFraming = null;
     this.memoryWide = false;
     this.memoryEnding = null;
+    this.memoryLoopActive = false;
     this.paramCore = null;
     this.backdropCore = null;
     this.backdropIndices = [];
+    this.backdropOriginals = null;
+    this.backdropPartOriginals = null;
     this.installOverlay(model);
     this.hideBackdropDrawables();
     model.internalModel?.on?.('afterMotionUpdate', () => {
@@ -1052,6 +1067,7 @@ export class Live2DActor {
     void this.attachLayers({ memory: true });
     this.resetMemoryCamera();
     this.memoryEnding = null;
+    this.memoryLoopActive = false;
     this.setExpressionFlags(0, 0);
     if (scripted) return this.settleMemory();
     const epoch = this.motionEpoch;
@@ -1071,6 +1087,7 @@ export class Live2DActor {
     this.clearMotionTimer();
     this.phase = 'memory';
     this.memoryEnding = null;
+    this.memoryLoopActive = true;
     return this.playMotion(this.memoryLoop, { loop: true, priority: 2 });
   }
 
@@ -1078,16 +1095,26 @@ export class Live2DActor {
     if (!this.memoryMode) return false;
     // Use the exported model groups where the cue has a matching local motion.
     const loop = this.memoryLoop;
-    const group = { 8000: loop, 3000: 'MemoryIn', 1000: loop, 10000: 'MemoryOutEnd' }[type];
+    // ScenarioAnimationType values seen in memory scripts:
+    // 1000 default / 7000 Memory_In / 8000 Memory_Loop / 9000 Memory_Out /
+    // 10000 Memory_Out_End.  2000/3000/5000 are the MEManim_happy/sad/bright
+    // mood clips and must not restart the seated loop.
+    if (type === 1000 || type === 2000 || type === 3000 || type === 5000) return false;
+    if (type === 8000 && this.memoryLoopActive) return false;
+    const group = { 8000: loop, 7000: 'MemoryIn', 9000: 'MemoryOut', 10000: 'MemoryOutEnd' }[type];
     if (!group || !this.hasMotion(group)) return false;
-    if (type === 10000) return (await this.finishMemory({ blend })) > 0;
+    if (type === 10000) {
+      this.memoryLoopActive = false;
+      return (await this.finishMemory({ blend })) > 0;
+    }
+    if (type === 7000 || type === 9000) this.memoryLoopActive = false;
     this.phase = 'memory';
     this.memoryEnding = null;
     this.clearMotionTimer();
     const epoch = this.motionEpoch;
     const fade = blend > 0 ? [blend, this.fadeFor(group)[1]] : null;
     const started = await this.playMotion(group, { loop: group === loop, fade });
-    if (type === 3000 && started && epoch === this.motionEpoch) {
+    if (type === 7000 && started && epoch === this.motionEpoch) {
       const duration = motionDuration(this.model, group, 1.2);
       this.queueMotion(Math.max(180, (duration - .22) * 1000), () => {
         void this.playMotion(loop, { loop: true, priority: 2 });
@@ -1201,7 +1228,10 @@ export class Live2DActor {
         };
       }
       const [x = 0, y = 0] = shot.position || [];
-      const focus = { zoom: shot.zoom, x: x * 0.019, y: -y * 0.008, rotation: shot.rotation };
+      // The game authors 100/250% Live2D scales; our base memory fit is
+      // already close, so compress the extra zoom instead of applying 2.5x.
+      const zoom = shot.zoom ? 1 + (Number(shot.zoom) - 1) * 0.52 : 1;
+      const focus = { zoom, x: x * 0.019, y: -y * 0.008, rotation: shot.rotation };
       const update = channels ? Object.fromEntries(channels.map((key) => [key, focus[key]])) : focus;
       this.setFocusSmooth(update, duration, { partial: Boolean(channels) });
       return;
@@ -1475,10 +1505,42 @@ export class Live2DActor {
     }
   }
 
+  /** 显示 / 隐藏模型里自带的 MyPage 背景；桌宠设置里可切换。 */
+  setBackdropVisible(visible) {
+    const next = Boolean(visible);
+    if (next === this.showBackdrop) return;
+    this.showBackdrop = next;
+    this.backdropCore = null;
+    this.backdropIndices = [];
+    this.backdropParts = [];
+    if (next) this.restoreBackdrop();
+    else this.hideBackdropDrawables();
+    try { this.fit(); } catch { /* not ready */ }
+  }
+
+  restoreBackdrop() {
+    const core = this.model?.internalModel?.coreModel;
+    const data = core?._model?.drawables;
+    if (!core || !this.backdropOriginals) return;
+    for (const [index, opacity] of this.backdropOriginals) {
+      try { if (data?.opacities) data.opacities[index] = opacity; } catch { /* optional */ }
+    }
+    for (const [index, opacity] of this.backdropPartOriginals || []) {
+      try { core.setPartOpacityByIndex(index, opacity); } catch { /* optional */ }
+    }
+    this.backdropOriginals = null;
+    this.backdropPartOriginals = null;
+  }
+
   hideBackdropDrawables() {
     const core = this.model?.internalModel?.coreModel;
     const data = core?._model?.drawables;
     if (!core?.getDrawableCount || !data?.opacities) return;
+    // 用户选择「显示背景」时什么都不做（模型自己的动画会恢复部件透明度）。
+    if (this.showBackdrop) return;
+    // 很多角色的模型里烤了一整张“背景/相框”图层（EF_bg_*、EF_background_*、带错字的
+    // EF_ackground_* …）。游戏里只在技能演出时露出来，摆到桌面上就是一整块矩形底。
+    const BACKDROP = /^(?:ef[_-])?(?:bg|ackground|background|backdrop|ground|grass|sky|cloud|kumo|moya|stage|frame|window|tree|shadow|back$)/i;
     if (this.backdropCore !== core) {
       this.backdropCore = core;
       this.backdropIndices = [];
@@ -1486,11 +1548,27 @@ export class Live2DActor {
       const aggressive = Number(this.character?.number) >= 154;
       const count = Number(core.getDrawableCount()) || 0;
       const parts = new Set();
+      // 整块背景往往是一个「部件」（background / EF_background_base / …），
+      // 只关 drawable 会留下天空、树影、地面。部件按名字关掉更彻底。
+      const partCount = Number(core.getPartCount?.() || 0);
+      const hiddenPartIndices = new Set();
+      for (let index = 0; index < partCount; index += 1) {
+        try {
+          const raw = core.getPartId(index);
+          const id = String(raw?.getString?.()?.s || raw?._id?.s || raw || '');
+          if (BACKDROP.test(id)) hiddenPartIndices.add(index);
+        } catch { /* part is optional */ }
+      }
       for (let index = 0; index < count; index += 1) {
         try {
           const raw = core.getDrawableId(index);
           const id = String(raw?.getString?.()?.s || raw?._id?.s || raw || '').toLowerCase();
-          const matched = aggressive ? id.startsWith('ef_') : this.backdropDrawableIds.has(id);
+          let matched = aggressive ? id.startsWith('ef_') : (BACKDROP.test(id) || this.backdropDrawableIds.has(id));
+          if (!matched && hiddenPartIndices.size) {
+            try {
+              matched = hiddenPartIndices.has(Number(core.getDrawableParentPartIndex(index)));
+            } catch { /* parent is optional */ }
+          }
           if (matched) {
             this.backdropIndices.push(index);
             if (aggressive) {
@@ -1499,16 +1577,34 @@ export class Live2DActor {
           }
         } catch { /* drawable is optional */ }
       }
+      for (const index of hiddenPartIndices) parts.add(index);
       this.backdropParts = [...parts].filter((index) => Number.isInteger(index) && index >= 0);
+      // 背景层被藏掉之后可见范围会变小，重新适配一次，别让她缩在角落里。
+      if (this.backdropIndices.length) {
+        const refit = () => { try { this.fit(); } catch { /* not ready */ } };
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(refit);
+      }
     }
     for (const index of this.backdropIndices) {
       // These are the painted rectangular "back" layers baked into a few newer
       // character models. The game only reveals them during skill effects; on
       // the home/memory stages they otherwise look like a pasted picture frame.
+      if (!this.backdropOriginals) {
+        this.backdropOriginals = new Map();
+        this.backdropPartOriginals = new Map();
+      }
+      if (!this.backdropOriginals.has(index)) this.backdropOriginals.set(index, Number(data.opacities[index]) || 0);
       data.opacities[index] = 0;
     }
     for (const index of this.backdropParts || []) {
-      try { core.setPartOpacityByIndex(index, 0); } catch { /* part is optional */ }
+      try {
+        if (this.backdropPartOriginals) {
+          if (!this.backdropPartOriginals.has(index)) {
+            this.backdropPartOriginals.set(index, Number(core.getPartOpacityByIndex?.(index)) || 0);
+          }
+        }
+        core.setPartOpacityByIndex(index, 0);
+      } catch { /* part is optional */ }
     }
   }
 

@@ -34,9 +34,19 @@ const CONFIG_KEYS = new Set(['url', 'model', 'apiKey']);
 const MAX_MESSAGE = 300;
 const MAX_REPLY = 120;
 const MAX_SPEECH = 180;
+// 多段回复：每段都短，像真的连着说几句话。
+const SEGMENT_TEXT_MAX = 60;
+const SEGMENT_SPEECH_MAX = 70;
 const MAX_HISTORY_TURNS = 16;
 const REQUEST_TIMEOUT = 32_000;
 const PERSONA_ID = /^CHR_\d{6}$/;
+// 附件：一次最多 4 个；图片按 base64 字符数限制（约 4MB 原始大小）。
+// 文本/PDF 抽取可能很长（一本书几十万字），所以「收」的时候放宽到 30 万，
+// 真正写进提示词时再截到 PREFACE 上限——模型读不完一本 188 页的书。
+const MAX_ATTACHMENTS = 4;
+const MAX_IMAGE_CHARS = 6_000_000;
+const MAX_TEXT_ATTACHMENT = 300_000;
+const ATTACHMENT_PROMPT_CHARS = 12_000;
 
 const WORLD = [
   '《MementoMori》的世界已被名为「诅咒」的灾厄摧毁：国家倾覆，魔女背负着不幸的宿命。',
@@ -46,11 +56,14 @@ const WORLD = [
 
 const REPLY_FORMAT = [
   '只输出一个 JSON 对象，不要 Markdown 代码块、不要 JSON 以外的任何文字：',
-  '{"text":"简体中文回复，1~2 句，不超过 60 字","speech":"同一句意思的自然日语口语，供日语语音朗读，不超过 55 字","mood":"neutral","pace":"normal"}',
-  'text 里只能有简体中文；speech 里只能有日语。',
+  '{"segments":[{"text":"第一句简体中文，不超过 34 字","speech":"这一句的自然日语口语，不超过 40 字","mood":"neutral"}],"mood":"neutral","pace":"normal"}',
+  'segments 是「她一次连着说的几句话」，1~3 段：默认 1 段；想补充、停顿、改口、或者情绪有个转折时才有第 2 段（偶尔 3 段）。',
+  '每段都是一口气能说完的短句；多段加起来不要超过 70 字。不要为了凑段数硬拆一句话。',
+  'text 里只能有简体中文；speech 里只能有日语，且必须和同一段的 text 意思一致。',
   'mood 只能选 neutral / happy / soft / tsun / serious 之一：平静、开心、柔软（难过、温柔、陪着）、傲娇害羞、认真。',
-  'pace 只能选 slow / normal / quick 之一：这句话该说多快。slow 放慢、留白；normal 日常；quick 轻快、短促。',
+  'pace 只能选 slow / normal / quick 之一：这几句该说多快。slow 放慢、留白；normal 日常；quick 轻快、短促。',
   'speech 要像真人直接说出口：一次只说一件事，需要停顿的地方用「、」或「……」，不要一路念到底，不写括号里的动作或旁白。',
+  '如果只回一句，也可以直接给 {"text":…,"speech":…,"mood":…,"pace":…} 这种单段写法。',
 ].join('\n');
 
 const VOICE_DIRECTION = [
@@ -140,6 +153,33 @@ function extractField(source, name) {
     .replace(/\\\\/g, '\\');
 }
 
+/** 把模型给的 segments 收成 1~3 段；没给就退回单段的 text/speech。 */
+function normalizeSegments(parsed) {
+  const list = Array.isArray(parsed?.segments) ? parsed.segments : [];
+  const segments = [];
+  for (const raw of list.slice(0, 3)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const text = clean(raw.text || raw.zh || raw.reply || '', SEGMENT_TEXT_MAX);
+    const speech = clean(raw.speech || raw.ja || raw.japanese || '', SEGMENT_SPEECH_MAX);
+    if (!text) continue;
+    segments.push({
+      text,
+      speech,
+      mood: normalizeMood(raw.mood || raw.tone || raw.emotion || parsed.mood),
+    });
+  }
+  if (!segments.length) {
+    const text = clean(parsed?.text || '', MAX_REPLY);
+    if (!text) return [];
+    segments.push({
+      text,
+      speech: clean(parsed?.speech || '', MAX_SPEECH),
+      mood: normalizeMood(parsed?.mood),
+    });
+  }
+  return segments;
+}
+
 function parseJsonReply(content) {
   const text = String(content || '').trim();
   const candidate = text.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1] || text;
@@ -153,6 +193,10 @@ function parseJsonReply(content) {
           speech: clean(parsed.speech || parsed.japanese || parsed.ja || '', MAX_SPEECH),
           mood: normalizeMood(parsed.mood || parsed.emotion),
           pace: normalizePace(parsed.pace || parsed.speed || parsed.rate),
+          segments: normalizeSegments(parsed),
+          // 不支持 function calling 的端点可以让模型把动作写在回复里。
+          actions: Array.isArray(parsed.actions) ? parsed.actions : [],
+          memories: Array.isArray(parsed.memories) ? parsed.memories : [],
         };
       }
     } catch { /* 不是合法 JSON 就继续 */ }
@@ -240,7 +284,7 @@ function closestModel(wanted, options) {
   return bestScore > 0 && bestScore <= 2 ? best : '';
 }
 
-export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) {
+export function createPetDialogue({ dataDir, personaDir = '', personaStore = null, memory = null, tools = null, log = () => {} }) {
   const configPath = path.join(dataDir, CONFIG_FILE);
   const historyPath = path.join(dataDir, HISTORY_FILE);
   let config = readConfig();
@@ -251,6 +295,8 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
   const historyRevision = new Map();
   let configRevision = 0;
   const personaCache = new Map();
+  // 某些端点不接受 tools 参数；记住之后这个进程里不再重试。
+  const toolsUnsupported = new Set();
 
   /* ---------------- 配置 ---------------- */
 
@@ -358,6 +404,14 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
     saveHistory();
   }
 
+  /** 导入记忆后要让内存里的历史与磁盘重新对齐，界面才会立刻看到。 */
+  function reloadHistory() {
+    history = readHistory();
+    for (const id of Object.keys(history)) {
+      historyRevision.set(id, (historyRevision.get(id) || 0) + 1);
+    }
+  }
+
   /** 给页面恢复上次的对话（只回中文显示文本，不回日语朗读文本） */
   function historyFor(characterId) {
     if (!PERSONA_ID.test(String(characterId || ''))) return [];
@@ -378,6 +432,15 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
 
   function loadPersona(characterId) {
     if (!personaDir || !PERSONA_ID.test(String(characterId || ''))) return null;
+    // 用户改过的设定优先：store 会把官方人设和本机改动合成一份有效人设。
+    if (personaStore) {
+      try {
+        const merged = personaStore.load(characterId);
+        if (merged) return merged;
+      } catch (error) {
+        log('warning', '人设合并失败，回落到官方文件', { characterId, error: clean(error?.message, 120) });
+      }
+    }
     const file = path.join(personaDir, `${characterId}.json`);
     let stat;
     try { stat = fs.statSync(file); } catch { return null; }
@@ -427,6 +490,24 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
     if (profile.description) {
       lines.push('');
       lines.push(`【人物介绍】${clean(profile.description, 600)}`);
+    }
+    // 本机「角色设定」里额外写的内容：人格、说话风格、示例对话、备注。
+    const editor = persona?.editor || {};
+    if (editor.personality) {
+      lines.push('');
+      lines.push(`【性格与设定】${clean(editor.personality, 700)}`);
+    }
+    if (editor.style) {
+      lines.push('');
+      lines.push(`【说话方式】${clean(editor.style, 500)}`);
+    }
+    if (editor.example) {
+      lines.push('');
+      lines.push(`【对话示例（模仿语气，不要复述）】${clean(editor.example, 700)}`);
+    }
+    if (editor.notes) {
+      lines.push('');
+      lines.push(`【补充说明】${clean(editor.notes, 500)}`);
     }
     const meta = [];
     if (profile.job) meta.push(`职业 ${profile.job}`);
@@ -478,6 +559,49 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
       '7. 宁可短一点，也不要「赶」：一句话只放一个意思；第二句只能是一句轻轻的补充或提问，不要罗列三件事、不要连续反问。',
     ].join('\n'));
     return lines.join('\n');
+  }
+
+  /** 长期记忆：把她记得的事写进提示词，而不是指望 16 轮上下文。 */
+  function memorySection(characterId, query) {
+    if (!memory) return '';
+    let facts = [];
+    try { facts = memory.recall(characterId, query, 6); } catch { facts = []; }
+    if (!facts.length) return '';
+    return [
+      '',
+      '【她记得的关于玩家的事（自然地用上，不要生硬复述，也不要声称查过数据库）】',
+      ...facts.map((fact) => `- ${fact.text}`),
+    ].join('\n');
+  }
+
+  /** 附件 → OpenAI 多模态消息内容。 */
+  function attachmentContent(message, attachments) {
+    const texts = [];
+    const images = [];
+    let budget = ATTACHMENT_PROMPT_CHARS;
+    for (const item of attachments) {
+      if (item.kind === 'image' && item.dataUrl) images.push(item);
+      else if (item.kind === 'text' && item.text) {
+        const room = Math.max(0, Math.min(budget, ATTACHMENT_PROMPT_CHARS));
+        if (!room) {
+          texts.push(`【玩家发来的文件：${item.name}】\n（内容太长，这次先不展开；可以请她翻到具体页码再看。）`);
+          continue;
+        }
+        const slice = [...item.text].slice(0, room).join('');
+        const clipped = [...item.text].length > room;
+        budget -= slice.length;
+        texts.push(`【玩家发来的文件：${item.name}${clipped ? `（只截取了前 ${slice.length} 字）` : ''}】\n${slice}`);
+      } else {
+        texts.push(`【玩家发来一个文件：${item.name}（${item.sizeText || '未知大小'}，本机无法读取内容）】`);
+      }
+    }
+    let text = message;
+    if (texts.length) text = `${text}\n\n${texts.join('\n\n')}`;
+    if (!images.length) return text;
+    return [
+      { type: 'text', text },
+      ...images.map((item) => ({ type: 'image_url', image_url: { url: item.dataUrl } })),
+    ];
   }
 
   /* ---------------- 接口 ---------------- */
@@ -549,7 +673,7 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
     return clean(content, MAX_SPEECH);
   }
 
-  async function postChat(endpoint, messages, settings, signal, timeout = REQUEST_TIMEOUT) {
+  async function postChat(endpoint, messages, settings, signal, timeout = REQUEST_TIMEOUT, extra = {}) {
     const controller = new AbortController();
     const detach = forwardAbort(signal, controller);
     const timer = setTimeout(() => controller.abort(), timeout);
@@ -566,6 +690,7 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
           model: settings.model,
           temperature: 0.9,
           max_tokens: 420,
+          ...(extra.tools ? { tools: extra.tools, tool_choice: 'auto' } : {}),
           messages,
         }),
       });
@@ -581,9 +706,13 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
       }
       let data;
       try { data = JSON.parse(text); } catch { throw new Error('对话接口返回的不是 JSON'); }
-      const content = data?.choices?.[0]?.message?.content ?? data?.reply ?? data?.text ?? '';
-      if (!content) throw new Error('对话接口没有返回文本（检查模型名和接口路径）');
-      return { content, model: clean(data?.model, 80) };
+      const choice = data?.choices?.[0];
+      const content = choice?.message?.content ?? data?.reply ?? data?.text ?? '';
+      const toolCalls = choice?.message?.tool_calls || [];
+      if (!content && !toolCalls.length) {
+        throw new Error('对话接口没有返回文本（检查模型名和接口路径）');
+      }
+      return { content: content || '', model: clean(data?.model, 80), toolCalls };
     } catch (error) {
       if (error?.name === 'AbortError') throw new Error(`对话接口超时（${Math.round(timeout / 1000)} 秒）`);
       throw error;
@@ -591,6 +720,139 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
       clearTimeout(timer);
       detach();
     }
+  }
+
+  /**
+   * 一轮对话 -> 可能需要几轮工具调用。
+   * 接口不支持 function calling 时退回「回复 JSON 里带 actions」的轻量协议。
+   */
+  async function converse(endpoint, messages, settings, signal, { characterId } = {}) {
+    const actions = [];
+    const usedTools = [];
+    const toolSchemas = tools?.schemas || [];
+    let useTools = toolSchemas.length > 0 && !toolsUnsupported.has(endpoint);
+    const working = messages.slice();
+    for (let round = 0; round < 3; round += 1) {
+      let result;
+      try {
+        result = await postChat(endpoint, working, settings, signal, REQUEST_TIMEOUT,
+          useTools ? { tools: toolSchemas } : {});
+      } catch (error) {
+        // 400/404 且明确提到 tools/function：这个端点不支持工具调用，换回动作协议重试一次。
+        const detail = String(error.body || error.message || '');
+        const toolish = /tool|function[_ ]?call/i.test(detail) && !/image|vision|content[- ]?type/i.test(detail);
+        if (useTools && error.status && toolish) {
+          toolsUnsupported.add(endpoint);
+          useTools = false;
+          continue;
+        }
+        throw error;
+      }
+      const calls = result.toolCalls || [];
+      if (!useTools || !calls.length) {
+        const parsed = parseJsonReply(redact(result.content, settings.apiKey));
+        // 动作协议：模型在回复 JSON 里自己给出 actions。
+        for (const action of normalizeActions(parsed.actions)) {
+          const executed = executeAction(action, characterId);
+          if (executed) actions.push(executed);
+        }
+        return { content: result.content, model: result.model, actions, usedTools };
+      }
+      // 执行工具，把结果回灌给模型继续。
+      const runs = tools.runCalls(calls, { characterId });
+      for (const run of runs) {
+        usedTools.push({ name: run.name, ok: run.result?.ok !== false });
+        if (run.result?.client) actions.push({ ...run.result, tool: run.name });
+      }
+      working.push({
+        role: 'assistant',
+        content: null,
+        tool_calls: calls.map((call) => ({
+          id: call.id,
+          type: 'function',
+          function: { name: call.function?.name, arguments: call.function?.arguments ?? '{}' },
+        })),
+      });
+      runs.forEach((run, index) => {
+        working.push({
+          role: 'tool',
+          tool_call_id: calls[index]?.id || run.id || '',
+          content: JSON.stringify(run.result).slice(0, 1200),
+        });
+      });
+      if (round === 2) {
+        // 到轮数上限：让它收尾，不再给工具。
+        const final = await postChat(endpoint, [
+          ...working,
+          { role: 'user', content: '（工具用完了。现在只用那个 JSON 回复我。）' },
+        ], settings, signal);
+        const parsed = parseJsonReply(redact(final.content, settings.apiKey));
+        for (const action of normalizeActions(parsed.actions)) {
+          const executed = executeAction(action, characterId);
+          if (executed) actions.push(executed);
+        }
+        return { content: final.content, model: final.model, actions, usedTools };
+      }
+    }
+    throw new Error('工具调用轮数超限');
+  }
+
+  /** 动作协议里的 action 走同一套注册表。 */
+  function executeAction(action, characterId) {
+    if (!tools) return null;
+    const name = action.tool || action.name;
+    if (!name) return null;
+    const run = tools.runCalls([{ id: '', function: { name, arguments: JSON.stringify(action.args || action) } }], { characterId });
+    const first = run[0];
+    if (!first) return null;
+    return first.result?.client ? { ...first.result, tool: name } : null;
+  }
+
+  function toolDirective() {
+    return [
+      '',
+      '【你能用的工具（重要）】',
+      '你除了聊天，还能真的做点事。需要时调用工具，不要只是在嘴上说「我记住了」。',
+      '- remember：把关于玩家的稳定事实记进长期记忆（近况、偏好、约定、重要日期）。',
+      '- recall：回想以前记住的事。',
+      '- search_library：查本机有没有某个角色或某首歌。',
+      '- play_song：放一首角色歌。',
+      '- open_memory：打开某位角色的回忆。',
+      '- switch_character：把桌面上的角色换成另一位。',
+      '- set_reminder：设一个几分钟后的提醒。',
+      '工具用一次就够；不要为了用工具而用工具，也别每次都记东西。',
+      '回复仍然是那个 JSON 对象；如果接口不支持工具调用，可以改在 JSON 里加 "actions":[{"tool":"remember","args":{"fact":"..."}}]。',
+    ].join('\n');
+  }
+
+  function normalizeAttachments(list) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    for (const raw of list.slice(0, MAX_ATTACHMENTS)) {
+      if (!raw || typeof raw !== 'object') continue;
+      const name = clean(raw.name, 120) || '附件';
+      const mime = String(raw.type || '').slice(0, 80);
+      if (raw.text) {
+        out.push({ kind: 'text', name, type: mime, text: String(raw.text).slice(0, MAX_TEXT_ATTACHMENT), sizeText: clean(raw.sizeText, 20) });
+        continue;
+      }
+      const dataUrl = String(raw.dataUrl || '');
+      if (!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(dataUrl)) {
+        out.push({ kind: 'file', name, type: mime, sizeText: clean(raw.sizeText, 20) });
+        continue;
+      }
+      if (dataUrl.length > MAX_IMAGE_CHARS) throw new Error(`图片「${name}」太大了，换一张小一点的。`);
+      out.push({ kind: 'image', name, type: mime || 'image/png', dataUrl, sizeText: clean(raw.sizeText, 20) });
+    }
+    return out;
+  }
+
+  function normalizeActions(value) {
+    if (!Array.isArray(value)) return [];
+    return value
+      .filter((item) => item && typeof item === 'object')
+      .slice(0, 3)
+      .map((item) => ({ tool: String(item.tool || item.name || ''), args: item.args || item.arguments || {} }));
   }
 
   /* ---------------- 对话 ---------------- */
@@ -723,7 +985,8 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
   }
 
   async function chat(input = {}, { signal } = {}) {
-    const message = clean(input.message, MAX_MESSAGE);
+    const attachments = normalizeAttachments(input.attachments);
+    const message = clean(input.message, MAX_MESSAGE) || (attachments.length ? '（发来了一份文件）' : '');
     if (!message) throw new Error('缺少消息内容');
     const { character } = input;
     const characterId = input.characterId;
@@ -737,12 +1000,16 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
     const finish = (reply) => {
       signal?.throwIfAborted();
       if (keepHistory && historyVersion === (historyRevision.get(characterId) || 0)) {
+        // 附件不进历史（体积太大），但留下一条可读的痕迹，下一轮她还知道发过什么。
+        const summary = attachments.length
+          ? `${message}${message.endsWith('）') ? '' : ''} ${attachments.map((item) => `[${item.kind === 'image' ? '图片' : '文件'}: ${item.name}]`).join(' ')}`.trim()
+          : message;
         remember(characterId, [
-          { role: 'user', content: message },
+          { role: 'user', content: summary },
           { role: 'assistant', content: JSON.stringify({ text: reply.text, mood: reply.mood, pace: reply.pace, source: reply.source }) },
         ]);
       }
-      return { name, configured, ...reply };
+      return { name, configured, attachments: attachments.map(({ dataUrl, text, ...rest }) => rest), ...reply };
     };
     const offline = (error) => finish({
       ...offlineReply(message, character, name),
@@ -766,36 +1033,50 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
     const previousTurns = [...turns].reverse();
     const previousReply = parseJsonReply(previousTurns.find((turn) => turn.role === 'assistant')?.content);
     const previousUser = previousTurns.find((turn) => turn.role === 'user');
-    const system = systemPrompt(persona, name);
+    const system = [
+      systemPrompt(persona, name),
+      memorySection(characterId, message),
+      tools ? toolDirective() : '',
+    ].filter(Boolean).join('\n');
     let lastError;
     let repair;
+    let imagesDropped = false;
+    let visionNote = '';
     for (let attempt = 0; attempt < 2; attempt += 1) {
       let retry = false;
       for (const endpoint of candidates) {
         try {
           signal?.throwIfAborted();
+          const effective = imagesDropped
+            ? attachments.filter((item) => item.kind !== 'image')
+            : attachments;
           const messages = [
             { role: 'system', content: attempt && !repair ? `${system}\n不要照抄上一条已说过的台词。` : system },
             ...turns.map(({ role, content }) => ({ role, content: role === 'assistant' ? parseJsonReply(content).text : content })),
-            { role: 'user', content: message },
+            { role: 'user', content: attachmentContent(message, effective) },
           ];
-          const result = await postChat(endpoint, messages, settings, signal);
+          const result = await converse(endpoint, messages, settings, signal, { characterId });
           const parsed = parseJsonReply(redact(result.content, settings.apiKey));
-          const text = parsed.text;
-          if (!text) throw new Error('模型回复为空');
-          if (!attempt && text === previousReply.text) {
+          let segments = parsed.segments;
+          if (!segments.length) throw new Error('模型回复为空');
+          // 逐段补日语：某段没给 speech 或给成中文时，单独翻一次，别让整段没声音。
+          for (const segment of segments) {
+            if (!/[ぁ-ヺ]/.test(segment.speech || '')) {
+              segment.speech = await fallbackSpeech(segment.text, endpoint, settings, signal).catch(() => '');
+              segment.speech = redact(segment.speech, settings.apiKey);
+            }
+          }
+          const text = segments.map((segment) => segment.text).join('');
+          if (!attempt && !result.usedTools && !attachments.length && text === previousReply.text) {
             retry = true;
             break;
           }
-          let speech = parsed.speech || '';
-          if (!/[ぁ-ヺ]/.test(speech)) {
-            speech = await fallbackSpeech(text, endpoint, settings, signal).catch(() => '');
-            speech = redact(speech, settings.apiKey);
-          }
-          const delivery = planDelivery({
-            text, speech, mood: parsed.mood, pace: parsed.pace, userMessage: message,
-            previousUserMessage: previousUser?.content, previousMood: previousReply.mood,
-          });
+          const deliveries = segments.map((segment) => planDelivery({
+            text: segment.text, speech: segment.speech, mood: segment.mood || parsed.mood, pace: parsed.pace,
+            userMessage: message, previousUserMessage: previousUser?.content, previousMood: previousReply.mood,
+          }));
+          const first = deliveries[0];
+          const speech = segments[0]?.speech || '';
           signal?.throwIfAborted();
           if (revision === configRevision) {
             resolved = { endpoint };
@@ -805,8 +1086,20 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
               config = next;
             }
           }
-          return finish({ text, speech, mood: delivery.mood, pace: delivery.pace,
-            delivery, source: 'remote', model: redact(result.model || settings.model, settings.apiKey),
+          return finish({ text, speech, mood: first.mood, pace: first.pace,
+            delivery: first, source: 'remote', model: redact(result.model || settings.model, settings.apiKey),
+            // 多段：每段自带文本、语气、语速和朗读文本，界面会一句一句说。
+            segments: segments.map((segment, index) => ({
+              text: segment.text,
+              speech: segment.speech,
+              mood: deliveries[index].mood,
+              pace: deliveries[index].pace,
+              delivery: deliveries[index],
+            })),
+            actions: result.actions || [],
+            usedTools: result.usedTools || [],
+            memories: parsed.memories || [],
+            ...(visionNote ? { hintVision: visionNote } : {}),
             ...(repair ? { repairedModel: repair } : {}),
           });
         } catch (error) {
@@ -821,12 +1114,105 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
               retry = true;
             }
           }
+          // 这个模型多半看不了图：把图片换成一句说明再试一次，别让整轮对话失败。
+          if (!attempt && error.status === 400 && imagesDropped === false
+              && attachments.some((item) => item.kind === 'image')) {
+            imagesDropped = true;
+            retry = true;
+            visionNote = '（这个模型看不了图片，她用文字回应了。）';
+            break;
+          }
           if (error.status !== 404) break;
         }
       }
       if (!retry) break;
     }
     return offline(lastError || new Error('对话接口没有响应'));
+  }
+
+  /**
+   * 主动开口：没有用户消息，让她自己想一句。
+   * 只在她确实有话可说时才发——太频繁会烦人，所以由界面按空闲时间控频。
+   */
+  async function proactive(input = {}, { signal } = {}) {
+    const characterId = input.characterId;
+    const character = input.character;
+    const idleMinutes = Math.max(1, Math.min(600, Number(input.idleMinutes) || 30));
+    const settings = { ...config };
+    if (!settings.url || !settings.model) return { ok: false, reason: 'not-configured' };
+    const persona = loadPersona(characterId);
+    const name = persona?.name || character?.name || '伊利亚';
+    const now = new Date();
+    const system = [
+      systemPrompt(persona, name),
+      memorySection(characterId, input.hint || ''),
+      '',
+      '【现在是你主动开口】',
+      `他 ${idleMinutes} 分钟没有跟你说话了，你不是在回答谁，是自己在旁边忽然想说一句。`,
+      `现在是 ${now.getHours()} 点。`,
+      '要求：1~2 段；只说一件小事或一句关心，不要问「你在吗」「忙吗」，不要连续追问；',
+      '语气像坐在旁边随口说的，可以提你记得的事、窗外、时间，但不要报时或说教；不要提「主动」「很久没说话」这种机制。',
+    ].join('\n');
+    const turns = history[characterId] || [];
+    const cue = '（他没有在说话。你自己开口，说一句你现在想到的话。）';
+    const revision = configRevision;
+    let lastError;
+    try {
+      const candidates = resolved.endpoint ? [resolved.endpoint] : endpointCandidates(settings.url);
+      for (const endpoint of candidates) {
+        try {
+          const messages = [
+            { role: 'system', content: system },
+            ...turns.map(({ role, content }) => ({ role, content: role === 'assistant' ? parseJsonReply(content).text : content })),
+            { role: 'user', content: cue },
+          ];
+          const result = await converse(endpoint, messages, settings, signal, { characterId });
+          const parsed = parseJsonReply(redact(result.content, settings.apiKey));
+          const segments = parsed.segments;
+          if (!segments.length) throw new Error('主动消息为空');
+          for (const segment of segments) {
+            if (!/[ぁ-ヺ]/.test(segment.speech || '')) {
+              segment.speech = await fallbackSpeech(segment.text, endpoint, settings, signal).catch(() => '');
+              segment.speech = redact(segment.speech, settings.apiKey);
+            }
+          }
+          const deliveries = segments.map((segment) => planDelivery({
+            text: segment.text, speech: segment.speech, mood: segment.mood || parsed.mood,
+            pace: parsed.pace, hour: now.getHours(),
+          }));
+          if (revision === configRevision) resolved = { endpoint };
+          // 主动说的话也进历史，下一轮对话她能接上自己说过什么。
+          const text = segments.map((segment) => segment.text).join('');
+          remember(characterId, [
+            { role: 'assistant', content: JSON.stringify({ text, mood: deliveries[0].mood, pace: deliveries[0].pace, source: 'proactive' }) },
+          ]);
+          log('info', '主动开口', { characterId, segments: segments.length });
+          return {
+            ok: true,
+            name,
+            text,
+            speech: segments[0].speech,
+            mood: deliveries[0].mood,
+            pace: deliveries[0].pace,
+            delivery: deliveries[0],
+            segments: segments.map((segment, index) => ({
+              text: segment.text,
+              speech: segment.speech,
+              mood: deliveries[index].mood,
+              pace: deliveries[index].pace,
+              delivery: deliveries[index],
+            })),
+            source: 'remote',
+          };
+        } catch (error) {
+          lastError = error;
+          if (error.status !== 404) break;
+        }
+      }
+    } catch (error) {
+      lastError = error;
+    }
+    return { ok: false, reason: 'error', error: String(lastError?.message || '').slice(0, 160) };
   }
 
   async function testConnection(character, options) {
@@ -852,8 +1238,10 @@ export function createPetDialogue({ dataDir, personaDir = '', log = () => {} }) 
     testConnection,
     fetchModels,
     resetHistory,
+    reloadHistory,
     historyFor,
     persona: personaSummary,
+    proactive,
     systemPromptFor(characterId, name = '') {
       return systemPrompt(loadPersona(characterId), name);
     },

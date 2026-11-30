@@ -20,7 +20,7 @@ import { normalizeSpeechWav, wavDurationMs } from './wav-tools.mjs';
 const CONFIG_FILE = 'pet-voice.json';
 const CACHE_MAX_FILES = 120;
 const CACHE_MAX_BYTES = 64 * 1024 * 1024;
-const CONFIG_KEYS = new Set(['url']);
+const CONFIG_KEYS = new Set(['url', 'engineDir']);
 const DEFAULT_TTS_URL = 'http://127.0.0.1:9880';
 const DEFAULT_ENGINE_PORT = 9880;
 const ENGINE_START_TIMEOUT = 180_000;
@@ -32,11 +32,13 @@ const VOICE_PARAMS = {
   top_p: 1,
   temperature: 0.6,
   repetition_penalty: 1.35,
-  sample_steps: 32,
   // SakuraTTS 的原生后端不支持 speed_factor != 1（会返回 400 unsupported_feature）。
   speed_factor: 1,
   text_split_method: 'cut5',
 };
+// 采样步数按引擎给：v5turbo 是为 4 步蒸馏的（仓库默认也是 4），
+// 强行给 32 步只是多烧 3 倍算力，音色并不会更好；v2ProPlus 才需要 32 步。
+const SAMPLE_STEPS = { v5: 4, sakura: 32 };
 // 语速由桌宠前端按 delivery.rate 和用户偏好用 playbackRate 做很小的修正；
 // 服务端只负责语气参考和句间停顿。
 // 服务端只负责语气参考和句间停顿，speed 仅作为状态与日志里的实际请求值。
@@ -180,8 +182,115 @@ const ENGINE_CANDIDATES = (() => {
   return list.filter(Boolean);
 })();
 
-/** 找到本机 SakuraTTS / GPT-SoVITS 整合包（自带 Python + launcher.py）。 */
-function findEngine() {
+/** Anemone 自己微调的 GPT-SoVITS v5 仓库（优先于通用整合包）。 */
+const ANEMONE_ENGINE_CANDIDATES = (() => {
+  const list = [
+    process.env.ANEMONE_TTS_ENGINE_DIR,
+    'D:\\GPT-SoVITS',
+    path.join(os.homedir(), 'GPT-SoVITS'),
+    path.join(path.dirname(process.execPath), 'GPT-SoVITS'),
+    path.resolve(process.cwd(), 'GPT-SoVITS'),
+  ];
+  for (const letter of ['C', 'D', 'E', 'F', 'G', 'H']) {
+    list.push(`${letter}:\\GPT-SoVITS`);
+    list.push(`${letter}:\\AnemoneTTS`);
+  }
+  return list.filter(Boolean);
+})();
+
+/** 在引擎目录里找它能用的 Python：打包版、venv、conda 环境、系统 PATH 都认。 */
+function pythonIn(dir) {
+  // 允许在引擎目录里放一个 engine-python.txt，写明用哪个解释器（便携环境常见做法）。
+  try {
+    const hint = path.join(dir, 'engine-python.txt');
+    if (fs.existsSync(hint)) {
+      const value = fs.readFileSync(hint, 'utf8').split(/\r?\n/)[0].trim();
+      if (value && fs.existsSync(value)) return value;
+    }
+  } catch { /* 提示文件坏了就当没有 */ }
+  const candidates = [
+    path.join(dir, 'env', 'python.exe'),
+    path.join(dir, 'venv', 'Scripts', 'python.exe'),
+    path.join(dir, '.venv', 'Scripts', 'python.exe'),
+    path.join(dir, 'runtime', 'main', 'python.exe'),
+    path.join(dir, 'python.exe'),
+    path.join(dir, 'runtime', 'python.exe'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return '';
+}
+
+/** PATH 上的 python 只有真的装了 torch 才算——不然起了也跑不动。 */
+const pythonCheck = new Map();
+function pythonHasTorch(exe) {
+  if (!exe) return false;
+  if (pythonCheck.has(exe)) return pythonCheck.get(exe);
+  let ok = false;
+  try {
+    const result = spawnSync(exe, ['-c', 'import torch'], { timeout: 15_000, windowsHide: true, stdio: 'ignore' });
+    ok = result.status === 0;
+  } catch {
+    ok = false;
+  }
+  pythonCheck.set(exe, ok);
+  return ok;
+}
+
+/** PATH 上的 python（别的地方装过 GPT-SoVITS 时也能用）。 */
+function pythonOnPath() {
+  const exts = ['', '.exe'];
+  for (const dir of String(process.env.PATH || '').split(path.delimiter)) {
+    if (!dir) continue;
+    for (const ext of exts) {
+      const candidate = path.join(dir, `python${ext}`);
+      try {
+        if (path.basename(candidate).startsWith('python') && fs.statSync(candidate).isFile()) return candidate;
+      } catch { /* 继续找 */ }
+    }
+  }
+  return '';
+}
+
+/**
+ * 找到本机可用的语音引擎。
+ * 顺序：用户手动指定的目录（pet-voice.json 的 engineDir）→ Anemone 的 GPT-SoVITS
+ * 仓库 → SakuraTTS 整合包。找不到就返回 null，界面会用她的原声台词而不是报错。
+ */
+function findEngine(configuredDir = '') {
+  const explicit = String(configuredDir || '').trim();
+  if (explicit) {
+    let dir;
+    try { dir = path.resolve(explicit); } catch { dir = ''; }
+    if (dir) {
+      const python = pythonIn(dir) || (pythonHasTorch(pythonOnPath()) ? pythonOnPath() : '');
+      if (fs.existsSync(path.join(dir, 'anemone_serve.py')) && fs.existsSync(path.join(dir, 'api_v2.py')) && python) {
+        return { dir, python, launcher: path.join(dir, 'anemone_serve.py'), kind: 'gpt-sovits' };
+      }
+      for (const candidate of [dir, path.join(dir, 'v1')]) {
+        const launcher = path.join(candidate, 'launcher.py');
+        const pythonSakura = path.join(candidate, 'runtime', 'main', 'python.exe');
+        if (fs.existsSync(pythonSakura) && fs.existsSync(launcher)) {
+          return { dir: candidate, python: pythonSakura, launcher, kind: 'sakura' };
+        }
+      }
+    }
+  }
+  // 优先用 Anemone 自己微调的 GPT-SoVITS v5：装个完整的仓库比整合包更值得信任，
+  // 而且它自带 `anemone_serve.py`，会把最新一版权重直接喂给 api_v2.py。
+  const pathPython = pythonOnPath();
+  for (const root of ANEMONE_ENGINE_CANDIDATES) {
+    let dir;
+    try { dir = path.resolve(String(root)); } catch { continue; }
+    const serve = path.join(dir, 'anemone_serve.py');
+    const api = path.join(dir, 'api_v2.py');
+    // 仓库自带的解释器可以直接信；系统 PATH 上的必须真的能 import torch。
+    const exe = pythonIn(dir) || (pythonHasTorch(pathPython) ? pathPython : '');
+    if (fs.existsSync(serve) && fs.existsSync(api) && exe) {
+      return { dir, python: exe, launcher: serve, kind: 'gpt-sovits' };
+    }
+  }
   for (const raw of ENGINE_CANDIDATES) {
     let dir;
     try { dir = path.resolve(String(raw)); } catch { continue; }
@@ -190,7 +299,7 @@ function findEngine() {
       const launcher = path.join(candidate, 'launcher.py');
       const config = path.join(candidate, 'configs', 'tts_infer.yaml');
       if (fs.existsSync(python) && fs.existsSync(launcher) && fs.existsSync(config)) {
-        return { dir: candidate, python, launcher };
+        return { dir: candidate, python, launcher, kind: 'sakura' };
       }
     }
   }
@@ -302,6 +411,7 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
     try { url = localTtsUrl(raw.url); } catch { /* 损坏的旧配置由 configure 重新校验 */ }
     return {
       url,
+      engineDir: String(raw.engineDir || '').trim().slice(0, 320),
     };
   }
 
@@ -310,6 +420,26 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
     const temp = `${configPath}.tmp`;
     fs.writeFileSync(temp, JSON.stringify(config, null, 2) + '\n', 'utf8');
     fs.renameSync(temp, configPath);
+  }
+
+  /**
+   * 没配引擎目录时自动找一次并写进 pet-voice.json：
+   * 换台机器只要引擎装在常见位置，装好就能用，不用手动填路径。
+   */
+  function autodetectEngine() {
+    if (config.engineDir) return config.engineDir;
+    const info = findEngine('');
+    if (!info) return '';
+    const previous = config;
+    config = { ...config, engineDir: info.dir };
+    try {
+      saveConfig();
+    } catch {
+      config = previous;
+      return '';
+    }
+    log('info', '自动识别到语音引擎', { dir: info.dir, kind: info.kind || 'sakura' });
+    return info.dir;
   }
 
   function configure(patch = {}) {
@@ -332,6 +462,7 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
   function publicConfig() {
     return {
       url: config.url,
+      engineDir: config.engineDir,
     };
   }
 
@@ -486,6 +617,35 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
     return profile.baseRef || null;
   }
 
+  /** 缓存里也要带上引擎身份：同一句用 v2Pro 和 v5 合成是不同的音频。 */
+  let engineTagCache = '';
+  function engineTag() {
+    if (engineTagCache) return engineTagCache;
+    const info = findEngine(config.engineDir || autodetectEngine());
+    if (!info) return (engineTagCache = 'none');
+    if (info.kind === 'gpt-sovits') {
+      // v5 走底座 SoVITS + 微调 GPT，用 GPT 权重名区分不同训练批次。
+      try {
+        const gpt = path.join(info.dir, 'GPT_weights');
+        const files = fs.readdirSync(gpt).filter((name) => /\.ckpt$/i.test(name));
+        const newest = files
+          .map((name) => ({ name, at: fs.statSync(path.join(gpt, name)).mtimeMs }))
+          .sort((a, b) => b.at - a.at)[0];
+        engineTagCache = newest ? `v5:${newest.name}` : 'v5';
+      } catch {
+        engineTagCache = 'v5';
+      }
+      return engineTagCache;
+    }
+    return (engineTagCache = `sakura:${info.dir}`);
+  }
+
+  /** 当前引擎该用多少采样步。 */
+  function sampleSteps() {
+    const info = findEngine(config.engineDir || autodetectEngine());
+    return info?.kind === 'gpt-sovits' ? SAMPLE_STEPS.v5 : SAMPLE_STEPS.sakura;
+  }
+
   function cacheFile(text, profile, reference = null, fragmentInterval = DEFAULT_FRAGMENT_INTERVAL, mood = 'neutral') {
     let refStamp = '';
     let prompt = '';
@@ -499,13 +659,15 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
       textLang = ref.lang || profile.lang || 'ja';
     }
     const key = sha1(JSON.stringify({
-      version: 5,
+      // 6：引擎从 v2ProPlus 换成 GPT-SoVITS v5，旧缓存不能再用。
+      version: 6,
+      engine: engineTag(),
       ref: refStamp,
       prompt,
       promptLang,
       textLang,
       text,
-      params: { ...VOICE_PARAMS, fragment_interval: fragmentInterval },
+      params: { ...VOICE_PARAMS, sample_steps: sampleSteps(), fragment_interval: fragmentInterval },
       mood: reference?.mood || 'neutral',
       seed: profile?.seed ?? DEFAULT_VOICE_SEED,
       trim: gapTargets(mood),
@@ -514,7 +676,9 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
   }
 
   function engineStatus() {
-    const info = findEngine();
+    // 状态查询是最早发生的入口：没配目录就顺手自动识别并保存。
+    autodetectEngine();
+    const info = findEngine(config.engineDir);
     const target = loopbackTarget(config.url);
     if (config.url && (!probe.at || probe.url !== config.url || (!probe.ok && Date.now() - probe.at > 25_000))) {
       void probeUrl().catch(() => {});
@@ -522,6 +686,7 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
     const running = Boolean(config.url && probe.ok && probe.url === config.url);
     return {
       found: Boolean(info),
+      kind: info?.kind || '',
       dir: info?.dir || '',
       running,
       port: target?.port || 0,
@@ -529,6 +694,10 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
         && target?.port === DEFAULT_ENGINE_PORT,
       starting: Boolean(engine.startPromise),
       error: engine.error || '',
+      // 没引擎时界面要能说清楚：原声台词照常，只是没有实时合成。
+      hint: info
+        ? ''
+        : '没检测到本机语音引擎。点击角色仍会播放她的原声台词；想让她用自己的声音读任意文字，需要在「语音」里指定 GPT-SoVITS 目录。',
     };
   }
 
@@ -545,22 +714,32 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
     if (engine.startPromise) return engine.startPromise;
     if (url !== config.url) throw new Error('语音地址已修改，请重试。');
     if (current.ok) return engineStatus();
-    const info = findEngine();
+    const info = findEngine(config.engineDir || autodetectEngine());
     if (!info) {
-      const error = new Error('没有找到本机 SakuraTTS / GPT-SoVITS 整合包');
+      const error = new Error('没有找到本机语音引擎（GPT-SoVITS 或 SakuraTTS）');
       engine.error = error.message;
       throw error;
     }
     engine.error = '';
     engine.startPromise = (async () => {
-      log('info', '启动本机语音引擎', { dir: info.dir });
+      log('info', '启动本机语音引擎', { dir: info.dir, kind: info.kind || 'sakura' });
       let child;
       try {
-        child = spawn(
-          info.python,
-          ['-I', '-X', 'utf8', '-B', '-u', info.launcher, 'serve'],
-          { cwd: info.dir, windowsHide: true, stdio: 'ignore' },
-        );
+        if (info.kind === 'gpt-sovits') {
+          // 完整仓库：anemone_serve.py 自己挑最新权重再交给 api_v2.py。
+          // 这里不能用 -I（隔离模式会丢掉 PYTHONPATH 和第三方包）。
+          child = spawn(
+            info.python,
+            ['-X', 'utf8', '-B', '-u', info.launcher],
+            { cwd: info.dir, windowsHide: true, stdio: 'ignore' },
+          );
+        } else {
+          child = spawn(
+            info.python,
+            ['-I', '-X', 'utf8', '-B', '-u', info.launcher, 'serve'],
+            { cwd: info.dir, windowsHide: true, stdio: 'ignore' },
+          );
+        }
       } catch (error) {
         throw new Error(`无法启动本机语音引擎：${error?.message || error}`);
       }
@@ -573,7 +752,8 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
         if (code && !engine.startPromise) engine.error = `语音引擎已退出（${code}）`;
       });
       try {
-        await waitForPort(target.host, target.port);
+        // v5 第一次要加载 600MB 级 SoVITS 权重，启动比整合包慢，给足时间。
+        await waitForPort(target.host, target.port, info.kind === 'gpt-sovits' ? 300_000 : ENGINE_START_TIMEOUT);
         if (url !== config.url) throw new Error('语音地址已修改，请重试。');
         const ready = await probeUrl({ force: true });
         if (!ready.ok) throw new Error(ready.error || '语音引擎启动了但没有响应');
@@ -611,7 +791,7 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
     if (!target || target.port !== DEFAULT_ENGINE_PORT) return;
     const current = await probeUrl();
     if (current.ok) return;
-    if (!findEngine()) return;
+    if (!findEngine(config.engineDir || autodetectEngine())) return;
     await startEngine();
   }
 
@@ -700,6 +880,7 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
               prompt_text: ref.prompt,
               prompt_lang: ref.lang || 'ja',
               ...VOICE_PARAMS,
+              sample_steps: sampleSteps(),
               fragment_interval: interval,
               seed,
               parallel_infer: false,
@@ -825,6 +1006,9 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
   }
   process.once('exit', killEngineOnExit);
 
+  // 启动时就把引擎目录认下来并保存，设置里一打开就能看到路径。
+  try { autodetectEngine(); } catch (error) { log('warning', '自动识别语音引擎失败', { error: String(error?.message || error) }); }
+
   return {
     configure,
     config: publicConfig,
@@ -835,6 +1019,7 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
     probe: probeUrl,
     synthesize,
     resetProbe,
+    autodetectEngine,
     _paths: { configPath, cacheDir },
   };
 }

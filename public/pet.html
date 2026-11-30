@@ -16,32 +16,34 @@
     <div class="pet-canvas" id="petActor"></div>
     <img class="pet-fallback" id="petFallback" alt="" hidden draggable="false">
 
-    <header class="pet-tools">
-      <button type="button" class="pet-tool pet-tool--chat" id="petChatToggle" title="和桌宠聊天" aria-label="和桌宠聊天" aria-expanded="false" aria-controls="petChat">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z M7 9h10 M7 13h6"/></svg>
-      </button>
-      <button type="button" class="pet-tool" id="petSwitch" title="换一位角色" aria-label="换一位角色">
-        <img src="/assets/gameui/icon_switch.png" alt="">
-      </button>
-      <button type="button" class="pet-tool" id="petSettings" title="桌宠设置" aria-label="桌宠设置">
-        <img src="/assets/gameui/icon_gear.png" alt="">
-      </button>
-      <button type="button" class="pet-tool" id="petPin" title="置顶" aria-label="置顶">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 4 6 0v4l2.5 2.5V13H14l-.7 6.5h-2.6L10 13H6.5v-2.5L9 8V4ZM12 4v9"/></svg>
-      </button>
-      <button type="button" class="pet-tool pet-tool--quiet" id="petHide" title="收起桌宠" aria-label="收起桌宠">
-        <img src="/assets/gameui/icon_close.png" alt="">
-      </button>
-    </header>
 
-    <div class="pet-bubble" id="petBubble" hidden>
-      <span class="pet-bubble__name" id="petBubbleName">—</span>
-      <p id="petBubbleText"></p>
-    </div>
-
-    <div class="pet-drag-hint" id="petDragHint">松开完成摆放</div>
+    <div class="pet-drag-hint" id="petDragHint">长按拖动 · 松开完成摆放</div>
     <div class="pet-loading" id="petLoading"><span></span><p>唤醒桌宠…</p></div>
   </div>
+
+  <div class="pet-bubble" id="petBubble" hidden>
+    <span class="pet-bubble__name" id="petBubbleName">—</span>
+    <p id="petBubbleText"></p>
+  </div>
+
+  <div class="pet-tools-zone" id="petToolsZone" aria-hidden="true"></div>
+  <header class="pet-tools">
+    <button type="button" class="pet-tool pet-tool--chat" id="petChatToggle" title="和桌宠聊天" aria-label="和桌宠聊天" aria-expanded="false" aria-controls="petChat">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z M7 9h10 M7 13h6"/></svg>
+    </button>
+    <button type="button" class="pet-tool" id="petSwitch" title="换一位角色" aria-label="换一位角色">
+      <img src="/assets/gameui/icon_switch.png" alt="">
+    </button>
+    <button type="button" class="pet-tool" id="petSettings" title="桌宠设置" aria-label="桌宠设置">
+      <img src="/assets/gameui/icon_gear.png" alt="">
+    </button>
+    <button type="button" class="pet-tool" id="petPin" title="置顶" aria-label="置顶">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 4 6 0v4l2.5 2.5V13H14l-.7 6.5h-2.6L10 13H6.5v-2.5L9 8V4ZM12 4v9"/></svg>
+    </button>
+    <button type="button" class="pet-tool pet-tool--quiet" id="petHide" title="收起桌宠" aria-label="收起桌宠">
+      <img src="/assets/gameui/icon_close.png" alt="">
+    </button>
+  </header>
 
   <aside class="pet-chat" id="petChat" hidden aria-labelledby="petChatName">
     <header class="pet-chat__head">
@@ -53,8 +55,16 @@
     <div class="pet-chat__log" id="petChatLog" aria-label="聊天记录" role="log" tabindex="0"></div>
     <p class="pet-chat__status" id="petChatStatus" role="status" hidden></p>
     <form class="pet-chat__compose" id="petChatForm">
-      <textarea id="petChatInput" aria-label="聊天消息" placeholder="给她写一句话…" rows="2" maxlength="300"></textarea>
-      <div class="pet-chat__actions"><small>Enter 发送 · Shift+Enter 换行</small><button type="submit" class="pet-small-btn pet-small-btn--primary" id="petChatSend" disabled>发送</button></div>
+      <div class="pet-attach" id="petChatAttachments" hidden aria-label="待发送的附件"></div>
+      <textarea id="petChatInput" aria-label="聊天消息" placeholder="给她写一句话，或把图片/文件拖进来…" rows="2" maxlength="300"></textarea>
+      <div class="pet-chat__actions">
+        <button type="button" class="pet-tool pet-tool--attach" id="petChatAttach" title="附带图片或文件" aria-label="附带图片或文件">
+          <svg viewBox="0 0 16 16" aria-hidden="true" width="13" height="13"><path d="M9.5 3.5 5 8a2.12 2.12 0 0 0 3 3l4.6-4.6a3.18 3.18 0 0 0-4.5-4.5L3.2 6.8a4.24 4.24 0 0 0 6 6L13.4 8.6" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"/></svg>
+        </button>
+        <input type="file" id="petChatAttachInput" accept="image/*,.pdf,.txt,.md,.json,.csv,.log,.yaml,.yml,.xml,.html,.css,.js,.py,.ts,.c,.cpp,.cs,.go,.rs,.sh,.ps1,.srt,.lrc" multiple hidden>
+        <small>Enter 发送 · Shift+Enter 换行</small>
+        <button type="submit" class="pet-small-btn pet-small-btn--primary" id="petChatSend" disabled>发送</button>
+      </div>
     </form>
   </aside>
 
@@ -86,6 +96,13 @@
         </form>
         <form id="petVoiceForm" data-pet-settings-page="voice" hidden>
           <label class="pet-field pet-field--row"><span>播放桌宠语音</span><input class="pet-check" id="petVoiceEnabled" type="checkbox" checked></label>
+          <div class="pet-field">
+            <span>原声语种（与主界面互通）</span>
+            <div class="pet-lang" id="petVoiceLang" role="group" aria-label="原声语种">
+              <button type="button" data-value="jp" aria-pressed="true">日语原声</button>
+              <button type="button" data-value="us" aria-pressed="false">英语配音</button>
+            </div>
+          </div>
           <label class="pet-field"><span>本机语音接口</span><input class="pet-text-input" id="petVoiceUrl" type="url" placeholder="http://127.0.0.1:9880" spellcheck="false"></label>
           <div class="pet-setting-actions">
             <button type="submit" class="pet-small-btn pet-small-btn--primary">保存</button>
@@ -97,7 +114,11 @@
         <div data-pet-settings-page="appearance" hidden>
         <label class="pet-field">
           <span>Live2D 大小 <output id="petScaleValue">100%</output></span>
-          <input type="range" id="petScale" min="62" max="180" step="1" value="100">
+          <input type="range" id="petScale" min="55" max="240" step="1" value="100">
+        </label>
+        <label class="pet-field">
+          <span>气泡字号 <output id="petFontValue">18px</output></span>
+          <input type="range" id="petFontSize" min="12" max="28" step="1" value="18">
         </label>
         <label class="pet-field pet-field--row">
           <span>置顶显示</span>
@@ -106,6 +127,14 @@
         <label class="pet-field pet-field--row">
           <span>点击音效</span>
           <input type="checkbox" id="petSfx" class="pet-check" checked>
+        </label>
+        <label class="pet-field pet-field--row">
+          <span>显示角色背景</span>
+          <input type="checkbox" id="petBackdrop" class="pet-check" checked>
+        </label>
+        <label class="pet-field pet-field--row">
+          <span>主动搭话</span>
+          <input type="checkbox" id="petProactive" class="pet-check" checked>
         </label>
         <button type="button" class="pet-main-btn" id="petOpenMain">回到 Anemone Echo</button>
         <p class="pet-sheet__note">桌宠会跟随主播放器最近一次选择的角色。透明与置顶在桌面版中生效；浏览器窗口中会以纸面卡片显示。</p>

@@ -1,5 +1,6 @@
 import { $, fetchJson } from './util.js';
 import { Live2DActor } from './live2d.js';
+import { MemoryBgm, MemoryParticles } from './memory-fx.js';
 
 function appendCaptionText(node, value) {
   let highlighted = false;
@@ -18,12 +19,21 @@ function appendCaptionText(node, value) {
 const motionCue = (value) => typeof value === 'number' ? { type: value } : value;
 const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
-// Application-specific presentation styles for the script's effect types.
-const captionStarts = {
-  1: { opacity: 0, transform: 'translateY(.4em)' },
-  2: { opacity: 0, filter: 'blur(4px)' },
-  5: { opacity: 0 },
+// ScenarioScriptEffect.EffectType, from the game's IL2CPP metadata.
+const EFFECT = { NORMAL: 0, FADE_IN: 1, FADE_OUT: 2, CHANGE_COLOR: 3, BLUR: 4, FADE_IN_OUT: 5 };
+// ScenarioScriptFade.FadeType.
+const FADE = { CROSS: 1, WHITE_IN: 2, WHITE_OUT: 3, BLACK_IN: 4, BLACK_OUT: 5 };
+
+const clamp01 = (value) => Math.min(1, Math.max(0, Number(value) || 0));
+const rgba = (color, alpha = 1) => {
+  if (!Array.isArray(color) || color.length < 3) return '';
+  const [r, g, b, a = 1] = color;
+  return `rgba(${Math.round(r * 255)}, ${Math.round(g * 255)}, ${Math.round(b * 255)}, ${clamp01(a * alpha)})`;
 };
+const escapeHtml = (value) => String(value)
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;');
 
 /**
  * Theatre playback for both script-driven chapters and dialogue-only chapters.
@@ -31,13 +41,15 @@ const captionStarts = {
 export class MemoryTheater {
   constructor({
     audio, onOpen = () => {}, onClose = () => {}, onProgress = () => {},
-    getMemoryLang = () => 'cn', getScale = () => 100,
+    getMemoryLang = () => 'cn', getVoiceLang = () => 'jp', getScale = () => 100, getVolume = () => 0.78,
   }) {
     this.audio = audio;
+    this.getVolume = getVolume;
     this.onOpen = onOpen;
     this.onClose = onClose;
     this.onProgress = onProgress;
     this.getMemoryLang = getMemoryLang;
+    this.getVoiceLang = getVoiceLang;
     this.getScale = getScale;
     this.root = $('#memoryTheater');
     this.actor = null;
@@ -71,13 +83,19 @@ export class MemoryTheater {
     this.sceneFadeCue = null;
     this.bgmFrame = 0;
     this.pendingAdvance = null;
-    this.bgm = new Audio('/assets/memento/memory/bgm-memory.ogg');
-    this.bgm.loop = true;
-    this.bgm.volume = 0.1;
-    this.bgm.preload = 'none';
+    this.bgm = new MemoryBgm({ getVolume: () => this.getVolume() });
+    this.audioMap = { bgm: {}, se: {} };
+    this.particles = null;
+    this.sceneTextCache = new Map();
+    this.sceneCaptionTimers = new Set();
+    this.lastBgm = null;
+    this.charFx = { whiteOut: 0, color: null, mask: 0 };
     this.nodes = {
       fade: $('#mtSceneFade'),
       host: $('#mtLive2dHost'),
+      stage: $('#mtStage'),
+      particles: $('#mtParticles'),
+      nextHint: $('#mtNextHint'),
       art: $('#mtArt'),
       bg: $('#memoryBg'),
       loading: $('#mtLoading'),
@@ -106,6 +124,10 @@ export class MemoryTheater {
       endClose: $('#mtEndClose'),
     };
     this.bind();
+    this.particles = this.nodes.particles ? new MemoryParticles(this.nodes.particles) : null;
+    fetchJson('/assets/memento/memory/audio-map.json')
+      .then((map) => { if (map?.bgm) this.audioMap = map; })
+      .catch(() => { /* fall back to inline cue sources */ });
   }
 
   bind() {
@@ -123,7 +145,7 @@ export class MemoryTheater {
       this.language = this.language === 'cn' ? 'jp' : 'cn';
       n.lang.textContent = this.language === 'cn' ? '简中' : '日本語';
       if (!this.nodes.caption?.classList.contains('is-in')) return;
-      if (this.captionSlots.size) this.paintSceneCaptions();
+      if (this.captionSlots.size) this.repaintSceneCaptions();
       else this.paintCaption();
     });
     n.endReplay?.addEventListener('click', () => this.replay());
@@ -201,11 +223,18 @@ export class MemoryTheater {
 
   paintCharacter(character) {
     const art = character.art || '';
-    if (this.nodes.bg) this.nodes.bg.style.backgroundImage = art ? `url("${art}")` : '';
+    if (this.nodes.bg) {
+      // 同一个 URL 反复赋值会让浏览器重新解码这张大图（糊层闪一下），只在变化时写。
+      const next = art ? `url("${art}")` : '';
+      if (this.nodes.bg.style.backgroundImage !== next) this.nodes.bg.style.backgroundImage = next;
+    }
     this.root.classList.remove('has-live-actor');
     if (this.nodes.art) {
-      if (art) this.nodes.art.src = art;
-      else this.nodes.art.removeAttribute('src');
+      if (art) {
+        if (this.nodes.art.getAttribute('src') !== art) this.nodes.art.src = art;
+      } else {
+        this.nodes.art.removeAttribute('src');
+      }
       this.nodes.art.hidden = !art;
     }
   }
@@ -221,7 +250,11 @@ export class MemoryTheater {
     this.episode = Math.max(1, Number(episode) || 1);
     this.index = 0;
     this.chapter = null;
-    this.root.classList.remove('is-scripted');
+    this.root.classList.remove('is-scripted', 'is-scene-text', 'is-actor-hidden');
+    this.resetCharFx();
+    this.resetTextFx();
+    this.bgm.stop(0.25);
+    this.particles?.stop(true);
     this.ended = false;
     this.opening = true;
     this.language = this.getMemoryLang();
@@ -239,7 +272,6 @@ export class MemoryTheater {
     this.setLoading(true, '正在展开发黄的记忆…');
     this.audio.stopVoice();
     this.audio.pauseSong();
-    this.restartBgm();
     this.paintCharacter(character);
     this.nodes.caption?.classList.remove('is-in');
     if (this.nodes.text) this.nodes.text.innerHTML = '';
@@ -286,7 +318,15 @@ export class MemoryTheater {
     if (this.nodes.episode) {
       this.nodes.episode.textContent = `${chapter.title || `第${this.episode}话`} · ${beats.length} 段`;
     }
-    this.root.classList.toggle('is-scripted', Boolean(this.timeline));
+    const scripted = Boolean(this.timeline);
+    this.root.classList.toggle('is-scripted', scripted);
+    this.root.classList.toggle('is-scene-text', (this.sceneTimeline?.version || 0) >= 2);
+    if (scripted) {
+      this.startBgm();
+      this.particles?.start({ ambient: true });
+    } else {
+      this.particles?.stop(true);
+    }
     const startIndex = Number.isInteger(startBeat) ? Math.max(0, Math.min(startBeat, beats.length - 1)) : 0;
     if (!startIndex) this.prepareOpening();
     this.preloadVoices(startIndex);
@@ -344,7 +384,7 @@ export class MemoryTheater {
     if (token !== this.openToken || this.ended) return;
     this.actor.setLayoutMode('memory');
     this.actor.setDisplayScale((Number(this.getScale?.()) || 100) / 100);
-    await this.actor.enterMemory({ scripted: Boolean(this.timeline) });
+    await this.actor.enterMemory({ scripted: false });
     if (token !== this.openToken) return;
     if (this.ended || this.root.classList.contains('is-out')) return;
     this.actorToken = token;
@@ -436,9 +476,13 @@ export class MemoryTheater {
     const preferred = this.language === 'cn' ? beat.textCn : beat.text;
     const alternate = this.language === 'cn' ? beat.text : beat.textCn;
     const lines = (preferred?.length ? preferred : alternate || []).flatMap((line) => line.split('\n'));
-    this.nodes.text?.replaceChildren(...lines.filter((line) => line.trim()).map((line, index) => (
-      this.captionLine(line.trim(), index)
-    )));
+    this.nodes.text?.replaceChildren(...lines.filter((line) => line.trim()).map((line, index) => {
+      const node = document.createElement('span');
+      node.className = 'memory-line';
+      node.style.setProperty('--line', index);
+      appendCaptionText(node, line.trim());
+      return node;
+    }));
     if (this.nodes.textJp) {
       this.nodes.textJp.textContent = '';
       this.nodes.textJp.hidden = true;
@@ -454,41 +498,258 @@ export class MemoryTheater {
   }
 
   sceneCaptionText(beat, line) {
+    if (!beat) return '';
     const [primary, alternate] = this.language === 'cn' ? [beat.textCn, beat.text] : [beat.text, beat.textCn];
     return String(primary?.[line] || alternate?.[line] || '');
   }
 
-  paintSceneCaptions() {
-    for (const { node, beat, line } of this.captionSlots.values()) {
-      node.replaceChildren();
-      appendCaptionText(node, this.sceneCaptionText(beat, line));
+  captionLayout(cue) {
+    const timeline = this.sceneTimeline;
+    const preferred = this.language === 'cn' ? 'cn' : 'jp';
+    const maps = [
+      timeline?.layout?.[preferred],
+      timeline?.layout?.cn,
+      timeline?.layout?.jp,
+    ];
+    let entry = null;
+    for (const map of maps) {
+      if (map?.[cue.key]) { entry = map[cue.key]; break; }
     }
+    const message = cue.slot === 'message';
+    let x = message ? -360 : -560;
+    let y = message ? 7 : 105 - (Number(cue.line) || 0) * 56;
+    let size = 0;
+    let align = message ? 0 : 3;
+    if (entry) {
+      [x, y] = entry.position;
+      size = Number(entry.size) || 0;
+      align = Number(entry.align ?? 3);
+    } else {
+      const slots = timeline?.slots || {};
+      const fallbackName = `Left ${Number(cue.line) + 1}`;
+      const slot = slots[fallbackName] || slots[`Right ${Number(cue.line) + 1}`];
+      if (slot?.position) [x, y] = slot.position;
+    }
+    const fontSize = size || (this.language === 'cn' ? 38 : 40);
+    const width = message ? 900 : 640;
+    const textAlign = [1, 4, 7].includes(align) ? 'center' : [2, 5, 8].includes(align) ? 'right' : 'left';
+    return {
+      x, y, fontSize, width, textAlign, message,
+      left: (640 + x) / 1280 * 100,
+      // Layout positions are the centre of the authored text block, not its
+      // top edge.  Centering matters for slots whose text contains \n: two
+      // adjacent 2-line blocks then sit 112 px apart instead of overlapping.
+      top: (360 - y) / 720 * 100,
+    };
+  }
+
+  captionTimer(fn, delay) {
+    const timer = setTimeout(() => {
+      this.sceneCaptionTimers.delete(timer);
+      fn();
+    }, Math.max(0, delay));
+    this.sceneCaptionTimers.add(timer);
+    return timer;
+  }
+
+  clearCaptionTimers() {
+    for (const timer of this.sceneCaptionTimers) clearTimeout(timer);
+    this.sceneCaptionTimers.clear();
+  }
+
+  resetTextFx() {
+    this.clearCaptionTimers();
+    this.captionSlots.clear();
+    this.nodes.text?.replaceChildren();
+    this.nodes.caption?.classList.remove('is-in');
+  }
+
+  decorateCaption(node, cue, immediate = false) {
+    let index = 0;
+    const walk = (parent) => {
+      for (const child of [...parent.childNodes]) {
+        if (child.nodeType === Node.TEXT_NODE) {
+          const fragment = document.createDocumentFragment();
+          for (const ch of child.textContent || '') {
+            if (ch === '\n') {
+              fragment.append(document.createElement('br'));
+              continue;
+            }
+            const span = document.createElement('span');
+            span.className = 'mt-char';
+            span.textContent = ch;
+            span.style.setProperty('--i', index++);
+            fragment.append(span);
+          }
+          child.replaceWith(fragment);
+        } else if (child.nodeType === Node.ELEMENT_NODE && child.tagName !== 'BR') {
+          walk(child);
+        }
+      }
+    };
+    walk(node);
+    const effect = cue.effect || {};
+    const type = Number(effect.type) || 0;
+    const time = Math.max(0, Number(effect.time) || 0);
+    const reduced = this.reducedMotion;
+    if (immediate || reduced || !time) {
+      node.classList.add('is-shown');
+      return;
+    }
+    if (type === EFFECT.FADE_IN_OUT || type === EFFECT.FADE_IN) {
+      // A slow per-character waterfall reads as "half-broken text" whenever
+      // the reader takes a screenshot mid-line.  Keep the glyph stagger as a
+      // texture, but finish the whole sentence inside ~0.45 s.
+      const total = Math.min(0.3, Math.max(0.14, time * 0.3));
+      const duration = Math.min(0.2, Math.max(0.1, total * 0.65));
+      const step = Math.max(0, (total - duration) / Math.max(1, index - 1));
+      node.style.setProperty('--mt-char-dur', `${duration}s`);
+      node.style.setProperty('--mt-char-step', `${step}s`);
+      node.classList.add('is-revealing');
+      if (type === EFFECT.FADE_IN_OUT) {
+        const hold = Math.max(0, Number(effect.wait) || 0);
+        if (hold > 0) {
+          this.captionTimer(() => {
+            if (this.captionSlots.get(cue.slot)?.node === node) node.classList.add('is-leaving');
+          }, (time + hold) * 1000);
+        }
+      }
+      return;
+    }
+    if (type === EFFECT.FADE_OUT) {
+      node.classList.add('is-shown');
+      this.captionTimer(() => {
+        if (this.captionSlots.get(cue.slot)?.node === node) node.classList.add('is-leaving');
+      }, time * 1000);
+      return;
+    }
+    if (type === EFFECT.CHANGE_COLOR) {
+      node.classList.add('is-shown');
+      const after = effect.after;
+      if (Array.isArray(after)) {
+        node.animate([
+          { color: getComputedStyle(node).color },
+          { color: rgba(after) },
+        ], { duration: time * 1000, easing: 'ease-out', fill: 'forwards' });
+      }
+      return;
+    }
+    if (type === EFFECT.BLUR) {
+      node.classList.add('is-shown');
+      node.animate([
+        { filter: 'blur(7px)', opacity: 0.2 },
+        { filter: 'blur(0px)', opacity: 1 },
+      ], { duration: time * 1000, easing: 'ease-out' });
+      return;
+    }
+    node.classList.add('is-shown');
+  }
+
+  captionLine(text, cue, index, { immediate = false } = {}) {
+    const layout = this.captionLayout(cue);
+    const node = document.createElement('div');
+    node.className = 'memory-line';
+    node.dataset.slot = String(cue.slot);
+    node.dataset.key = cue.key || '';
+    node.style.setProperty('--mt-left', `${layout.left.toFixed(3)}%`);
+    node.style.setProperty('--mt-top', `${layout.top.toFixed(3)}%`);
+    node.style.setProperty('--mt-size', String(layout.fontSize));
+    node.style.setProperty('--mt-width', `${(layout.width / 1280 * 100).toFixed(3)}%`);
+    node.style.textAlign = layout.textAlign;
+    if (layout.message) node.classList.add('is-message');
+    if (cue.background?.active && Array.isArray(cue.background.color)) {
+      node.classList.add('has-bg');
+      node.style.setProperty('--mt-bg', rgba(cue.background.color, 0.94));
+      node.style.setProperty('--mt-bg-op', immediate ? '0.72' : '0');
+      if (!immediate) requestAnimationFrame(() => node.style.setProperty('--mt-bg-op', '0.72'));
+    }
+    if (cue.bold) node.classList.add('is-bold');
+    const effective = this.sceneCaptionText(this.currentCaptionBeat, cue.line) || text;
+    appendCaptionText(node, effective);
+    this.decorateCaption(node, cue, immediate);
+    node.style.setProperty('--line', index);
+    return node;
+  }
+
+  repaintSceneCaptions() {
+    const entries = [...this.captionSlots.values()];
+    this.clearCaptionTimers();
+    this.nodes.text?.replaceChildren();
+    this.captionSlots.clear();
+    for (const entry of entries) {
+      this.currentCaptionBeat = entry.beat;
+      this.applySceneCaption(entry.cue, entry.beat, { immediate: true });
+    }
+    this.nodes.caption?.classList.toggle('is-in', this.captionSlots.size > 0);
+    this.relaxSceneCaptionOverlap();
+  }
+
+  /**
+   * 剧本里的字幕是按「每行一个槽位」绝对定位的，游戏按 720 高设计；窗口比例一变，
+   * 相邻两行就可能压在一起（中文换行更宽更高）。这里按实际渲染盒做一次垂直避让：
+   * 后面的行整体下移，保证行与行之间至少留 6px。
+   */
+  relaxSceneCaptionOverlap() {
+    if (!this.root.classList.contains('is-scene-text')) return;
+    // 整个字幕块里的行都算（包含日文/译文两个容器），别只看 #mtText。
+    const nodes = [...(this.nodes.caption?.querySelectorAll('.memory-line') || [])];
+    if (nodes.length < 2) return;
+    for (const node of nodes) node.style.setProperty('--mt-shift', '0px');
+    const items = nodes
+      .filter((node) => !node.classList.contains('is-message'))
+      .map((node) => ({ node, rect: node.getBoundingClientRect() }))
+      .sort((a, b) => a.rect.top - b.rect.top);
+    let bottom = -Infinity;
+    let shifted = 0;
+    for (const item of items) {
+      const overlap = bottom + 6 - item.rect.top;
+      if (overlap > 0) {
+        item.node.style.setProperty('--mt-shift', `${Math.round(overlap)}px`);
+        bottom = item.rect.bottom + overlap;
+        shifted += 1;
+      } else {
+        bottom = item.rect.bottom;
+      }
+    }
+    if (shifted) this.root.dataset.captionRelaxed = String(shifted);
   }
 
   clearSceneCaptions() {
+    this.clearCaptionTimers();
+    clearTimeout(this.captionRelaxTimer);
     this.captionSlots.clear();
     this.nodes.text?.replaceChildren();
     this.nodes.caption?.classList.remove('is-in');
   }
 
   applySceneCaption(cue, beat, { immediate = false } = {}) {
-    const old = this.captionSlots.get(cue.slot);
+    const key = String(cue.slot);
+    const old = this.captionSlots.get(key);
     if (old) {
       old.node.remove();
-      this.captionSlots.delete(cue.slot);
+      this.captionSlots.delete(key);
     }
     if (!cue.off && beat) {
-      const node = this.captionLine(this.sceneCaptionText(beat, cue.line), cue.line);
-      this.captionSlots.set(cue.slot, { node, beat, line: cue.line });
-      this.nodes.text?.append(node);
-      const start = captionStarts[cue.effect];
-      if (!immediate && start && cue.time > 0 && !this.reducedMotion) {
-        node.animate([start, { opacity: 1, transform: 'none', filter: 'none' }], {
-          duration: cue.time * 1000, easing: 'ease-out',
-        });
+      this.currentCaptionBeat = beat;
+      const text = this.sceneCaptionText(beat, cue.line);
+      if (text.trim()) {
+        const node = this.captionLine(text, cue, cue.line, { immediate });
+        this.captionSlots.set(key, { node, cue, beat, line: cue.line, key: cue.key });
+        this.nodes.text?.append(node);
       }
     }
     this.nodes.caption?.classList.toggle('is-in', this.captionSlots.size > 0);
+    this.nodes.nextHint?.classList.toggle('is-on', this.captionSlots.size > 0);
+    // 不管是不是 immediate 都要避让：入场上浮动画会让第一行暂时偏低，
+    // 所以下一帧量一次、180ms 后再量一次（等动画落位），两次都只重排不变文案。
+    this.captionRelaxFrame ||= requestAnimationFrame(() => {
+      this.captionRelaxFrame = 0;
+      this.relaxSceneCaptionOverlap();
+      clearTimeout(this.captionRelaxTimer);
+      this.captionRelaxTimer = setTimeout(() => {
+        if (this.captionSlots.size) this.relaxSceneCaptionOverlap();
+      }, 180);
+    });
   }
 
   get reducedMotion() {
@@ -503,9 +764,13 @@ export class MemoryTheater {
     this.root.dataset.shot = /face/i.test(view) ? 'face' : 'chest';
   }
 
-  get timeline() {
+  get sceneTimeline() {
     const timeline = this.chapter?.timeline;
-    return timeline?.version === 1 && timeline.pages?.length ? timeline.pages : null;
+    return timeline?.version >= 1 && timeline.pages?.length ? timeline : null;
+  }
+
+  get timeline() {
+    return this.sceneTimeline?.pages || null;
   }
 
   prepareOpening() {
@@ -530,28 +795,124 @@ export class MemoryTheater {
     this.sceneFade?.cancel();
     this.sceneFade = null;
     this.sceneFadeCue = null;
-    this.nodes.fade?.classList.remove('covers-captions');
+    const node = this.nodes.fade;
+    node?.classList.remove('covers-captions');
+    if (node) node.style.opacity = '';
   }
 
   playSceneFade(cue, previous) {
     const node = this.nodes.fade;
-    if (!node || this.reducedMotion) return;
-    if (!cue?.time && !previous) return;
-    const from = previous ? previous.opacity : cue.type === 2 ? 0.92 : 0;
-    const to = cue?.type === 1 ? 0.92 : 0;
-    const inMessage = Boolean(cue?.inMessage ?? previous?.inMessage);
+    if (!node) return;
+    const type = Number(cue?.type) || 0;
+    const time = Math.max(0, Number(cue?.time) || 0);
+    if (!type) {
+      this.clearSceneFade();
+      if (previous?.opacity > 0) {
+        this.sceneFade = node.animate([{ opacity: previous.opacity }, { opacity: 0 }], {
+          duration: 450, easing: 'ease-out',
+        });
+      }
+      return;
+    }
+    const inMessage = Boolean(cue?.inMessage);
+    const isBlack = type === FADE.BLACK_IN || type === FADE.BLACK_OUT;
+    const isIn = type === FADE.WHITE_IN || type === FADE.BLACK_IN;
+    const isOut = type === FADE.WHITE_OUT || type === FADE.BLACK_OUT;
+    node.style.background = isBlack ? '#0d0a09' : type === FADE.CROSS ? '#efe9df' : '#fffdf8';
     node.classList.toggle('covers-captions', inMessage);
+    if (this.reducedMotion) {
+      node.style.opacity = isOut ? '1' : '0';
+      this.sceneFadeCue = isOut ? { inMessage } : null;
+      return;
+    }
+    const from = previous ? previous.opacity : (isIn ? 1 : 0);
+    if (type === FADE.CROSS) {
+      this.sceneFade = node.animate([
+        { opacity: from },
+        { opacity: 0.78, offset: 0.45 },
+        { opacity: 0 },
+      ], { duration: Math.max(320, time * 1000), easing: 'ease-in-out' });
+      this.sceneFadeCue = null;
+      return;
+    }
+    const to = isOut ? 1 : 0;
     this.sceneFade = node.animate([{ opacity: from }, { opacity: to }], {
-      duration: (cue?.time || 0.45) * 1000, easing: 'ease-in-out', fill: to ? 'forwards' : 'none',
+      duration: Math.max(180, time * 1000), easing: 'ease-in-out', fill: to ? 'forwards' : 'none',
     });
-    if (to) this.sceneFadeCue = { inMessage };
+    this.sceneFadeCue = to ? { inMessage } : null;
+  }
+
+  setActorVisible(visible) {
+    this.root.classList.toggle('is-actor-hidden', !visible);
+  }
+
+  setMood(type) {
+    const mood = {
+      2000: 'happy',
+      3000: 'sad',
+      4000: 'bloom',
+      5000: 'bright',
+    }[Number(type)] || '';
+    for (const name of ['happy', 'sad', 'bloom', 'bright']) {
+      this.root.classList.toggle(`mood-${name}`, name === mood);
+    }
+  }
+
+  resetCharFx() {
+    this.charFx = { whiteOut: 0, color: null, mask: 0 };
+    this.paintActorFx();
+  }
+
+  applyActorFx(entry) {
+    if (entry?.whiteOut?.active) this.charFx.whiteOut = clamp01(entry.whiteOut.ratio);
+    else if (entry?.whiteOut) this.charFx.whiteOut = clamp01(entry.whiteOut.ratio);
+    if (entry?.colorActive && Array.isArray(entry.color)) this.charFx.color = entry.color;
+    if (entry?.alphaMask?.type) this.charFx.mask = Number(entry.alphaMask.type) || 0;
+    if (entry?.effect?.type) {
+      // Character colour flash / fade uses the same scenario effect enum.
+      if (entry.effect.type === EFFECT.CHANGE_COLOR && Array.isArray(entry.effect.after)) {
+        this.charFx.color = entry.effect.after;
+      }
+    }
+    this.paintActorFx();
+  }
+
+  paintActorFx() {
+    const host = this.nodes.host;
+    if (!host) return;
+    const white = this.charFx.whiteOut;
+    const parts = [`brightness(${(1 + white * 2.4).toFixed(3)})`, `saturate(${Math.max(0, 1 - white * 0.9).toFixed(3)})`];
+    const color = this.charFx.color;
+    if (Array.isArray(color) && color.length >= 3) {
+      const [r, g, b] = color;
+      const max = Math.max(r, g, b, 0.001);
+      const hue = (Math.atan2(Math.sqrt(3) * (g - b), 2 * r - g - b) * 180 / Math.PI + 360) % 360;
+      const saturation = ((max - Math.min(r, g, b)) / max) * 100;
+      if (saturation > 4) parts.push(`sepia(${Math.min(0.55, saturation / 160).toFixed(3)})`, `hue-rotate(${(hue - 40).toFixed(1)}deg)`);
+    }
+    host.style.filter = parts.join(' ');
+    const mask = Number(this.charFx.mask) || 0;
+    let maskImage = '';
+    if (mask === 1) maskImage = 'linear-gradient(to right, #000 58%, rgba(0,0,0,.35) 82%, transparent 100%)';
+    else if (mask === 2) maskImage = 'linear-gradient(to left, #000 58%, rgba(0,0,0,.35) 82%, transparent 100%)';
+    else if (mask >= 3) maskImage = 'linear-gradient(to right, transparent 0%, #000 16%, #000 84%, transparent 100%)';
+    if (maskImage) {
+      host.style.maskImage = maskImage;
+      host.style.webkitMaskImage = maskImage;
+    } else {
+      host.style.maskImage = '';
+      host.style.webkitMaskImage = '';
+    }
   }
 
   lightDialogueCut() {
     this.clearSceneFade();
     if (this.reducedMotion) return;
-    this.sceneFade = this.nodes.fade?.animate([{ opacity: 0.26 }, { opacity: 0 }], {
-      duration: 580, easing: 'ease-out',
+    const node = this.nodes.fade;
+    if (!node) return;
+    node.style.background = '#fffdf8';
+    this.sceneFade = node.animate([{ opacity: 0.2 }, { opacity: 0 }], {
+      duration: 520, easing: 'ease-out',
     });
   }
 
@@ -564,6 +925,9 @@ export class MemoryTheater {
     this.sceneMotionPage = -1;
     this.wideOpening = false;
     this.clearSceneCaptions();
+    this.resetCharFx();
+    this.setActorVisible(true);
+    this.setMood(0);
     this.applyCaptionSide('');
   }
 
@@ -587,7 +951,7 @@ export class MemoryTheater {
     this.sceneTimers.add(timer);
   }
 
-  applySceneCues(page, { reconstruct = false } = {}) {
+  applySceneCues(page, { reconstruct = false, beat = null, seeking = false } = {}) {
     const at = (seconds, apply) => reconstruct ? apply() : this.atSceneTime(seconds, apply);
     const applyShot = (change, time = 0, channels = null) => {
       this.sceneShot = { ...this.sceneShot, ...change };
@@ -595,6 +959,7 @@ export class MemoryTheater {
       this.applyCaptionSide(this.sceneShot.name || '', this.sceneShot.position);
       this.visibleActor()?.setMemoryView(this.sceneShot.name, this.sceneShot, this.reducedMotion ? 0 : time, channels);
     };
+    const fadeTime = Number(page.fade?.time) > 0 ? Number(page.fade.time) * 1000 : 0;
     const events = [];
     let cueTime = 0;
     for (const entry of page.actors || []) {
@@ -606,7 +971,7 @@ export class MemoryTheater {
           ...(shot.zoom !== undefined ? ['zoom'] : []),
           ...(shot.rotation !== undefined ? ['rotation'] : []),
         ];
-        if (channels.length || name) applyShot(shot, page.fade?.type === 2 ? page.fade.time * 1000 : 0, channels);
+        if (channels.length || name) applyShot(shot, Math.max(720, fadeTime), channels);
         if (move) {
           events.push([move.start, () => {
             const [x, y] = this.sceneShot.position || [0, 0];
@@ -619,6 +984,14 @@ export class MemoryTheater {
           cueTime = Math.max(cueTime, scaleTo.start + scaleTo.time);
         }
       }
+      if (entry.visible === false) events.push([0, () => this.setActorVisible(false)]);
+      else if (entry.visible === true) events.push([0, () => this.setActorVisible(true)]);
+      if (entry.colorActive || entry.whiteOut?.active || entry.alphaMask?.type || entry.effect || entry.live2dEffect) {
+        events.push([0, () => this.applyActorFx(entry)]);
+      }
+      if (entry.parts || entry.partsOff?.length) {
+        events.push([0, () => this.visibleActor()?.setMemoryParts?.(entry.partsOff || [])]);
+      }
       for (const emotion of entry.emotions || []) {
         events.push([emotion.start, () => {
           this.sceneEmotion = emotion;
@@ -627,13 +1000,25 @@ export class MemoryTheater {
         cueTime = Math.max(cueTime, emotion.start);
       }
     }
-    const pageMotion = motionCue(page.animation);
-    const actorMotion = (page.actors || []).map((actor) => motionCue(actor.animation)).find(Boolean);
-    const motion = pageMotion?.type === 3000 ? pageMotion : actorMotion || pageMotion;
+
+    for (const prefab of page.prefabs || []) {
+      events.push([0, () => this.particles?.setPrefab(prefab)]);
+    }
+
+    const pageMotion = page.animation
+      ? { type: Number(page.animation.type) || 0, start: Number(page.animation.start) || 0, blend: Number(page.animation.blend) || 0, wait: Boolean(page.animation.wait) }
+      : null;
+    const actorMotion = (page.actors || [])
+      .map((actor) => Number(actor.animation) || 0)
+      .find(Boolean);
+    const motion = (pageMotion && pageMotion.type !== 1000)
+      ? pageMotion
+      : (actorMotion ? { type: actorMotion, start: 0, blend: 0, wait: false } : pageMotion);
     if (motion && !reconstruct) {
       events.push([motion.start || 0, () => {
         this.sceneMotion = motion;
         this.sceneMotionPage = this.scenePage;
+        this.setMood(motion.type);
         void this.visibleActor()?.playMemoryCue(motion);
       }]);
       if (motion.wait || motion.type === 10000) {
@@ -642,9 +1027,25 @@ export class MemoryTheater {
         cueTime = Math.max(cueTime, (motion.start || 0) + Math.max(motion.blend || 0, recordedTime || 0));
       }
     }
+
+    if (!reconstruct && !seeking) {
+      for (const cue of page.captions || []) {
+        const start = Math.max(0, Number(cue.effect?.start) || 0);
+        if (cue.off) {
+          events.push([start, () => this.applySceneCaption(cue, beat, { immediate: false })]);
+        } else {
+          events.push([start, () => this.applySceneCaption(cue, beat)]);
+          cueTime = Math.max(cueTime, start + (Number(cue.effect?.time) || 0) + (Number(cue.effect?.wait) || 0));
+        }
+      }
+    }
+
     events.sort(([a], [b]) => a - b).forEach(([start, apply]) => at(start, apply));
-    if (!reconstruct && page.bgm) at(page.bgm.start, () => this.applyBgmCue(page.bgm));
-    return Math.max(cueTime, page.fade?.time || 0);
+    if (!reconstruct && !seeking) {
+      if (page.bgm) at(page.bgm.start || 0, () => this.applyBgmCue(page.bgm));
+      if (page.se) at(page.se.start || 0, () => this.playSe(page.se));
+    }
+    return Math.max(cueTime, Number(page.fade?.time) || 0);
   }
 
   playScenePage(pageIndex, { seeking = false } = {}) {
@@ -659,25 +1060,25 @@ export class MemoryTheater {
     this.scenePage = pageIndex;
     this.wideOpening = false;
     this.sceneStarted = performance.now();
-    const cueTime = this.applySceneCues(page);
-    if (!seeking) this.playSceneFade(page.fade, previousFade);
-    const beatIndex = this.chapter.beats.findIndex((beat) => beat.sourcePage === pageIndex);
+    const beatIndex = this.chapter.beats.findIndex((entry) => entry.sourcePage === pageIndex);
     const dialogue = beatIndex >= 0;
     const beat = dialogue ? this.chapter.beats[beatIndex] : null;
+    this.clearSceneCaptions();
+    const cueTime = this.applySceneCues(page, { beat, seeking });
+    if (!seeking) {
+      this.playSceneFade(page.fade, previousFade);
+      if (!page.fade && page.captions?.length) this.lightDialogueCut();
+    }
     let seconds = Math.max(page.wait || 0, cueTime);
-    const captions = page.captions || [];
-    // Slot-off cues can also be on pages without a dialogue beat.
-    if (!captions.some((cue) => cue.off)) this.clearSceneCaptions();
     if (dialogue) {
       this.index = beatIndex;
-      this.renderBeat({ voice: false, immediate: true, captionManaged: captions.length > 0 });
+      this.renderBeat({ voice: false, immediate: true, captionManaged: true });
     }
-    for (const cue of captions) {
-      if (seeking) this.applySceneCaption(cue, beat, { immediate: true });
-      else this.atSceneTime(cue.start, () => this.applySceneCaption(cue, beat));
-      seconds = Math.max(seconds, (cue.start || 0) + (cue.effect ? cue.time || 0 : 0));
+    if (seeking) {
+      for (const cue of page.captions || []) this.applySceneCaption(cue, beat, { immediate: true });
     }
     if (dialogue && !(seconds > 0)) seconds = this.fallbackDelay(beat) / 1000;
+    if (!seeking && !(seconds > 0)) seconds = 1.1;
     this.waitForAdvance(beat, seconds * 1000, () => this.playScenePage(pageIndex + 1), {
       manual: page.waitTap, force: !dialogue,
     });
@@ -688,8 +1089,14 @@ export class MemoryTheater {
     if (!Number.isInteger(target) || !this.timeline[target]) return;
     this.stopVoice();
     this.resetScene();
-    if (this.bgm.paused || this.bgmFrame) this.restartBgm();
-    for (const page of this.timeline.slice(0, target)) this.applySceneCues(page, { reconstruct: true });
+    const entryRef = this.bgmRef(this.sceneTimeline?.bgm || 'MemoryBgm');
+    let bgmCue = entryRef?.src ? { src: entryRef.src } : null;
+    for (const page of this.timeline.slice(0, target)) {
+      this.applySceneCues(page, { reconstruct: true });
+      if (page.bgm?.src) bgmCue = page.bgm;
+    }
+    if (bgmCue?.src) this.bgm.play(bgmCue.src, { from: 1, to: 1, time: 0.4, loop: true });
+    else this.restartBgm();
     this.applyCaptionSide(this.sceneShot.name || '', this.sceneShot.position);
     const actor = this.visibleActor();
     if (actor) void actor.settleMemory();
@@ -697,34 +1104,92 @@ export class MemoryTheater {
     this.playScenePage(target, { seeking: true });
   }
 
+  bgmRef(name) {
+    if (!name) return null;
+    const ref = this.audioMap.bgm?.[name];
+    if (ref?.src) return ref;
+    // Character songs are derived from the name, so they work even when the
+    // audio map has not finished loading.
+    const song = /^(CHR_\d{6})_SONG_(JP|US)$/.exec(name);
+    if (song) {
+      return {
+        src: `/assets/memento/songs/${song[2] === 'US' ? 'en' : 'ja'}/${song[1]}.ogg`,
+        type: 'song',
+      };
+    }
+    const numeric = /^BGM_(\d{3})$/.exec(name);
+    if (numeric) {
+      return { src: `/assets/memento/memory/bgm/BGM_${numeric[1]}.ogg`, type: 'bgm' };
+    }
+    // Keep the game's BgmType mapping available before audio-map.json loads.
+    const builtin = {
+      MemoryBgm: 11, Dark: 12, Bright: 13,
+      MemoryFun: 20, MemorySad: 21, MemoryFunSparse: 22,
+    }[name];
+    if (builtin) return { src: `/assets/memento/memory/bgm/BGM_${String(builtin).padStart(3, '0')}.ogg`, type: 'bgm' };
+    return null;
+  }
+
+  startBgm() {
+    const name = this.sceneTimeline?.bgm || this.chapter?.bgm || 'MemoryBgm';
+    const ref = this.bgmRef(name) || this.bgmRef('MemoryBgm');
+    if (!ref?.src) return;
+    this.lastBgm = name;
+    this.bgm.play(ref.src, { from: 0, to: 1, time: 1.6, loop: true });
+  }
+
   restartBgm() {
-    cancelAnimationFrame(this.bgmFrame);
-    this.bgmFrame = 0;
-    this.bgm.currentTime = 0;
-    this.bgm.volume = 0.1;
-    this.bgm.play().catch(() => {});
+    this.bgm.stop(0.2);
+    this.startBgm();
   }
 
   applyBgmCue(cue) {
-    cancelAnimationFrame(this.bgmFrame);
-    const start = performance.now() + Math.max(0, cue.delay || 0) * 1000;
-    const duration = Math.max(0, cue.time || 0) * 1000;
-    const from = cue.from >= 0 ? cue.from * 0.1 : this.bgm.volume;
-    const to = cue.to >= 0 ? cue.to * 0.1 : from;
-    const fade = (now) => {
-      const elapsed = now - start;
-      if (elapsed < 0) { this.bgmFrame = requestAnimationFrame(fade); return; }
-      const progress = duration ? Math.min(1, elapsed / duration) : 1;
-      this.bgm.volume = Math.max(0, Math.min(1, from + (to - from) * progress));
-      this.bgmFrame = progress === 1 ? 0 : requestAnimationFrame(fade);
-      if (progress === 1 && (cue.stop || to === 0)) this.bgm.pause();
-    };
-    this.bgmFrame = requestAnimationFrame(fade);
+    if (!cue) return;
+    const src = cue.src || this.bgmRef(cue.name)?.src;
+    if (!src) {
+      if (cue.stop) this.bgm.stop(cue.time || 1);
+      return;
+    }
+    this.lastBgm = cue.name || this.lastBgm;
+    this.bgm.play(src, {
+      from: cue.from,
+      to: cue.to,
+      delay: cue.delay || 0,
+      time: cue.time || 0.6,
+      start: cue.start || 0,
+      stop: Boolean(cue.stop),
+      loop: true,
+    });
+  }
+
+  playSe(cue) {
+    if (!cue?.src) return;
+    try {
+      const audio = new Audio(cue.src);
+      audio.volume = clamp01((Number(cue.volume) >= 0 ? Number(cue.volume) : 1) * (this.getVolume() || 0.8));
+      audio.play().catch(() => {});
+      audio.addEventListener('ended', () => {
+        audio.removeAttribute('src');
+        audio.load();
+      }, { once: true });
+    } catch { /* audio element blocked */ }
   }
 
   voiceUrl(beat) {
     if (!beat?.voice) return '';
-    return `/assets/memento/memory/${String(beat.voice).replace(/^\.\//, '')}`;
+    // 回忆语音：日配在 voice/，英配在 voice_us/，文件名与目录结构一致。
+    const relative = String(beat.voice).replace(/^\.\//, '');
+    const wantsUs = String(this.getVoiceLang?.() || 'jp') === 'us';
+    const target = wantsUs ? relative.replace(/^voice\//, 'voice_us/') : relative;
+    return `/assets/memento/memory/${target}`;
+  }
+
+  /** 切换配音时清掉预加载缓存，下一句立刻按新语种取文件。 */
+  setVoiceLanguage() {
+    for (const [, audio] of this.voiceCache) {
+      try { audio.removeAttribute('src'); audio.load(); } catch { /* noop */ }
+    }
+    this.voiceCache.clear();
   }
 
   preloadVoices(fromIndex) {
@@ -860,9 +1325,15 @@ export class MemoryTheater {
     this.updateProgress();
     this.stopVoice();
     this.clearSceneTimers();
+    this.clearSceneCaptions();
     clearTimeout(this.idleTimer);
     this.root.classList.remove('is-idle');
     if (!skipped) this.onProgress({ done: true });
+    this.particles?.stop();
+    const endCue = this.timeline?.slice((this.chapter.beats.at(-1)?.sourcePage ?? 0) + 1).find((page) => page.bgm)?.bgm;
+    if (endCue) this.applyBgmCue(endCue);
+    else this.bgm.stop(2.4);
+    this.playSceneFade({ type: FADE.WHITE_OUT, time: 1.5, inMessage: false });
     const token = this.openToken;
     const actor = this.visibleActor();
     if (!actor || this.reducedMotion) {
@@ -872,7 +1343,7 @@ export class MemoryTheater {
     this.root.classList.add('is-finishing');
     const duration = await actor.finishMemory();
     if (token !== this.openToken || !this.root.classList.contains('is-finishing')) return;
-    if (duration > 0) this.endingTimer = setTimeout(() => this.showEnd(), duration);
+    if (duration > 0) this.endingTimer = setTimeout(() => this.showEnd(), Math.min(duration, 2400));
     else this.showEnd();
   }
 
@@ -913,7 +1384,7 @@ export class MemoryTheater {
     this.restartBgm();
     if (this.timeline) {
       this.opening = true;
-      const entering = this.visibleActor()?.enterMemory({ scripted: true });
+      const entering = this.visibleActor()?.enterMemory({ scripted: false });
       this.prepareOpening();
       await entering;
       if (token !== this.openToken) return;
@@ -934,15 +1405,17 @@ export class MemoryTheater {
     this.beatToken += 1;
     this.stopVoice();
     this.clearSceneTimers();
-    cancelAnimationFrame(this.bgmFrame);
-    this.bgmFrame = 0;
-    this.bgm.pause();
+    this.clearSceneCaptions();
+    this.bgm.stop(0.5);
+    this.particles?.stop(true);
+    this.resetCharFx();
     clearTimeout(this.endingTimer);
     clearTimeout(this.idleTimer);
     this.root.classList.add('is-out');
     this.nodes.intro?.classList.remove('is-on');
     if (this.nodes.intro) this.nodes.intro.hidden = true;
-    this.root.classList.remove('is-in', 'is-idle', 'is-finishing');
+    this.root.classList.remove('is-in', 'is-idle', 'is-finishing', 'is-scene-text', 'is-actor-hidden');
+    this.setActorVisible(true);
     this.opening = true;
     this.updateProgress();
     document.body.classList.remove('is-theater');

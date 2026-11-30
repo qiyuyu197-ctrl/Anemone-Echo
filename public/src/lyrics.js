@@ -148,6 +148,12 @@ export function renderLyrics(container, lines, activeIndex = -1, onSeek = null) 
     button.dataset.index = String(index);
     button.dataset.time = String(line.time);
     button.textContent = line.text;
+    if (line.translation && line.translation !== line.text) {
+      const translation = document.createElement('span');
+      translation.className = 'lyric-line__trans';
+      translation.textContent = line.translation;
+      button.append(translation);
+    }
     button.title = line.custom ? '本地修改 · 点击跳转' : '点击跳转';
     button.addEventListener('click', () => onSeek?.(line.time, index));
     fragment.append(button);
@@ -210,9 +216,12 @@ export class LyricsEditor {
     this.lines = [];
     this.songId = null;
     this.language = 'ja';
+    this.meta = { title: '', artist: '' };
+    this.sourceLabel = '官方歌词';
     this.$list = $('#lyricsEditorList');
     this.$state = $('#lyricsEditState');
     this.$song = $('#lyricsSheetSong');
+    this.$reset = $('#btnLyricsReset');
     this.$input = $('#lyricsFileInput');
     this.bind();
   }
@@ -255,15 +264,21 @@ export class LyricsEditor {
     });
   }
 
-  open(songId, language, lines, { custom = false } = {}) {
+  open(songId, language, lines, { custom = false, title = '', artist = '', subtitle = '', sourceLabel = '官方歌词' } = {}) {
     this.songId = String(songId);
     this.language = language === 'en' ? 'en' : 'ja';
     this.lines = lines.map((line) => ({ time: line.time, text: line.text, custom: line.custom }));
     const song = this.getSong(this.songId);
-    const title = song?.title?.[this.language] || song?.title?.ja || '—';
-    this.$song.textContent = `${title} · ${this.language === 'ja' ? '日本語' : 'English'}`;
-    this.$state.textContent = custom ? '本地已修改' : '官方歌词';
+    const resolvedTitle = title || song?.title?.[this.language] || song?.title?.ja || '—';
+    this.meta = {
+      title: resolvedTitle,
+      artist: artist || song?.artist?.[this.language] || song?.artist?.ja || '',
+    };
+    this.sourceLabel = sourceLabel;
+    this.$song.textContent = subtitle || `${resolvedTitle} · ${this.language === 'ja' ? '日本語' : 'English'}`;
+    this.$state.textContent = custom ? '本地已修改' : sourceLabel;
     this.$state.classList.toggle('badge--warn', custom);
+    if (this.$reset) this.$reset.textContent = sourceLabel === '本地曲目' ? '清除修改' : '恢复官方';
     this.paint();
   }
 
@@ -290,7 +305,8 @@ export class LyricsEditor {
       const index = Number(row.dataset.index);
       if (!this.lines[index]) return;
       const time = row.querySelector('.lyric-time')?.value;
-      const text = row.querySelector('input[type="text"]')?.value || '';
+      // The time cell is also `type="text"`; use the non-time input for the lyric.
+      const text = row.querySelector('input:not(.lyric-time)')?.value || '';
       const parsed = parseTime(time);
       if (parsed != null) this.lines[index].time = parsed;
       this.lines[index].text = text.trim();
@@ -321,7 +337,7 @@ export class LyricsEditor {
     try {
       const lines = await this.onReset?.(this.songId, this.language);
       this.lines = Array.isArray(lines) ? lines.map((line) => ({ time: line.time, text: line.text })) : [];
-      this.$state.textContent = '官方歌词';
+      this.$state.textContent = this.sourceLabel || '官方歌词';
       this.$state.classList.remove('badge--warn');
       this.paint();
     } catch (error) {
@@ -331,10 +347,9 @@ export class LyricsEditor {
   }
 
   export() {
-    const song = this.getSong(this.songId);
     const lines = this.collect();
-    const title = song?.title?.[this.language] || '';
-    const artist = song?.artist?.[this.language] || '';
+    const title = this.meta.title || '';
+    const artist = this.meta.artist || '';
     const base = sanitizeName(`${title || 'lyrics'}-${this.language}`);
     downloadFile(`${base}.lrc`, toLrc(lines, { title, artist }), 'text/plain;charset=utf-8');
   }

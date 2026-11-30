@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { access, copyFile, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -55,12 +55,23 @@ async function build() {
   try {
     await copyTree(runtime, staging, ['/XF', 'default_app.asar']);
     await rename(path.join(staging, 'electron.exe'), path.join(staging, executable));
+    // Renaming electron.exe keeps Electron's own icon; stamp ours (+ version strings).
+    const iconPatch = spawnSync(process.execPath, [
+      path.join(root, 'tools', 'icon-patch', 'apply-icon.mjs'),
+      path.join(staging, executable),
+      path.join(root, 'app', 'desktop', 'icon.ico'),
+      productName,
+      version,
+    ], { stdio: 'inherit', windowsHide: true });
+    if (iconPatch.status !== 0) console.warn('  ! icon patch failed; exe keeps the Electron icon');
     await mkdir(desktop, { recursive: true });
     await Promise.all([
       copyTree(path.join(root, 'public'), path.join(resources, 'public')),
       copyLyricsSeed(resources),
       copyTree(path.join(root, 'app', 'pet'), path.join(resources, 'app', 'pet')),
+      copyTree(path.join(root, 'app', 'netease'), path.join(resources, 'app', 'netease')),
       copyFile(path.join(root, 'app', 'library.mjs'), path.join(resources, 'app', 'library.mjs')),
+      copyFile(path.join(root, 'app', 'persona-store.mjs'), path.join(resources, 'app', 'persona-store.mjs')),
       ...['main.cjs', 'migrate.cjs', 'preload.cjs', 'icon.ico'].map((file) =>
         copyFile(path.join(root, 'app', 'desktop', file), path.join(desktop, file))),
       writeFile(path.join(resources, 'package.json'), JSON.stringify({

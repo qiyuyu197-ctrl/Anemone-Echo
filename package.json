@@ -1,7 +1,7 @@
 {
   "name": "anemone-echo",
   "productName": "Anemone Echo",
-  "version": "1.4.2",
+  "version": "2.5.0",
   "private": true,
   "type": "module",
   "description": "Anemone Echo - MementoMori memory theatre, character song player and desktop familiar",

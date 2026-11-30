@@ -349,9 +349,12 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: .9em; color
   transform: translate(-50%, 0);
   animation: bootPrompt 2.8s ease-in-out .95s infinite;
 }
+/* The title prompt is focused as soon as the screen is ready; the game
+   reference draws no ring around it, only the glowing text. */
+.boot__prompt:focus,
 .boot__prompt:focus-visible {
-  outline: 1px solid rgba(70, 39, 32, .72);
-  outline-offset: 5px;
+  outline: 0;
+  text-shadow: 0 1px 3px rgba(255,253,247,.95), 0 0 26px rgba(255,253,247,.95), 0 0 10px rgba(210,171,118,.3);
 }
 .boot__rail {
   position: relative;
@@ -465,6 +468,9 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: .9em; color
 
 /* the dissolve back into paper */
 .boot.is-ready { cursor: pointer; }
+/* Once the tap has been accepted the title screen must not swallow clicks
+   while it is dissolving into the theatre. */
+.boot.is-leaving { pointer-events: none; cursor: default; }
 
 /* a light passes over the page as it leaves */
 .boot__sweep {
@@ -588,11 +594,12 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: .9em; color
 }
 
 /* the exit: tap ripple, light sweep, motes, then the paper bloom */
-.boot.is-done .boot__washout { opacity: .82; transform: scale(1.8); }
+.boot.is-done .boot__washout { opacity: .92; transform: scale(2.25); }
 .boot.is-leaving .boot__brand {
   opacity: 0;
   transform: translateY(-22px) scale(1.02);
-  transition: opacity 1s ease .15s, transform 1.6s var(--ease) .15s;
+  filter: blur(2px);
+  transition: opacity 1s ease .15s, transform 1.6s var(--ease) .15s, filter 1.1s ease .1s;
 }
 .boot.is-leaving .boot__dock {
   animation: none;
@@ -613,11 +620,13 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: .9em; color
 }
 .boot.is-leaving .boot__stage {
   animation: none;
-  transform: scale(1.07);
-  transition: transform 2.6s var(--ease);
+  transform: scale(1.085);
+  filter: blur(1.4px) brightness(1.05);
+  transition: transform 2.5s var(--ease), filter 1.9s ease;
 }
+.boot.is-leaving .boot__glow { filter: blur(6px); }
 .boot.is-leaving .boot__skip { opacity: 0; transition: opacity .35s; }
-.boot.is-done { animation: bootOut .58s ease .38s forwards; }
+.boot.is-done { animation: bootOut 1s ease .45s forwards; }
 
 /* skip: collapse the entrance, keep the film breathing */
 .boot.is-settled .boot__logo,
@@ -663,17 +672,87 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: .9em; color
 /* ─────────────────────────  app / topbar  ───────────────────────── */
 
 .app { position: fixed; inset: 0; z-index: 5; }
-/* the theatre develops into focus as the title screen's paper lifts */
-.app.is-arriving .main { animation: appArrive 1.2s ease both; }
-.app.is-arriving .topbar { animation: appFadeIn 1.2s ease both .15s; }
-.app.is-arriving .game-nav { animation: appFadeIn 1.2s ease both .25s; }
-@keyframes appArrive {
-  from { opacity: .2; }
-  to { opacity: 1; }
+/* The title screen is torn open from the tap point: the theatre is revealed
+   through a growing watercolour iris while the paper veil lifts away. */
+.app.is-arriving {
+  animation: appUnveil 1.55s cubic-bezier(.19, .68, .16, 1) both;
+  will-change: clip-path, opacity, transform;
 }
-@keyframes appFadeIn {
-  from { opacity: 0; }
-  to { opacity: 1; }
+@keyframes appUnveil {
+  0% {
+    clip-path: circle(0px at var(--ax, 50%) var(--ay, 82%));
+    opacity: .55;
+    transform: scale(1.018);
+  }
+  36% { opacity: 1; }
+  100% {
+    clip-path: circle(165vmax at var(--ax, 50%) var(--ay, 82%));
+    opacity: 1;
+    transform: none;
+  }
+}
+.app.is-arriving .main { animation: appArrive 1.5s var(--ease) both; }
+.app.is-arriving .topbar { animation: appBarIn 1.05s var(--ease) .28s both; }
+.app.is-arriving .game-nav { animation: appNavIn 1.05s var(--ease) .36s both; }
+@keyframes appArrive {
+  from { opacity: .28; transform: scale(1.006); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes appBarIn {
+  from { opacity: 0; transform: translateY(-14px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes appNavIn {
+  from { opacity: 0; transform: translateY(16px); }
+  to { opacity: 1; transform: none; }
+}
+
+/* warm bloom + gold ring left over the stage right after the tap */
+.entry-fx {
+  position: fixed;
+  inset: 0;
+  z-index: 130;
+  pointer-events: none;
+  overflow: hidden;
+  opacity: 0;
+}
+.entry-fx::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at var(--ax, 50%) var(--ay, 82%),
+    rgba(255, 251, 241, .96) 0%, rgba(255, 245, 227, .62) 15%,
+    rgba(255, 240, 217, .26) 34%, transparent 62%);
+  transform: scale(.14);
+  opacity: 0;
+  will-change: transform, opacity;
+}
+.entry-fx::after {
+  content: "";
+  position: absolute;
+  left: var(--ax, 50%);
+  top: var(--ay, 82%);
+  width: 38vmin;
+  aspect-ratio: 1;
+  margin: -19vmin 0 0 -19vmin;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 246, 225, .95);
+  box-shadow: 0 0 60px rgba(255, 233, 192, .55), inset 0 0 60px rgba(255, 239, 205, .44);
+  opacity: 0;
+  will-change: transform, opacity;
+}
+.app.is-arriving + .entry-fx { opacity: 1; }
+.app.is-arriving + .entry-fx::before { animation: entryBloom 1.7s cubic-bezier(.16, .7, .2, 1) both; }
+.app.is-arriving + .entry-fx::after { animation: entryRing 1.25s cubic-bezier(.2, .7, .2, 1) .04s both; }
+@keyframes entryBloom {
+  0% { opacity: .95; transform: scale(.1); }
+  38% { opacity: .72; }
+  100% { opacity: 0; transform: scale(2.7); }
+}
+@keyframes entryRing {
+  0% { opacity: 0; transform: scale(.2); }
+  16% { opacity: .9; }
+  100% { opacity: 0; transform: scale(4.6); }
 }
 .main { position: fixed; inset: 0; overflow-y: auto; overflow-x: hidden; z-index: 4; scrollbar-width: none; }
 .main::-webkit-scrollbar { display: none; }
@@ -805,7 +884,7 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: .9em; color
 }
 .stage__live2d {
   position: absolute;
-  top: 76px;
+  top: 0;
   bottom: 4px;
   left: 0;
   right: 0;
@@ -1516,6 +1595,66 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: .9em; color
 .lyric-edit-row__del:hover { color: var(--wine); background: rgba(116,33,47,.06); }
 .lyric-edit-row__del svg { width: 15px; height: 15px; margin: auto; stroke: currentColor; fill: none; stroke-width: 1.5; }
 .lyrics-editor__hint { padding: 11px 26px 17px; color: var(--muted); font-size: 9px; }
+
+/* local audio library */
+@media (prefers-reduced-motion: reduce) {
+  .app.is-arriving { animation: none !important; clip-path: none !important; opacity: 1 !important; transform: none !important; }
+  .app.is-arriving .main,
+  .app.is-arriving .topbar,
+  .app.is-arriving .game-nav { animation: none !important; }
+  .app.is-arriving + .entry-fx { display: none; }
+}
+
+.local-media-sheet .sheet__body { display: flex; flex-direction: column; gap: 10px; }
+.local-media__bar { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; padding: 4px 0 2px; }
+.local-media__bar .action-btn img { width: 15px; height: 15px; filter: brightness(.4) sepia(.2); }
+.local-media__theme { color: var(--muted); font-size: 10px; letter-spacing: .03em; }
+.local-media__hint { color: var(--muted); font-size: 9px; line-height: 1.8; }
+.local-media__list { display: flex; flex-direction: column; gap: 7px; margin-top: 2px; }
+.local-track {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) 54px auto;
+  align-items: center;
+  gap: 11px;
+  padding: 9px 12px;
+  border: 1px solid rgba(80, 56, 45, .13);
+  border-radius: 10px;
+  background: linear-gradient(180deg, rgba(255, 252, 246, .72), rgba(247, 239, 227, .58));
+  transition: border-color .2s, background .2s, box-shadow .2s;
+}
+.local-track:hover { border-color: rgba(183, 154, 100, .55); box-shadow: 0 8px 22px rgba(52, 30, 20, .07); }
+.local-track.is-current { border-color: rgba(116, 33, 47, .36); background: linear-gradient(180deg, rgba(255, 249, 240, .9), rgba(247, 233, 222, .7)); }
+.local-track.is-theme { border-color: rgba(183, 154, 100, .7); }
+.local-track__play { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 50%; background: radial-gradient(circle at 34% 28%, #fffdf8, #ecdec7); box-shadow: inset 0 0 0 1px rgba(140, 106, 62, .22); }
+.local-track__play img { width: 22px; height: 22px; object-fit: contain; filter: brightness(.45) sepia(.15); }
+.local-track.is-current .local-track__play { box-shadow: inset 0 0 0 1px rgba(116, 33, 47, .42), 0 0 0 4px rgba(116, 33, 47, .06); }
+.local-track__main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.local-track__main strong { font-size: 13px; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.local-track__main em { color: var(--muted); font-size: 9px; font-style: normal; letter-spacing: .04em; }
+.local-track__beat { display: flex; align-items: flex-end; justify-content: center; gap: 2px; height: 16px; opacity: 0; }
+.local-track__beat i { width: 2px; border-radius: 2px; background: var(--wine); animation: localBeat .9s ease-in-out infinite; }
+.local-track__beat i:nth-child(1) { height: 7px; animation-delay: -.2s; }
+.local-track__beat i:nth-child(2) { height: 14px; animation-delay: -.45s; }
+.local-track__beat i:nth-child(3) { height: 10px; animation-delay: -.7s; }
+.local-track.is-playing .local-track__beat { opacity: .85; }
+.local-track__acts { display: flex; align-items: center; gap: 6px; }
+.local-track__acts .soft-btn { min-height: 29px; padding: 0 10px; font-size: 9.5px; white-space: nowrap; }
+.local-track__acts .soft-btn.is-on { color: var(--wine); border-color: rgba(116, 33, 47, .32); background: rgba(116, 33, 47, .06); }
+.local-track__del { width: 28px; height: 28px; border-radius: 50%; color: var(--muted); }
+.local-track__del:hover { color: var(--wine); background: rgba(116, 33, 47, .07); }
+.local-track__del svg { width: 15px; height: 15px; margin: auto; stroke: currentColor; fill: none; stroke-width: 1.5; }
+.local-media__empty { display: grid; place-items: center; gap: 8px; padding: 52px 20px 60px; color: var(--muted); text-align: center; }
+.local-media__empty span { font-size: 30px; color: rgba(183, 154, 100, .6); }
+.local-media__empty p { font-size: 10.5px; line-height: 1.9; }
+@keyframes localBeat {
+  0%, 100% { transform: scaleY(.62); }
+  50% { transform: scaleY(1); }
+}
+@media (max-width: 760px) {
+  .local-track { grid-template-columns: 32px minmax(0, 1fr) auto; }
+  .local-track__beat { display: none; }
+  .local-track__acts .soft-btn { padding-inline: 8px; font-size: 9px; }
+}
 
 /* archive detail */
 .archive-detail { display: grid; grid-template-columns: minmax(280px, 40%) minmax(0, 1fr); min-height: 590px; }

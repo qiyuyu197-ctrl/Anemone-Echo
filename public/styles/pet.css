@@ -22,6 +22,12 @@
 }
 * { box-sizing: border-box; }
 html, body { width: 100%; height: 100%; margin: 0; background: transparent; overflow: hidden; }
+:root {
+  --pet-bubble-col: clamp(132px, 25vw, 176px);
+  /* 舞台宽度写死在这个上限：聊天气泡展开时窗口变宽，舞台不变，
+     所以立绘不会跟着放大。 */
+  --pet-stage-width: min(calc(100% - var(--pet-bubble-col)), 492px);
+}
 body {
   font-family: var(--serif); color: var(--ink); font-size: 12px;
   user-select: none; -webkit-user-select: none;
@@ -33,7 +39,8 @@ body.is-web {
     linear-gradient(145deg, #f5eee3, #ddcfbd 88%);
 }
 body.is-web .pet-stage {
-  inset: 10px; border: 1px solid rgba(98,68,46,.16); border-radius: 16px;
+  inset: 10px; right: calc(var(--pet-bubble-col, 168px) + 10px);
+  border: 1px solid rgba(98,68,46,.16); border-radius: 16px;
   background:
     radial-gradient(circle at 52% 38%, rgba(255,252,245,.9), transparent 65%),
     linear-gradient(180deg, rgba(251,247,240,.78), rgba(235,225,211,.86)),
@@ -47,7 +54,9 @@ svg { display: block; fill: none; stroke: currentColor; stroke-width: 1.6; strok
 img { display: block; max-width: 100%; }
 [hidden] { display: none !important; }
 
-.pet-stage { position: absolute; inset: 0; overflow: hidden; }
+.pet-stage { position: absolute; inset: 0 auto 0 0; width: var(--pet-stage-width); overflow: hidden; }
+/* 气泡有自己的右侧一条（和 lucky-koi 一样），不压在立绘上 */
+.pet-bubble-col, .pet-bubble { --pet-bubble-col: var(--pet-bubble-col, 168px); }
 .pet-glow {
   position: absolute; left: 50%; top: 43%; width: 340px; height: 390px; transform: translate(-50%, -50%);
   background: radial-gradient(ellipse, rgba(251,238,215,.52), rgba(224,204,170,.16) 45%, transparent 72%);
@@ -58,11 +67,22 @@ body:not(.is-web) .pet-glow { opacity: .35; }
 .pet-canvas:active { cursor: grabbing; }
 .pet-canvas canvas { width: 100% !important; height: 100% !important; display: block; }
 .pet-fallback { position: absolute; inset: auto 4% 5% 4%; z-index: 1; height: 84%; object-fit: contain; object-position: bottom center; filter: drop-shadow(0 22px 20px rgba(50,29,20,.18)); }
+/* 鼠标移到右上角这块区域，工具按钮才出现 */
+.pet-tools-zone {
+  position: absolute; z-index: 13; top: 0; right: 0;
+  width: calc(var(--pet-bubble-col, 168px) + 26px);
+  height: 150px;
+  background: transparent;
+  pointer-events: auto;
+}
 .pet-tools {
-  position: absolute; z-index: 12; top: 13px; right: 13px; display: flex; gap: 5px;
+  position: absolute; z-index: 14; top: 12px; right: 10px; left: auto; bottom: auto;
+  display: flex; flex-wrap: wrap; gap: 5px; justify-content: flex-end;
+  width: calc(var(--pet-bubble-col, 168px) - 16px);
   opacity: 0; transform: translateY(-4px); transition: .22s ease; pointer-events: none;
 }
-.pet-stage:hover .pet-tools, .pet-tools:focus-within { opacity: 1; transform: none; pointer-events: auto; }
+/* 默认藏起来，鼠标移进右上角才露出来 */
+.pet-tools.is-open { opacity: 1; transform: none; pointer-events: auto; }
 .pet-tool {
   width: 31px; height: 31px; display: grid; place-items: center;
   border-radius: 50%;
@@ -78,23 +98,58 @@ body:not(.is-web) .pet-glow { opacity: .35; }
 .pet-tool.is-on { border-color: var(--wine); background: rgba(116,33,47,.1); }
 .pet-tool.is-on img { opacity: 1; }
 
+/* The bubble keeps to the left band of the window and the character is shifted
+   right while it is visible (see pet.js), so long lines wrap down the edge
+   instead of covering her face and body. */
 .pet-bubble {
-  position: absolute; z-index: 11; right: 14px; top: 56px;
-  width: min(270px, calc(100% - 30px)); padding: 12px 15px 11px;
-  color: #392826; background:
-    linear-gradient(145deg, rgba(253,249,242,.98), rgba(240,231,217,.98)),
-    url("/assets/gameui/paper_game.png") center / cover;
-  border: 1px solid rgba(178,147,95,.55);
-  border-radius: 3px;
-  box-shadow: 0 10px 28px rgba(40,23,18,.2);
+  position: absolute; z-index: 11; left: 12px; right: auto; top: 28%;
+  width: fit-content; max-width: min(38%, 200px);
+  max-height: calc(100% - 210px);
+  overflow: visible;
+  padding: 0;
+  color: #3b2e2a;
+  /* 没有底板：只在文字上加一层柔光描边，压在立绘/背景上也读得清 */
+  background: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  text-shadow:
+    0 1px 1px rgba(255, 253, 248, .95),
+    0 0 8px rgba(255, 252, 246, .9),
+    0 2px 12px rgba(56, 36, 30, .38);
+  animation: pet-bubble-in 200ms cubic-bezier(.2, .9, .3, 1) both;
+  scrollbar-width: thin;
 }
-.pet-bubble::after {
-  content: ""; position: absolute; right: 34px; bottom: -6px; width: 10px; height: 10px;
-  background: #ede2d2; border-right: 1px solid rgba(178,147,95,.5); border-bottom: 1px solid rgba(178,147,95,.5);
-  transform: rotate(45deg);
+@keyframes pet-bubble-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
 }
-.pet-bubble__name { display: inline-block; padding: 1px 6px; margin-bottom: 4px; font-family: var(--display); font-size: 8px; letter-spacing: .13em; color: #f9eddd; background: var(--wine); }
-.pet-bubble p { margin: 0; font-size: 11.5px; line-height: 1.85; }
+.pet-bubble[hidden] { display: none; }
+.pet-bubble::after { display: none; }
+.pet-bubble__name {
+  display: inline-block; padding: 0 6px 1px; margin: 0 0 2px;
+  border-radius: 2px;
+  background: linear-gradient(180deg, rgba(148, 65, 79, .92), rgba(113, 44, 55, .92));
+  color: #fffaf2; font-family: var(--display); font-size: 9px; font-weight: 900; letter-spacing: .1em;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .24);
+  text-shadow: none;
+}
+.pet-bubble p {
+  margin: 0; color: #33241f;
+  font-size: var(--pet-bubble-font, 18px); line-height: 1.5;
+  font-weight: 800;
+  letter-spacing: .01em;
+  white-space: pre-wrap; word-break: break-word;
+  /* 白描边 + 深色落影：压在任何立绘上都读得清 */
+  text-shadow:
+    -1px -1px 0 rgba(255, 253, 248, .95),
+    1px -1px 0 rgba(255, 253, 248, .95),
+    -1px 1px 0 rgba(255, 253, 248, .95),
+    1px 1px 0 rgba(255, 253, 248, .95),
+    0 0 6px rgba(255, 252, 246, .95),
+    0 2px 3px rgba(48, 30, 24, .55),
+    0 3px 14px rgba(48, 30, 24, .45);
+}
 
 .pet-drag-hint {
   position: absolute; z-index: 20; left: 50%; top: 50%; transform: translate(-50%, -50%);
@@ -102,6 +157,8 @@ body:not(.is-web) .pet-glow { opacity: .35; }
   opacity: 0; visibility: hidden; transition: .2s;
 }
 .pet-stage.is-dragging .pet-drag-hint { opacity: 1; visibility: visible; }
+/* A one-time whisper so the long-press drag is discoverable. */
+.pet-stage.is-hint .pet-drag-hint { opacity: .92; visibility: visible; }
 .pet-loading {
   position: absolute; inset: 0; z-index: 20; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
   color: var(--ash); background: rgba(242,234,221,.9); transition: opacity .4s, visibility .4s;
@@ -160,7 +217,6 @@ body:not(.is-web) .pet-loading { background: transparent; color: #5f4a3e; }
 }
 @keyframes toastIn { from { opacity: 0; transform: translate(-50%, 5px); } to { opacity: 1; transform: translate(-50%, 0); } }
 @media (pointer: coarse), (max-width: 520px) {
-  .pet-tools { opacity: 1; transform: none; pointer-events: auto; }
 }
 @media (prefers-reduced-motion: reduce) {
   .pet-loading span { animation: none; }
@@ -172,13 +228,13 @@ body:not(.is-web) .pet-loading { background: transparent; color: #5f4a3e; }
 .pet-picker__item span { font-size: 8.5px; }
 .pet-sheet__paper--picker { height: min(500px, 92%); }
 /* The chat owns its own space. Resizing never puts a second canvas over the actor. */
-.pet-tools { opacity: 1; transform: none; pointer-events: auto; }
 .pet-tool--chat { color: var(--wine); border-color: rgba(114,31,44,.36); }
 .pet-tool--chat svg { width: 17px; height: 17px; color: inherit; }
 .pet-loading { pointer-events: none; }
 .pet-bubble { pointer-events: none; }
 .pet-bubble p { white-space: pre-wrap; overflow-wrap: anywhere; }
-body.pet-chat-open .pet-stage { right: min(47%, 350px); }
+body.pet-chat-open .pet-stage { width: var(--pet-stage-width); }
+body.pet-chat-open .pet-bubble { display: none; }
 .pet-chat {
   position: absolute; inset: 10px 10px 10px auto; width: calc(min(47%, 350px) - 15px);
   display: flex; flex-direction: column; overflow: hidden; z-index: 15;
@@ -220,6 +276,6 @@ button:disabled { cursor: default; opacity: .55; }
 .pet-picker__search { padding: 9px 13px 0; }
 .pet-picker__empty { grid-column: 1 / -1; color: var(--ash); }
 @media (max-width: 649px) {
-  body.pet-chat-open .pet-stage { right: 0; bottom: max(56%, 226px); }
+  body.pet-chat-open .pet-stage { width: var(--pet-stage-width); bottom: max(56%, 226px); }
   .pet-chat { inset: calc(min(44%, 100% - 226px) + 5px) 8px 8px; width: auto; }
 }

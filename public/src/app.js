@@ -10,14 +10,25 @@ import {
 import { MemoryTheater } from './memory.js';
 import { StageFx } from './stagefx.js';
 import { bootIntro } from './bootintro.js';
+import { bindPetDialogue } from './pet-dialogue.js';
+import { createNeteasePage, Netease } from './netease.js';
+import { LocalMedia } from './local-media.js';
+import { bindPersonaStudio } from './persona-studio.js';
+import {
+  VOICE_LANGS, characterHasUsVoice, memoryVoiceUrl, mypageVoiceUrl, normalizeVoiceLang,
+  voiceLangAvailable,
+} from './voice-lang.js';
 
 // The title card starts painting immediately, before the library loads.
-bootIntro.init();
 await restoreDesktopPreferences();
+// A user-imported opening theme must be in place before the title card starts.
+const openingTheme = await LocalMedia.themeUrl().catch(() => ({ url: '' }));
+bootIntro.init({ themeUrl: openingTheme?.url || '' });
 
 const PAGE_META = {
   stage: { kicker: 'MEMENTO THEATRE', title: '回声舞台' },
   songs: { kicker: 'SONG CODEX', title: '角色歌曲书' },
+  playlists: { kicker: 'NETEASE PLAYLISTS', title: '网易云歌单' },
   memory: { kicker: 'MEMORY ARCHIVE', title: '回忆剧场' },
   archive: { kicker: 'THE COMPLETE ROSTER', title: '角色档案' },
   sync: { kicker: 'GAME ↔ LIBRARY', title: '角色同步检查' },
@@ -40,10 +51,15 @@ const state = {
   language: Storage.read('language', 'ja') === 'en' ? 'en' : 'ja',
   lines: [],
   activeLyric: -1,
+  onlineLines: [],
+  onlineBaseLines: [],
+  onlineLyricsLoaded: false,
   songMode: Storage.read('songMode', 'list') === 'single' ? 'single' : 'list',
   scale: clamp(Storage.read('scale', 100), 62, 180),
   volume: clamp(Storage.read('volume', 78), 0, 100),
   memoryLang: Storage.read('memoryLang', 'cn') === 'jp' ? 'jp' : 'cn',
+  voiceLang: normalizeVoiceLang(Storage.read('voiceLang', 'jp')),
+  voiceInfo: null,
   sfx: Storage.read('sfx', true) !== false,
   autoMemory: Storage.read('autoMemory', true) !== false,
   low: Storage.read('lowMode', false) === true,
@@ -60,6 +76,7 @@ const state = {
   actorToken: 0,
   settingsOpen: false,
   currentViewLoaded: new Set(),
+  stageChatVoice: Storage.read('stageChatVoice', true) !== false,
 };
 
 let stageActor = null;
@@ -70,7 +87,13 @@ let audio = null;
 let lyricBook = null;
 let editor = null;
 let memoryTheater = null;
+let personaStudio = null;
 let memoryActor = null;
+let stageChat = null;
+let neteasePage = null;
+let onlinePlayback = null;
+let localPlayback = null;
+let localTracks = [];
 let lyricLoopTimer = 0;
 let scheduleRefresh = null;
 
@@ -157,7 +180,11 @@ function initAudio() {
     onEnded: handleSongEnded,
     onError: (error) => {
       console.warn('[audio]', error);
-      toast('音轨加载失败，请检查 assets 目录是否完整。', 3800);
+      toast(localPlayback
+        ? '本地音频播放失败：文件可能已损坏，或这个格式当前解码器不支持。'
+        : onlinePlayback
+          ? '网易云音频加载失败：可能没有版权、登录失效，或这首歌暂时没有可用音源。'
+          : '音轨加载失败，请检查 assets 目录是否完整。', 4200);
     },
     onState: handleAudioState,
   });
@@ -169,12 +196,18 @@ function handleAudioState({ playing }) {
     $('.playerbar')?.classList.toggle('is-playing', playing);
     syncStageMouth();
     updatePlayButtons();
+    neteasePage?.syncPlaying(onlinePlayback?.track?.id || '', playing);
+    renderLocalMediaPlaying();
   }
 }
 
 function syncStageMouth() {
   const actor = stageActor;
   if (!actor || audio.voicePlayback?.actor === actor) return;
+  if (onlinePlayback || localPlayback) {
+    audio.detachAnalyser(actor);
+    return;
+  }
   if (actor.ready && state.route === 'stage' && audio.songPlaying
       && currentSong()?.characterId === actor.character?.id) {
     audio.attachSongAnalyser(actor);
@@ -212,6 +245,30 @@ function renderPlaybackProgress(current, duration) {
 }
 
 function handleSongEnded() {
+  if (localPlayback) {
+    if (state.songMode === 'single') {
+      audio.seek(0);
+      audio.playSong().catch(() => {});
+      return;
+    }
+    const queue = localPlayback.queue || [];
+    if (!queue.length) return;
+    const next = queue[(localPlayback.index + 1) % queue.length];
+    void playLocalTrack(next, queue);
+    return;
+  }
+  if (onlinePlayback) {
+    if (state.songMode === 'single') {
+      audio.seek(0);
+      audio.playSong().catch(() => {});
+      return;
+    }
+    const queue = onlinePlayback.queue || [];
+    if (!queue.length) return;
+    const next = queue[(onlinePlayback.index + 1) % queue.length];
+    void playOnlineTrack(next, queue, onlinePlayback.sourceName);
+    return;
+  }
   if (state.songMode === 'single') {
     audio.seek(0);
     audio.playSong().catch(() => {});
@@ -285,6 +342,22 @@ function updateLyricsEditBadge() {
 
 function applySong(song, { autoplay = false, force = false } = {}) {
   if (!song) return;
+  onlineLyricToken += 1;
+  if (onlinePlayback || localPlayback) {
+    onlinePlayback = null;
+    localPlayback = null;
+    state.onlineLines = [];
+    state.onlineBaseLines = [];
+    state.onlineLyricsLoaded = false;
+    neteasePage?.syncPlaying('', false);
+    renderLocalMediaPlaying();
+    const lyricsButton = $('#btnPlayerLyrics');
+    if (lyricsButton) {
+      lyricsButton.disabled = false;
+      lyricsButton.title = '编辑歌词';
+      lyricsButton.classList.remove('is-custom');
+    }
+  }
   const url = songAudioUrl(song);
   const previousUrl = audio?.song?.src || '';
   const absolute = url ? new URL(url, location.href).href : '';
@@ -312,6 +385,8 @@ function updatePlayerUi(song, character) {
   if ($('#playerTitle')) $('#playerTitle').textContent = songTitle(song);
   if ($('#playerArtist')) $('#playerArtist').textContent = `${songArtist(song)}${character ? ` · ${character.name}` : ''}`;
   document.title = `${songTitle(song)} · Anemone Echo`;
+  const lyricsButton = $('#btnPlayerLyrics');
+  if (lyricsButton) { lyricsButton.disabled = false; lyricsButton.title = '编辑歌词'; }
   updateTimeDisplay();
 }
 
@@ -321,7 +396,7 @@ function updateTimeDisplay() {
 
 function updateActiveSongCard() {
   $$('.song-card').forEach((card) => {
-    const active = card.dataset.song === state.songId;
+    const active = card.dataset.song === state.songId && !onlinePlayback && !localPlayback;
     card.classList.toggle('is-active', active);
     card.classList.toggle('is-playing', active && audio?.songPlaying);
   });
@@ -444,6 +519,7 @@ async function chooseCharacter(characterId, { autoplay = false, syncSong = true 
   const wasPlaying = audio?.songPlaying || autoplay;
   state.characterId = character.id;
   Storage.write('characterId', character.id);
+  stageChat?.characterChanged();
   closeCastDrawer();
   seedPetals(character);
   void stageFx?.setCharacter(character);
@@ -504,6 +580,87 @@ function updateStageArtwork(character) {
  */
 const stageAnchorCache = { x: -1, y: -1, h: -1 };
 
+/* ---- 舞台拖动：放大之后还能把画面挪到想让她待的位置 ---- */
+const STAGE_PAN = { x: 0.25, y: 0.3 };
+function stagePanValue() {
+  const stored = Storage.read('stagePan', null);
+  if (!stored || typeof stored !== 'object') return { x: 0, y: 0 };
+  return {
+    x: clamp(Number(stored.x) || 0, -STAGE_PAN.x, STAGE_PAN.x),
+    y: clamp(Number(stored.y) || 0, -STAGE_PAN.y, STAGE_PAN.y),
+  };
+}
+
+function applyStagePan() {
+  if (!stageActor?.setFocus) return;
+  const pan = stagePanValue();
+  stageActor.setFocus({ ...(stageActor.focus || {}), x: pan.x, y: pan.y });
+}
+
+let stagePanMoved = false;
+function bindStagePan() {
+  const frame = $('#theatreFrame');
+  if (!frame) return;
+  let press = null;
+  let moved = false;
+  const blocked = (target) => target.closest?.(
+    'button, input, textarea, select, a, .stage__tools, .stage__monologue, .stage__caption, .pet-chat, .stage-wheel, .stage-actions, [role="menu"]',
+  );
+  frame.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0 || blocked(event.target)) return;
+    if (!stageActor?.setFocus) return;
+    press = { id: event.pointerId, x: event.clientX, y: event.clientY, pan: stagePanValue() };
+    moved = false;
+  });
+  frame.addEventListener('pointermove', (event) => {
+    if (!press || event.pointerId !== press.id) return;
+    const dx = event.clientX - press.x;
+    const dy = event.clientY - press.y;
+    if (!moved && Math.hypot(dx, dy) < 6) return;
+    if (!moved) {
+      moved = true;
+      stagePanMoved = true;
+      frame.classList.add('is-panning');
+      try { frame.setPointerCapture?.(event.pointerId); } catch { /* not capturable */ }
+    }
+    event.preventDefault();
+    const x = clamp(press.pan.x + dx / Math.max(1, frame.clientWidth), -STAGE_PAN.x, STAGE_PAN.x);
+    const y = clamp(press.pan.y + dy / Math.max(1, frame.clientHeight), -STAGE_PAN.y, STAGE_PAN.y);
+    stageActor.setFocus({ ...(stageActor.focus || {}), x, y });
+  });
+  const finish = () => {
+    if (press && moved) Storage.write('stagePan', stagePanValueFromActor());
+    press = null;
+    moved = false;
+    frame.classList.remove('is-panning');
+    if (stagePanMoved) setTimeout(() => { stagePanMoved = false; }, 0);
+  };
+  frame.addEventListener('pointerup', finish);
+  frame.addEventListener('pointercancel', finish);
+  frame.addEventListener('lostpointercapture', finish);
+  // 拖完那一下不要顺带触发点击台词。
+  frame.addEventListener('click', (event) => {
+    if (!stagePanMoved) return;
+    stagePanMoved = false;
+    event.stopPropagation();
+    event.preventDefault();
+  }, true);
+  frame.addEventListener('dblclick', (event) => {
+    if (blocked(event.target)) return;
+    Storage.write('stagePan', { x: 0, y: 0 });
+    stageActor?.setFocus({ ...(stageActor.focus || {}), x: 0, y: 0 });
+    toast('画面已回到中央。', 1600);
+  });
+}
+
+function stagePanValueFromActor() {
+  const focus = stageActor?.focus || {};
+  return {
+    x: clamp(Number(focus.x) || 0, -STAGE_PAN.x, STAGE_PAN.x),
+    y: clamp(Number(focus.y) || 0, -STAGE_PAN.y, STAGE_PAN.y),
+  };
+}
+
 function handleStageFit(fit) {
   if (!fit?.screenBounds) return;
   const host = $('#live2dHost')?.getBoundingClientRect();
@@ -537,8 +694,6 @@ function handleStageFit(fit) {
 async function loadStageActor(character) {
   if (!character) return;
   const token = ++state.actorToken;
-  const monologueBtn = $('#btnStageMonologue');
-  if (monologueBtn) monologueBtn.hidden = true;
   if (!character.hasModel) {
     if (stageActor) {
       try { stageActor.destroy(); } catch { /* noop */ }
@@ -554,11 +709,13 @@ async function loadStageActor(character) {
       const actor = new Live2DActor($('#live2dHost'), {
         maxFPS: 60,
         resolution: 1.3,
+        // 首页要保留模型里那张 MyPage 背景（画在她的身后），只藏技能相框之类的杂物。
+        hideBackdrop: false,
         onStatus: ({ kind, detail }) => {
           if (kind === 'error') console.warn('[stage] actor:', detail);
         },
       });
-      actor.setHandlers({ onTap: () => playTapVoice(actor), onFit: handleStageFit });
+      actor.setHandlers({ onTap: () => { stageChat?.markActivity?.(); playTapVoice(actor); }, onFit: handleStageFit });
       stageActor = actor;
     }
     const actor = stageActor;
@@ -567,11 +724,7 @@ async function loadStageActor(character) {
     if (!loaded || token !== state.actorToken) return;
     stageActor.setActive(state.route === 'stage');
     stageActor.setDisplayScale(state.scale / 100);
-    // The game floats a ♪ badge beside the character when she owns a monologue.
-    const monologue = $('#btnStageMonologue');
-    if (monologue && token === state.actorToken) {
-      monologue.hidden = !stageActor?.hasMotion?.('MonologueLoop');
-    }
+    applyStagePan();
     setStageLoading(false);
     syncStageMouth();
   } catch (error) {
@@ -597,6 +750,8 @@ function stageBurst(strength = 1) {
 function playTapVoice(actor = stageActor) {
   const character = actor?.character;
   if (!actor?.ready || !actor.model?.visible || actor !== stageActor || character?.id !== state.characterId) return;
+  // 聊天面板开着的时候，点她不要冒出原声台词——那会盖掉 AI 的回复。
+  if (stageChat?.isOpen?.()) return;
   const voices = character.voices || [];
   const captions = character.captions || [];
   if (!voices.length) {
@@ -606,9 +761,14 @@ function playTapVoice(actor = stageActor) {
     stageCaptionTimer = setTimeout(clearStageSpeech, 3200);
     return;
   }
-  const index = Math.floor(Math.random() * voices.length);
+  // 只从当前语种真的有素材的条目里抽：英配缺号时那条静音，不会挑中它。
+  const usable = voices
+    .map((_, index) => index)
+    .filter((index) => state.voiceLang !== 'us' || characterHasUsVoice(character, index));
+  const pool = usable.length ? usable : voices.map((_, index) => index);
+  const index = pool[Math.floor(Math.random() * pool.length)];
   const caption = captions[index] || captions[0] || '……';
-  const started = audio.playVoice(normalizeAssetPath(voices[index]), {
+  const started = audio.playVoice(normalizeAssetPath(mypageVoiceUrl(voices, index, state.voiceLang)), {
     owner: stageVoice, actor, duck: true,
     onFinish: (reason) => {
       actor.endTalk();
@@ -637,7 +797,120 @@ function showStageCaption(character, text) {
   box.classList.add('is-on');
 }
 
+/* ---- stage dialogue ------------------------------------------------------ */
+
+function stageChatVoiceEnabled() {
+  return state.stageChatVoice;
+}
+
+function setStageChatVoice(on) {
+  state.stageChatVoice = Boolean(on);
+  Storage.write('stageChatVoice', state.stageChatVoice);
+}
+
+function playStageChatVoice(url, characterId, { rate = 1, temporary = false, onFinish = null } = {}) {
+  const release = () => { if (temporary) URL.revokeObjectURL(url); };
+  if (!url || characterId !== state.characterId) { release(); return false; }
+  const actor = stageActor?.character?.id === characterId ? stageActor : null;
+  const started = audio.playVoice(temporary ? url : normalizeAssetPath(url), {
+    owner: stageVoice, actor, duck: true, rate,
+    onFinish: (reason) => {
+      release();
+      stageActor?.endTalk();
+      syncStageMouth();
+      if (reason !== 'cancelled') stageCaptionTimer = setTimeout(clearStageSpeech, 1400);
+      try { onFinish?.(reason); } catch { /* noop */ }
+    },
+  });
+  if (started) {
+    clearTimeout(stageCaptionTimer);
+    void stageActor?.startTalk();
+    stageBurst(0.7);
+  }
+  return started;
+}
+
+function stopStageChatVoice() {
+  audio?.stopVoice(stageVoice);
+  stageActor?.endTalk();
+  syncStageMouth();
+}
+
+function showStageChatBubble(text) {
+  const character = currentCharacter();
+  if (!character) return;
+  clearTimeout(stageCaptionTimer);
+  showStageCaption(character, text);
+  stageCaptionTimer = setTimeout(clearStageSpeech, 7000);
+}
+
+function bindStageChat() {
+  const chat = $('#petChat');
+  if (!chat) return;
+  stageChat = bindPetDialogue({
+    audio,
+    getCharacter: currentCharacter,
+    playVoice: playStageChatVoice,
+    stopVoice: stopStageChatVoice,
+    showBubble: showStageChatBubble,
+    voiceEnabled: stageChatVoiceEnabled,
+    setVoiceEnabled: setStageChatVoice,
+    onOpenChange(open) {
+      document.body.classList.toggle('has-stage-chat', open);
+      $('#btnStageChat')?.setAttribute('aria-expanded', String(open));
+      if (open) {
+        setPlayerOpen(false);
+        closeCastDrawer();
+      }
+    },
+    playSong(payload) {
+      const song = state.songByNumber.get(String(payload?.number));
+      if (!song) return;
+      if (['ja', 'en'].includes(payload.language) && songLanguageAvailable(song, payload.language)) state.language = payload.language;
+      if (state.route !== 'stage') routeTo('stage');
+      playSongEntry(song);
+    },
+    // 桌宠的 agent 动作：她说完话之后界面真的要动起来。
+    runAction(name, payload = {}) {
+      if (name === 'open_memory' && payload.characterId) {
+        const character = state.characterById.get(payload.characterId);
+        if (!character?.episodes?.length) return false;
+        routeTo('memory');
+        selectMemoryCharacter(character.id);
+        openMemoryFor(character.id, character.episodes[0] || 1);
+        return true;
+      }
+      if (name === 'switch_character' && payload.characterId) {
+        if (state.route !== 'stage') routeTo('stage');
+        chooseCharacter(payload.characterId, { syncSong: false });
+        return true;
+      }
+      return false;
+    },
+  });
+  $('#btnStageChat')?.addEventListener('click', () => {
+    audio?.ensureContext();
+    stageChat?.toggleChat();
+    stageChat?.markActivity?.();
+  });
+  $('#petChatSettings')?.addEventListener('click', () => {
+    openSheet('dialogueSheet');
+    stageChat?.openSettings();
+  });
+  window.addEventListener('keydown', (event) => {
+    if (event.code !== 'Escape' || !stageChat?.isOpen()) return;
+    if ($$('.sheet').some((sheet) => !sheet.hidden)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    stageChat.closeChat();
+  }, true);
+}
+
 function setLanguage(language, { autoplay = false } = {}) {
+  if (onlinePlayback || localPlayback) {
+    toast('在线或本地导入的曲目暂不支持切换歌词语言。', 2400);
+    return;
+  }
   const next = language === 'en' ? 'en' : 'ja';
   if (next === state.language) {
     const song = currentSong();
@@ -655,6 +928,20 @@ function setLanguage(language, { autoplay = false } = {}) {
 }
 
 function nextSong(direction = 1, { autoplay = true } = {}) {
+  if (localPlayback) {
+    const queue = localPlayback.queue || [];
+    if (!queue.length) return;
+    const next = queue[(localPlayback.index + direction + queue.length) % queue.length];
+    void playLocalTrack(next, queue);
+    return;
+  }
+  if (onlinePlayback) {
+    const queue = onlinePlayback.queue || [];
+    if (!queue.length) return;
+    const next = queue[(onlinePlayback.index + direction + queue.length) % queue.length];
+    void playOnlineTrack(next, queue, onlinePlayback.sourceName);
+    return;
+  }
   if (!state.songs.length) return;
   const list = state.songs;
   const index = list.findIndex((song) => String(song.number) === String(state.songId));
@@ -668,6 +955,264 @@ function playSongEntry(song, { autoplay = true } = {}) {
   applySong(song, { autoplay: autoplay || previousPlaying, force: true });
   state.route = 'songs' === state.route ? 'songs' : state.route;
   updateActiveSongCard();
+}
+
+/* ---- NetEase online playback -------------------------------------------- */
+
+let onlineToken = 0;
+let onlineLyricToken = 0;
+const ONLINE_LYRIC_LANG = 'ja';
+
+const neteaseLyricKey = (trackId) => `ne-${trackId}`;
+const localLyricKey = (trackId) => {
+  const id = String(trackId || '');
+  return id.startsWith('lm-') ? id : `lm-${id}`;
+};
+
+function storedOverrideLines(key, language = ONLINE_LYRIC_LANG) {
+  const rows = lyricBook?.overrides?.[String(key)]?.[language]?.lines;
+  return Array.isArray(rows) ? rows : null;
+}
+
+function linesWithOverride(key, baseLines, language = ONLINE_LYRIC_LANG) {
+  const override = storedOverrideLines(key, language);
+  if (!override) return baseLines;
+  const translations = new Map((baseLines || []).map((line) => [Math.round(line.time * 1000), line.translation || '']));
+  return override
+    .map((line) => ({ time: Number(line.time) || 0, text: String(line.text || '') }))
+    .filter((line) => line.text.trim())
+    .sort((a, b) => a.time - b.time)
+    .map((line, index) => ({
+      ...line,
+      custom: true,
+      uid: `c-${index}`,
+      translation: translations.get(Math.round(line.time * 1000)) || '',
+    }));
+}
+
+function updateOnlineLyricButton() {
+  const button = $('#btnPlayerLyrics');
+  if (!button || !onlinePlayback) return;
+  const custom = lyricBook.hasOverride(neteaseLyricKey(onlinePlayback.track.id), ONLINE_LYRIC_LANG);
+  button.disabled = false;
+  button.classList.toggle('is-custom', custom);
+  button.title = custom ? '网易云歌词已本地修改 · 点击继续编辑' : '编辑网易云歌词';
+}
+
+function updateOnlinePlayerUi(track, sourceName) {
+  const cover = $('#playerThumb');
+  if (cover) cover.src = track.cover || '/assets/gameui/music_player.png';
+  if ($('#playerTitle')) $('#playerTitle').textContent = track.title || '网易云歌曲';
+  if ($('#playerArtist')) $('#playerArtist').textContent = [track.artist, sourceName || '网易云'].filter(Boolean).join(' · ');
+  updateOnlineLyricButton();
+  document.title = `${track.title || '网易云歌曲'} · Anemone Echo`;
+  updateTimeDisplay();
+}
+
+function mergeOnlineLyric(lrc, tlyric) {
+  const credit = /^(作词|作曲|编曲|制作人|作詞|編曲|混音|母带|录音|和声|Lyrics|Composer|Arranger|Producer|Mixing|Mastering)\s*[:：]/i;
+  const lines = parseLrc(lrc).filter((line) => !credit.test(line.text));
+  const translations = new Map();
+  for (const line of parseLrc(tlyric)) translations.set(Math.round(line.time * 1000), line.text);
+  return lines.map((line, index) => ({
+    ...line,
+    uid: `ne-${index}`,
+    translation: translations.get(Math.round(line.time * 1000)) || '',
+  }));
+}
+
+/** Fetch the official online lyric, then overlay this device's edits. */
+async function fetchOnlineLyrics(track) {
+  const key = neteaseLyricKey(track.id);
+  let base = [];
+  let failed = false;
+  try {
+    const data = await Netease.lyric(track.id);
+    base = mergeOnlineLyric(data?.lrc || '', data?.tlyric || '');
+  } catch (error) {
+    failed = true;
+    if (!storedOverrideLines(key)) throw error;
+  }
+  return { base, lines: linesWithOverride(key, base), failed };
+}
+
+/** Paint NetEase lyric lines on the stage lyric column. */
+function paintOnlineLyrics(lines) {
+  state.onlineLines = lines;
+  state.lines = lines;
+  state.activeLyric = -1;
+  const list = $('#lyricsList');
+  if (!list) return;
+  if (!lines.length) {
+    list.innerHTML = '<div class="lyric-empty">这首歌暂时没有可显示的歌词，点播放器右侧的笔形按钮可以自己写。</div>';
+    return;
+  }
+  renderLyrics(list, lines, -1, (time) => {
+    audio.seek(time);
+    if (audio.song.paused && onlinePlayback) audio.playSong().catch(() => {});
+  });
+  updateActiveLyric(audio.songTime);
+}
+
+async function loadOnlineLyrics(track) {
+  const token = ++onlineLyricToken;
+  const list = $('#lyricsList');
+  state.lines = [];
+  state.onlineBaseLines = [];
+  state.onlineLines = [];
+  state.onlineLyricsLoaded = false;
+  state.activeLyric = -1;
+  if (list) list.innerHTML = '<div class="lyric-empty">正在读取网易云歌词…</div>';
+  if (!track?.id) return;
+  try {
+    const { base, lines, failed } = await fetchOnlineLyrics(track);
+    if (token !== onlineLyricToken || String(onlinePlayback?.track?.id) !== String(track.id)) return;
+    state.onlineBaseLines = base;
+    state.onlineLyricsLoaded = true;
+    updateOnlineLyricButton();
+    if (failed && !lines.length) {
+      if (list) list.innerHTML = '<div class="lyric-empty">网易云歌词读取失败，稍后再切换一次试试；也可以点播放器右侧的笔形按钮自己写。</div>';
+      return;
+    }
+    paintOnlineLyrics(lines);
+  } catch (error) {
+    if (token !== onlineLyricToken) return;
+    state.onlineLyricsLoaded = true;
+    state.lines = [];
+    if (list) list.innerHTML = '<div class="lyric-empty">网易云歌词读取失败，稍后再切换一次试试。</div>';
+  }
+}
+
+async function playOnlineTrack(track, queue = [], sourceName = '网易云歌单') {
+  if (!track?.id) return false;
+  const token = ++onlineToken;
+  const list = Array.isArray(queue) && queue.length ? queue : [track];
+  const index = Math.max(0, list.findIndex((item) => String(item.id) === String(track.id)));
+  audio.ensureContext();
+  toast('正在解析网易云音源…', 1400);
+  let info;
+  try {
+    info = await Netease.trackInfo(track.id);
+  } catch (error) {
+    if (token !== onlineToken) return false;
+    toast(`网易云音源不可用：${error.message}`, 4800);
+    return false;
+  }
+  if (token !== onlineToken) return false;
+  localPlayback = null;
+  onlinePlayback = { track, queue: list, index, sourceName };
+  audio.setSong(Netease.audioUrl(track.id), { autoplay: true });
+  renderPlaybackProgress(0, 0);
+  updateOnlinePlayerUi(track, sourceName);
+  state.lines = [];
+  state.activeLyric = -1;
+  state.onlineLyricsLoaded = false;
+  $('#lyricsList')?.replaceChildren();
+  const lyricsScroll = $('#lyricsScroll');
+  if (lyricsScroll) lyricsScroll.scrollTop = 0;
+  updateActiveSongCard();
+  updatePlayButtons();
+  neteasePage?.syncPlaying(track.id, true);
+  renderLocalMediaPlaying();
+  void loadOnlineLyrics(track);
+  if (info?.trial) toast('当前账号只有这首歌的试听片段。', 4200);
+  return true;
+}
+
+/* ---- imported local audio ------------------------------------------------ */
+
+function updateLocalPlayerUi(track) {
+  const cover = $('#playerThumb');
+  if (cover) cover.src = '/assets/gameui/music_player.png';
+  if ($('#playerTitle')) $('#playerTitle').textContent = track.title || '本地曲目';
+  const kind = String(track.type || '').replace(/^audio\//, '').toUpperCase() || 'AUDIO';
+  if ($('#playerArtist')) $('#playerArtist').textContent = `本地导入 · ${kind}`;
+  const button = $('#btnPlayerLyrics');
+  if (button) {
+    const custom = lyricBook.hasOverride(localLyricKey(track.id), ONLINE_LYRIC_LANG);
+    button.disabled = false;
+    button.classList.toggle('is-custom', custom);
+    button.title = custom ? '本地歌词已修改 · 点击继续编辑' : '编辑本地曲目歌词（可导入 .lrc）';
+  }
+  document.title = `${track.title || '本地曲目'} · Anemone Echo`;
+  updateTimeDisplay();
+}
+
+function renderLocalLyrics({ scrollTop = false } = {}) {
+  const list = $('#lyricsList');
+  if (!list) return;
+  const track = localPlayback?.track;
+  state.lines = track ? lyricBook.lines(localLyricKey(track.id), ONLINE_LYRIC_LANG) : [];
+  state.activeLyric = -1;
+  if (!state.lines.length) {
+    list.innerHTML = '<div class="lyric-empty">本地曲目还没有歌词。<br>点播放器右侧的笔形按钮，可导入 .lrc 或手动填写。</div>';
+    if (scrollTop) {
+      const scroll = $('#lyricsScroll');
+      if (scroll) scroll.scrollTop = 0;
+    }
+    return;
+  }
+  renderLyrics(list, state.lines, -1, (time) => {
+    audio.seek(time);
+    if (audio.song.paused && localPlayback) audio.playSong().catch(() => {});
+  });
+  if (scrollTop) {
+    const scroll = $('#lyricsScroll');
+    if (scroll) scroll.scrollTop = 0;
+  }
+  updateActiveLyric(audio?.songTime || 0);
+}
+
+async function playLocalTrack(track, queue = []) {
+  if (!track?.id) return false;
+  let url = '';
+  try {
+    url = await LocalMedia.getUrl(track.id);
+  } catch (error) {
+    toast(`本地音频读取失败：${error.message}`, 4200);
+    return false;
+  }
+  if (!url) {
+    toast('找不到这个本地音频，可能已被清理。', 3600);
+    return false;
+  }
+  const list = Array.isArray(queue) && queue.length ? queue : [track];
+  const index = Math.max(0, list.findIndex((item) => String(item.id) === String(track.id)));
+  onlineLyricToken += 1;
+  onlinePlayback = null;
+  localPlayback = { track, queue: list, index };
+  neteasePage?.syncPlaying('', false);
+  audio.setSong(url, { autoplay: true });
+  renderPlaybackProgress(0, 0);
+  updateLocalPlayerUi(track);
+  updateActiveSongCard();
+  updatePlayButtons();
+  renderLocalLyrics({ scrollTop: true });
+  renderLocalMediaPlaying();
+  return true;
+}
+
+function stopLocalPlayback() {
+  localPlayback = null;
+  audio.pauseSong();
+  audio.setSong('', { autoplay: false });
+  state.lines = [];
+  state.activeLyric = -1;
+  $('#lyricsList')?.replaceChildren();
+  renderPlaybackProgress(0, 0);
+  const song = currentSong();
+  if (song) applySong(song, { autoplay: false, force: true });
+  renderLocalMediaPlaying();
+}
+
+function bindNeteasePage() {
+  neteasePage = createNeteasePage({
+    openSheet,
+    closeSheets,
+    toast,
+    onPlay: playOnlineTrack,
+  });
+  neteasePage.mount();
 }
 
 function renderSongsPage() {
@@ -864,6 +1409,7 @@ function mergeCharacters() {
       art: normalizeAssetPath(character.art) || `/assets/memento/art/${character.id}.png`,
       thumb: normalizeAssetPath(character.thumb),
       voices: (character.voices || []).map(normalizeAssetPath),
+      voicesUs: (character.voicesUs || []).map((src) => (src ? normalizeAssetPath(src) : '')),
       episodes: character.episodes || [],
       memoryVoiceCount: character.voiceCount || 0,
     });
@@ -987,6 +1533,7 @@ async function openArchiveDetail(characterId) {
           ${hasModel ? '<button type="button" class="action-btn action-btn--primary" data-action="stage">登台</button>' : ''}
           ${(character.episodes || []).length ? '<button type="button" class="action-btn" data-action="memory">打开回忆</button>' : ''}
           ${hasModel ? '<button type="button" class="action-btn" data-action="voice">听她说</button>' : ''}
+          <button type="button" class="action-btn" data-action="persona">角色设定 / 角色卡</button>
         </div>
         <section class="archive-detail__section">
           <h3>角色故事 <span>${chapters.length} 章 · 官方简中</span></h3>
@@ -1042,7 +1589,7 @@ function renderSyncPage() {
     ['GAME MASTER', game, `${audit.game?.memoryCharacters || 0} 位有回忆记录`, false],
     ['已归档回忆', audit.memory?.chapters || 0, `${(audit.memory?.voices || 0).toLocaleString('zh-CN')} 条语音`, false],
     ['缺口', missing.length, '待游戏素材解包', missing.length > 0],
-    ['解包 MOC3', audit.game?.unpackedMoc3Characters || 0, 'D:\\MementoMori_Unpacked', false],
+    ['解包 MOC3', audit.game?.unpackedMoc3Characters || 0, audit.paths?.unpacked || '本机游戏解包', false],
     ['导入语音', (audit.memory?.voices || 0).toLocaleString('zh-CN'), '日文原声 · 本地 OGG', false],
   ];
   const cardHost = $('#auditCards');
@@ -1069,8 +1616,8 @@ function renderSyncPage() {
   const paths = $('#auditPaths');
   if (paths) {
     paths.textContent = [
-      `游戏   ${audit.paths?.game || 'D:\\MementoMori'}`,
-      `解包   ${audit.paths?.unpacked || 'D:\\MementoMori_Unpacked'}`,
+      audit.paths?.game ? `游戏   ${audit.paths.game}` : '游戏   素材已内置于应用',
+      audit.paths?.unpacked ? `解包   ${audit.paths.unpacked}` : '解包   素材已内置于应用',
       audit.paths?.library ? `本地   ${audit.paths.library}` : '本地   应用资料库',
     ].join('\n');
   }
@@ -1128,11 +1675,14 @@ function openSheet(name) {
 
 function closeSheets({ except = '' } = {}) {
   let anyOpen = false;
+  const dialogueSheet = $('#dialogueSheet');
+  const dialogueWasOpen = Boolean(dialogueSheet && !dialogueSheet.hidden);
   const poemWasOpen = !$('#poemSheet')?.hidden;
   $$('.sheet').forEach((sheet) => {
     if (sheet.id === except) { sheet.hidden = false; anyOpen = true; return; } 
     if (!sheet.hidden) sheet.hidden = true;
   });
+  if (dialogueWasOpen) stageChat?.closeSettings();
   if (poemWasOpen) stageActor?.exitMonologue?.();
   if (!except && !anyOpen) {
     $('#sheetBackdrop').hidden = true;
@@ -1153,18 +1703,249 @@ function openSettings() {
   if (scaleNode) scaleNode.value = String(state.scale);
   if (autoNode) autoNode.checked = state.autoMemory;
   if (lowNode) lowNode.checked = state.low;
+  const proactiveNode = $('#settingProactive');
+  if (proactiveNode) proactiveNode.checked = stageChat?.proactive?.().enabled !== false;
   $('#settingScaleValue').textContent = `${state.scale}%`;
   $$('#settingMemoryLang button').forEach((button) => button.classList.toggle('is-active', button.dataset.value === state.memoryLang));
+  applyVoiceLangUi();
   openSheet('settingsSheet');
 }
 
+/** 配音语种：按钮激活态、可用性与素材数量。 */
+function applyVoiceLangUi() {
+  const info = state.voiceInfo;
+  const available = voiceLangAvailable(info, 'us');
+  const row = $('#settingVoiceRow');
+  if (row) row.classList.toggle('is-unavailable', !available);
+  $$('#settingVoiceLang button').forEach((button) => {
+    const id = normalizeVoiceLang(button.dataset.value);
+    button.classList.toggle('is-active', id === state.voiceLang);
+    const blocked = id === 'us' && !available;
+    button.disabled = blocked;
+    button.setAttribute('aria-pressed', String(id === state.voiceLang));
+    button.title = blocked ? '还没有导入英语配音素材' : '';
+  });
+  const hint = $('#settingVoiceHint');
+  if (hint) {
+    if (!available) {
+      hint.textContent = '英语配音素材尚未导入，当前只有日语原声。';
+    } else {
+      const clips = Number(info?.mypageClips) || 0;
+      const memory = Number(info?.memoryClips) || 0;
+      const roster = Number(state.voiceInfo?.mypageCharacters) || '';
+      hint.textContent = `首页语音 ${clips.toLocaleString('zh-CN')} 条${roster ? ` · ${roster} 位角色` : ''}，回忆语音 ${memory.toLocaleString('zh-CN')} 条；缺号处回落到日语。`;
+    }
+  }
+}
+
+/** 切换配音：清预加载、重载当前角色的首页语音，回忆下一句即生效。 */
+function setVoiceLanguage(lang) {
+  const next = normalizeVoiceLang(lang);
+  if (next === 'us' && !voiceLangAvailable(state.voiceInfo, 'us')) {
+    toast('还没有导入英语配音素材。', 2600);
+    return;
+  }
+  if (next === state.voiceLang) return;
+  state.voiceLang = next;
+  Storage.write('voiceLang', next);
+  $$('#settingVoiceLang button').forEach((button) => button.classList.toggle('is-active', normalizeVoiceLang(button.dataset.value) === next));
+  applyVoiceLangUi();
+  audio?.stopVoice();
+  memoryTheater?.setVoiceLanguage?.();
+  const label = VOICE_LANGS.find((item) => item.id === next)?.label || '日语原声';
+  toast(next === 'us' ? `已切到${label}；回忆与桌宠会一起换。` : `已切回${label}。`, 2400);
+  // 首页语音文件是即时加载的，切完立刻放一句，能听见切换确实生效。
+  const current = currentCharacter();
+  if (current && stageActor?.character?.id === current.id && state.route === 'stage') {
+    const index = (current.voices || []).length
+      ? Math.floor(Math.random() * (current.voices || []).length)
+      : -1;
+    if (index >= 0 && (next !== 'us' || characterHasUsVoice(current, index))) {
+      playTapVoice(stageActor);
+    }
+  }
+}
+
 function openLyricsEditor() {
+  if (onlinePlayback) {
+    if (!state.onlineLyricsLoaded) {
+      toast('网易云歌词还在读取，请稍候再点一次。', 2600);
+      return;
+    }
+    const track = onlinePlayback.track;
+    const key = neteaseLyricKey(track.id);
+    editor.open(key, ONLINE_LYRIC_LANG, state.onlineLines, {
+      custom: lyricBook.hasOverride(key, ONLINE_LYRIC_LANG),
+      title: track.title || '网易云歌曲',
+      artist: track.artist || '',
+      subtitle: `${track.title || '网易云歌曲'}${track.artist ? ` · ${track.artist}` : ''} · 网易云歌词`,
+      sourceLabel: '网易云歌词',
+    });
+    openSheet('lyricsSheet');
+    return;
+  }
+  if (localPlayback) {
+    const track = localPlayback.track;
+    const key = localLyricKey(track.id);
+    editor.open(key, ONLINE_LYRIC_LANG, lyricBook.lines(key, ONLINE_LYRIC_LANG), {
+      custom: lyricBook.hasOverride(key, ONLINE_LYRIC_LANG),
+      title: track.title,
+      subtitle: `${track.title} · 本地导入曲目`,
+      sourceLabel: '本地曲目',
+    });
+    openSheet('lyricsSheet');
+    return;
+  }
   const song = currentSong();
   if (!song) { toast('还没有选中歌曲。'); return; }
   const lines = lyricBook.lines(song.number, state.language);
   editor.open(song.number, state.language, lines, { custom: lyricBook.hasOverride(song.number, state.language) });
   openSheet('lyricsSheet');
 }
+
+/* ---- local media sheet --------------------------------------------------- */
+
+let localThemeId = '';
+
+function renderLocalMediaPlaying() {
+  for (const row of $$('#localTrackList .local-track')) {
+    const active = Boolean(localPlayback && row.dataset.localId === localPlayback.track.id);
+    row.classList.toggle('is-current', active);
+    row.classList.toggle('is-playing', active && Boolean(audio?.songPlaying));
+  }
+}
+
+function renderLocalMedia() {
+  const host = $('#localTrackList');
+  if (!host) return;
+  if (!localTracks.length) {
+    host.innerHTML = '<div class="local-media__empty"><span>◌</span><p>还没有导入曲目。<br>点「导入音频」选择本机的 mp3 / m4a / flac / wav / ogg。</p></div>';
+  } else {
+    host.innerHTML = localTracks.map((track) => {
+      const theme = track.id === localThemeId;
+      const current = localPlayback?.track?.id === track.id;
+      const kind = String(track.type || '').replace(/^audio\//, '').toUpperCase() || 'AUDIO';
+      return `
+        <div class="local-track${current ? ' is-current' : ''}${theme ? ' is-theme' : ''}" data-local-id="${esc(track.id)}">
+          <button type="button" class="local-track__play" data-local-action="play" aria-label="播放 ${esc(track.title)}"><img src="/assets/gameui/music_play.png" alt=""></button>
+          <span class="local-track__main">
+            <strong>${esc(track.title)}</strong>
+            <em>${esc(fmtTime(track.duration))} · ${esc(track.sizeLabel)} · ${esc(kind)}${theme ? ' · 开场主题曲' : ''}</em>
+          </span>
+          <span class="local-track__beat" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span class="local-track__acts">
+            <button type="button" class="soft-btn${theme ? ' is-on' : ''}" data-local-action="theme">${theme ? '开场主题曲' : '设为开场曲'}</button>
+            <button type="button" class="local-track__del" data-local-action="remove" aria-label="删除 ${esc(track.title)}">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M9 7V4.8h6V7M7.2 7l.8 12.2h8L16.8 7M10 10.5v5.5M14 10.5v5.5"/></svg>
+            </button>
+          </span>
+        </div>`;
+    }).join('');
+  }
+  const themeTrack = localTracks.find((track) => track.id === localThemeId);
+  const label = $('#localThemeState');
+  if (label) label.textContent = themeTrack ? `开场主题曲：${themeTrack.title}` : '开场主题曲：官方 Anemone';
+  const reset = $('#btnLocalThemeReset');
+  if (reset) reset.hidden = !themeTrack;
+  renderLocalMediaPlaying();
+}
+
+async function refreshLocalMedia() {
+  localTracks = await LocalMedia.list().catch(() => []);
+  localThemeId = await LocalMedia.themeId().catch(() => '');
+  renderLocalMedia();
+}
+
+async function openLocalMedia() {
+  openSheet('localMediaSheet');
+  const host = $('#localTrackList');
+  if (host && !localTracks.length) host.innerHTML = '<div class="archive-detail-loading"><span></span><p>正在读取本地曲目…</p></div>';
+  await refreshLocalMedia();
+}
+
+async function importLocalAudio(files) {
+  const picked = [...(files || [])];
+  if (!picked.length) return;
+  const importButton = $('#btnLocalImport');
+  if (importButton) importButton.disabled = true;
+  let added = 0;
+  for (const file of picked) {
+    try {
+      const track = await LocalMedia.add(file);
+      added += 1;
+      toast(`已导入《${track.title}》`, 2000);
+    } catch (error) {
+      toast(`《${file.name || '音频'}》导入失败：${error.message || error}`, 5200);
+    }
+  }
+  if (importButton) importButton.disabled = false;
+  if (added) await refreshLocalMedia();
+}
+
+async function setOpeningTheme(track) {
+  try {
+    const url = await LocalMedia.getUrl(track.id);
+    if (!url) throw new Error('音频文件已不可用');
+    await LocalMedia.setTheme(track.id);
+    localThemeId = track.id;
+    bootIntro.setThemeSource(url);
+    renderLocalMedia();
+    toast(`《${track.title}》已设为开场主题曲，下次启动时生效。`, 3800);
+  } catch (error) {
+    toast(`设置开场主题曲失败：${error.message || error}`, 4200);
+  }
+}
+
+async function removeLocalTrack(track) {
+  if (!window.confirm(`从本地曲目里删除《${track.title}》？音频文件会被移除。`)) return;
+  const playing = localPlayback?.track?.id === track.id;
+  try {
+    await LocalMedia.remove(track.id);
+    if (playing) stopLocalPlayback();
+    if (localThemeId === track.id) {
+      localThemeId = '';
+      bootIntro.setThemeSource('');
+    }
+    await refreshLocalMedia();
+    toast(`已删除《${track.title}》`, 2200);
+  } catch (error) {
+    toast(`删除失败：${error.message || error}`, 4200);
+  }
+}
+
+function bindLocalMedia() {
+  $('#btnLocalMedia')?.addEventListener('click', () => { void openLocalMedia(); });
+  $('#btnLocalImport')?.addEventListener('click', () => $('#localAudioInput')?.click());
+  $('#localAudioInput')?.addEventListener('change', () => {
+    const input = $('#localAudioInput');
+    const files = input?.files ? [...input.files] : [];
+    if (input) input.value = '';
+    void importLocalAudio(files);
+  });
+  $('#localTrackList')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-local-action]');
+    const row = event.target.closest('[data-local-id]');
+    if (!button || !row) return;
+    const track = localTracks.find((item) => item.id === row.dataset.localId);
+    if (!track) return;
+    const action = button.dataset.localAction;
+    if (action === 'play') void playLocalTrack(track, localTracks);
+    else if (action === 'theme') void setOpeningTheme(track);
+    else if (action === 'remove') void removeLocalTrack(track);
+  });
+  $('#btnLocalThemeReset')?.addEventListener('click', async () => {
+    try {
+      await LocalMedia.setTheme('');
+      localThemeId = '';
+      bootIntro.setThemeSource('');
+      renderLocalMedia();
+      toast('开场主题曲已恢复为官方 Anemone。', 2600);
+    } catch (error) {
+      toast(`恢复主题曲失败：${error.message || error}`, 4200);
+    }
+  });
+}
+
 
 async function loadPoemCharacters(language) {
   const lang = language === 'en' ? 'en' : 'ja';
@@ -1236,6 +2017,7 @@ function toggleBare(force) {
   if (on) {
     setPlayerOpen(false);
     closeStageWheel();
+    stageChat?.closeChat();
   }
   app.classList.toggle('is-bare', on);
   toast(on ? '已隐藏界面 · 按 H 或双击画面退出' : '界面已恢复', 1800);
@@ -1268,6 +2050,7 @@ function routeTo(name, { push = true } = {}) {
   setPlayerOpen(false);
   closeSheets();
   closeCastDrawer();
+  if (name !== 'stage') stageChat?.closeChat();
   const ledger = $('#ledger');
   if (ledger) ledger.hidden = true;
   state.route = name;
@@ -1289,6 +2072,7 @@ function routeTo(name, { push = true } = {}) {
   $('#pageTitle').textContent = meta.title;
   $('#main').scrollTop = 0;
   if (name === 'songs') renderSongsPage();
+  if (name === 'playlists') neteasePage?.activate();
   if (name === 'memory') renderMemoryPage();
   if (name === 'archive') renderArchivePage();
   if (name === 'sync') renderSyncPage();
@@ -1343,22 +2127,20 @@ function syncPetCharacter(character) {
 function openMotionPreview() {
   if (!stageActor?.ready) return toast('角色正在加载。');
   const available = new Set(stageActor.availableMotions());
+  // The preview is body motion only: face/expression clips stay internal
+  // (idle blends, memory beats) and never surface as buttons.
+  for (const group of [...available]) {
+    if (/^(?:Face|IdleExpression)/i.test(group)) available.delete(group);
+  }
   const sections = [
     ['待机', [
-      ['Idle', '基础待机'], ['IdleAction', '专属待机'], ['HomeIdle', '主页待机'], ['IdleExpression', '待机表情'],
+      ['Idle', '基础待机'], ['IdleAction', '专属待机'], ['HomeIdle', '主页待机'],
       ['Loop2', '姿态 2'], ['Loop3', '姿态 3'], ['Loop4', '姿态 4'], ['EFIdle', '待机特效'],
     ]],
     ['说话与回忆', [
       ['TalkIn', '开口'], ['TalkLoop', '说话'], ['TalkOut', '说话收尾'], ['MonologueLoop', '独白'],
       ['MemoryIn', '回忆开场'], ['MemoryLoop', '回忆待机'], ['MemoryLoopSP', '回忆特殊姿态'],
       ['MemoryOut', '回忆离场'], ['MemoryOutEnd', '回忆终章'], ['Skill', '技能演出'],
-    ]],
-    ['表情', [
-      ['FaceSmile', '微笑'], ['FaceGlad', '开心'], ['FaceEyeGrin', '眯眼笑'], ['FaceBlushing', '脸红'],
-      ['FaceAngry', '生气'], ['FaceSad', '难过'], ['FaceSurprise', '惊讶'], ['FaceEyeClose', '闭眼'],
-      ['FaceLookUp', '向上看'], ['FaceLookDown', '向下看'], ['FaceLookLeft', '向左看'], ['FaceLookRight', '向右看'],
-      ['FaceTears', '含泪'], ['FaceTearDrop', '落泪'], ['FaceUnloop1', '瞬时表情'],
-      ['FaceUnique1', '专属表情 1'], ['FaceUnique2', '专属表情 2'], ['FaceUnique3', '专属表情 3'],
     ]],
   ];
   const renderSection = (title, groups) => groups.length ? `
@@ -1538,6 +2320,10 @@ function bindStageWheel() {
 
 
 function togglePlayback() {
+  if (onlinePlayback || localPlayback) {
+    audio.toggleSong().catch(() => {});
+    return;
+  }
   if (!audio.song.src) {
     const song = currentSong() || state.songs[0];
     if (song) applySong(song, { autoplay: true });
@@ -1656,8 +2442,8 @@ function bindEvents() {
   syncMuteIcon();
 
   $('#btnPlayerLyrics')?.addEventListener('click', openLyricsEditor);
+  bindLocalMedia();
   $('#btnPoem')?.addEventListener('click', () => openPoem());
-  $('#btnStageMonologue')?.addEventListener('click', () => openPoem());
   $('#btnOpenSongs')?.addEventListener('click', () => routeTo('songs'));
   $('#btnCast')?.addEventListener('click', () => toggleCastDrawer());
   $('#btnCastClose')?.addEventListener('click', () => { closeCastDrawer(); $('#btnStageActions')?.focus(); });
@@ -1750,6 +2536,9 @@ function bindEvents() {
     if (!event.target.closest('button, a, [role=button], #stageActions, #stageLyrics, #castDrawer')) toggleBare();
   });
   bindStageWheel();
+  bindStagePan();
+  bindStageChat();
+  bindNeteasePage();
   bindWindowControls();
   const petButton = $('#btnPet');
   petButton?.addEventListener('click', openPetWindow);
@@ -1762,7 +2551,10 @@ function bindEvents() {
     window.anemone.pet.onState(setPetOpen);
   }
   $('#btnTopPet')?.addEventListener('click', openPetWindow);
-  $('#btnPetStage')?.addEventListener('click', openPetWindow);
+  $('#btnDialogueSettings')?.addEventListener('click', () => {
+    openSheet('dialogueSheet');
+    stageChat?.openSettings();
+  });
 
   $('#settingScale')?.addEventListener('input', (event) => setScale(Number(event.target.value), { source: 'settings' }));
 
@@ -1783,12 +2575,21 @@ function bindEvents() {
     Storage.write('lowMode', state.low);
     applyLowMode();
   });
+  $('#settingProactive')?.addEventListener('change', (event) => {
+    stageChat?.setProactive?.({ enabled: event.target.checked });
+    toast(event.target.checked ? '她会偶尔自己开口了。' : '已关掉主动搭话。', 2200);
+  });
   $('#settingMemoryLang')?.addEventListener('click', (event) => {
     const button = event.target.closest('button[data-value]');
     if (!button) return;
     state.memoryLang = button.dataset.value === 'jp' ? 'jp' : 'cn';
     Storage.write('memoryLang', state.memoryLang);
     $$('#settingMemoryLang button').forEach((item) => item.classList.toggle('is-active', item === button));
+  });
+  $('#settingVoiceLang')?.addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-value]');
+    if (!button || button.disabled) return;
+    setVoiceLanguage(button.dataset.value);
   });
   $('#btnOpenData')?.addEventListener('click', async () => {
     if (window.anemone?.library?.openData) {
@@ -1842,10 +2643,19 @@ function bindEvents() {
       });
       return;
     }
+    if (action === 'persona' && character) {
+      openSheet('personaSheet');
+      personaStudio?.open(character.id);
+      return;
+    }
     const voiceButton = event.target.closest('[data-archive-voice]');
     if (voiceButton && character?.voices?.[Number(voiceButton.dataset.archiveVoice)]) {
-      audio.playVoice(normalizeAssetPath(character.voices[Number(voiceButton.dataset.archiveVoice)]), { duck: true });
-      toast(character.captions?.[Number(voiceButton.dataset.archiveVoice)] || character.name, 3200);
+      const index = Number(voiceButton.dataset.archiveVoice);
+      audio.playVoice(
+        normalizeAssetPath(mypageVoiceUrl(character.voices, index, state.voiceLang)),
+        { duck: true },
+      );
+      toast(character.captions?.[index] || character.name, 3200);
       return;
     }
   });
@@ -1886,6 +2696,14 @@ function bindEvents() {
   }, { passive: true });
 
   window.addEventListener('storage', (event) => {
+    if (event.key === 'anemone.voiceLang' && event.newValue) {
+      // 桌宠窗口里换了语种，主界面跟着换，避免两边不一致。
+      try {
+        state.voiceLang = normalizeVoiceLang(JSON.parse(event.newValue));
+        applyVoiceLangUi();
+      } catch { /* invalid storage event */ }
+      return;
+    }
     if (event.key === 'anemone.petCommand') {
       try {
         const command = JSON.parse(event.newValue || '{}');
@@ -1990,11 +2808,14 @@ function applyBootstrap(bootstrap, { preserveView = false } = {}) {
   state.audit = bootstrap.audit || null;
   state.assetAudit = bootstrap.audit || null;
   state.memory = bootstrap.memory || null;
+  state.voiceInfo = bootstrap.voices || null;
   state.localCharacters = (bootstrap.characters || []).map((character) => ({
     ...character,
     hasModel: true,
     thumb: normalizeAssetPath(character.thumb),
     voices: (character.voices || []).map(normalizeAssetPath),
+    // 英配缺号时留空，播放端退回日配。
+    voicesUs: (character.voicesUs || []).map((src) => (src ? normalizeAssetPath(src) : '')),
     art: normalizeAssetPath(character.art) || `/assets/memento/art/${character.id}.png`,
   }));
   state.characterById = new Map(state.localCharacters.map((character) => [character.id, character]));
@@ -2079,27 +2900,80 @@ async function boot() {
     root: $('#lyricsSheet'),
     getSong: (songId) => state.songByNumber.get(String(songId)),
     onSave: async (songId, language, lines) => {
-      const resulting = await lyricBook.save(songId, language, lines);
-      if (String(songId) === state.songId && language === state.language) renderLyricsIntoPanel({ scrollTop: false });
-      toast('歌词已保存到本地。', 2200);
+      const key = String(songId);
+      const resulting = await lyricBook.save(key, language, lines);
+      if (key.startsWith('ne-')) {
+        if (onlinePlayback && neteaseLyricKey(onlinePlayback.track.id) === key) {
+          updateOnlineLyricButton();
+          paintOnlineLyrics(linesWithOverride(key, state.onlineBaseLines));
+        }
+        toast('网易云歌词已保存到本地。', 2400);
+      } else if (key.startsWith('lm-')) {
+        if (localPlayback && localLyricKey(localPlayback.track.id) === key) {
+          renderLocalLyrics();
+          updateLocalPlayerUi(localPlayback.track);
+        }
+        toast('本地曲目歌词已保存。', 2400);
+      } else {
+        if (key === state.songId && language === state.language) renderLyricsIntoPanel({ scrollTop: false });
+        toast('歌词已保存到本地。', 2200);
+      }
       return resulting;
     },
     onReset: async (songId, language) => {
-      const resulting = await lyricBook.reset(songId, language);
-      if (String(songId) === state.songId && language === state.language) renderLyricsIntoPanel({ scrollTop: false });
+      const key = String(songId);
+      const resulting = await lyricBook.reset(key, language);
+      if (key.startsWith('ne-')) {
+        const base = state.onlineBaseLines.map((line) => ({ time: line.time, text: line.text }));
+        if (onlinePlayback && neteaseLyricKey(onlinePlayback.track.id) === key) {
+          updateOnlineLyricButton();
+          paintOnlineLyrics(state.onlineBaseLines);
+        }
+        toast('已恢复网易云官方歌词。', 2400);
+        return base;
+      }
+      if (key.startsWith('lm-')) {
+        if (localPlayback && localLyricKey(localPlayback.track.id) === key) {
+          renderLocalLyrics();
+          updateLocalPlayerUi(localPlayback.track);
+        }
+        toast('已清除本地曲目的歌词修改。', 2400);
+        return [];
+      }
+      if (key === state.songId && language === state.language) renderLyricsIntoPanel({ scrollTop: false });
       toast('歌词已恢复为官方版本。', 2200);
       return resulting;
     },
+    onError: (error) => toast(`歌词操作失败：${error?.message || error}`, 4200),
   });
+  personaStudio = bindPersonaStudio({
+    getCharacter: () => currentCharacter(),
+    toast: (text, ms) => toast(text, ms),
+    onSaved: (characterId) => {
+      // 设定改完后，桌宠与档案页都应该读到新版本。
+      state.personaCache.delete(characterId);
+      stageChat?.characterChanged?.();
+      if (state.characterId === characterId) {
+        const character = state.characterById.get(characterId);
+        if (character && stageActor?.character?.id === characterId) {
+          stageActor.character = { ...character };
+        }
+      }
+    },
+  });
+
   memoryTheater = new MemoryTheater({
     audio,
     getMemoryLang: () => state.memoryLang,
+    getVoiceLang: () => state.voiceLang,
     getScale: () => state.scale,
+    getVolume: () => state.volume / 100,
     onOpen: () => {
       clearStageSpeech();
       closeStageWheel();
       setPlayerOpen(false);
       closeSheets();
+      stageChat?.closeChat();
       if (stageActor) stageActor.setActive(false);
       stageFx?.setActive(false);
       memoryTheater?.setAuto(state.autoMemory);
@@ -2157,6 +3031,23 @@ async function boot() {
   });
   bootLog('一切就绪', 100);
   bootIntro.done();
+  // 语音开着的用户：开场结束后在后台把 v5 引擎拉起来，并顺手合成一句丢掉。
+  // 模型加载 + CUDA graph 捕获是一次性的十几秒成本，摊在这里，第一条回复就不用等。
+  if (stageChatVoiceEnabled()) {
+    setTimeout(() => {
+      const headers = { 'X-Anemone-Pet': '1', 'Content-Type': 'application/json' };
+      fetch('/api/pet/warm-voice', { method: 'POST', headers, body: '{}' })
+        .then(() => fetch('/api/pet/speak', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            characterId: currentCharacter()?.id, text: 'こんにちは。', mood: 'neutral',
+          }),
+        }))
+        .then((response) => response.body?.cancel?.())
+        .catch(() => {});
+    }, 6000);
+  }
 }
 
 // Small, read-only diagnostics surface for local QA / CDP checks.
@@ -2167,10 +3058,20 @@ window.__anemone = {
   openMemoryFor,
   playSongEntry,
   openArchiveDetail,
+  playLocalTrack,
+  playOnlineTrack,
+  openLocalMedia,
   get actor() { return stageActor; },
   get stageFx() { return stageFx; },
   get audio() { return audio; },
   get memoryTheater() { return memoryTheater; },
+  get stageChat() { return stageChat; },
+  get netease() { return neteasePage; },
+  get onlineTrack() { return onlinePlayback?.track || null; },
+  get localTrack() { return localPlayback?.track || null; },
+  get localTracks() { return localTracks.slice(); },
+  get localMedia() { return LocalMedia; },
+  get lyricBook() { return lyricBook; },
   get editor() { return editor; },
 };
 

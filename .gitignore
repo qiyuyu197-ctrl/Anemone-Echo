@@ -4,6 +4,10 @@ app/desktop/node_modules/
 .shots/
 .tmp/
 data/lyrics-overrides.json
+# Local-only runtime state (pet chat/config, encrypted NetEase login and device).
+data/pet-*.json
+data/pet-voice-cache/
+data/netease-data/
 *.log
 
 # Unpacked Live2D models, voices and artwork are local runtime data (~5 GB),
@@ -14,3 +18,9 @@ public/assets/
 # Python bytecode from the tooling scripts.
 __pycache__/
 *.pyc
+
+# Small binaries produced while packaging (sources live next to them).
+tools/icon-patch/icon-patcher.exe
+tools/installer/setup-stub.exe
+dist/
+dist-release/

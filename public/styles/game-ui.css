@@ -894,7 +894,11 @@
   filter: blur(46px) saturate(1.16) brightness(1.55);
   opacity: .22;
   transform: scale(1.06);
-  transition: background-image .8s var(--game-ease), transform 1.2s var(--game-ease);
+  /* background-image 本身不可过渡，写在这里只会让大图层被反复重绘；
+     改成只过渡缩放，并把这一层提升为独立合成层，避免模糊层闪。 */
+  transition: transform 1.2s var(--game-ease);
+  backface-visibility: hidden;
+  transform-origin: center;
 }
 .mt-bg-wash {
   position: absolute;
@@ -1427,3 +1431,275 @@
   .memory-fallback, .memory-copy, .memory-line { transition: none; }
   .playerbar.is-playing .playerbar__cover img { animation: none; }
 }
+
+/* ── memory theatre · ScenarioScene effects (v2) ─────────────────────────── */
+
+.memory-theater.is-scene-text {
+  --mt-unit: 0.138889vh;   /* 1 / 720 design height */
+  --mt-ink: #473d3b;
+  --mt-paper: rgba(246, 241, 239, .94);
+}
+.memory-theater.is-scene-text .memory-copy {
+  position: absolute;
+  inset: 0;
+  left: 0;
+  right: 0;
+  top: 0;
+  width: auto;
+  translate: 0;
+  display: block;
+  z-index: 14;
+  pointer-events: none;
+}
+.memory-theater.is-scene-text .memory-copy__lines { display: block; }
+.memory-theater.is-scene-text .memory-line {
+  position: absolute;
+  left: var(--mt-left);
+  top: var(--mt-top);
+  width: fit-content;
+  max-width: var(--mt-width);
+  margin: 0;
+  transform: translateY(calc(-50% + var(--mt-shift, 0px)));
+  font-family: var(--serif);
+  font-size: calc(var(--mt-unit) * var(--mt-size));
+  line-height: 1.4;
+  letter-spacing: .012em;
+  color: var(--mt-ink);
+  text-shadow:
+    0 0 .3em rgba(255, 252, 246, .55),
+    .02em .02em 0 rgba(255, 253, 247, .35),
+    0 .08em .32em rgba(79, 58, 43, .08);
+  white-space: pre-line;
+  opacity: 1;
+  translate: none;
+  transition: none;
+  isolation: isolate;
+  pointer-events: none;
+}
+.memory-theater.is-scene-text .memory-line.is-message {
+  letter-spacing: .03em;
+  color: #3f3533;
+  text-align: left;
+}
+.memory-theater.is-scene-text .memory-line.has-bg::before {
+  content: "";
+  position: absolute;
+  inset: -.12em -.7em;
+  z-index: -1;
+  border-radius: 0;
+  /* The game uses Scenario/Particles decoration_moya_03 (a soft haze blob)
+     for PartsScenarioMessageBackground, not a flat white rectangle.  A wide
+     radial cloud keeps that watercolour edge while still holding contrast. */
+  background:
+    radial-gradient(ellipse 46% 78% at 26% 44%, rgba(253, 249, 243, .92) 0%, rgba(252, 248, 241, .62) 58%, transparent 78%),
+    radial-gradient(ellipse 48% 76% at 72% 54%, rgba(252, 248, 242, .9) 0%, rgba(251, 247, 240, .58) 58%, transparent 78%),
+    radial-gradient(ellipse 62% 64% at 50% 50%, rgba(252, 248, 242, .84) 0%, rgba(251, 247, 240, .5) 60%, transparent 82%);
+  box-shadow: none;
+  opacity: var(--mt-bg-op, .92);
+  transition: opacity .35s var(--game-ease);
+  filter: blur(.7px);
+}
+.memory-theater.is-scene-text .memory-line.is-bold { font-weight: 700; }
+.memory-theater.is-scene-text .memory-line.is-leaving {
+  transition: opacity .5s var(--game-ease);
+  opacity: 0;
+}
+.memory-theater.is-scene-text .memory-line.is-revealing .mt-char {
+  opacity: 0;
+  animation: mtCharIn var(--mt-char-dur, .55s) cubic-bezier(.22, .61, .36, 1) forwards;
+  animation-delay: calc(var(--i) * var(--mt-char-step, 0s));
+}
+.memory-theater.is-scene-text .memory-line.is-shown .mt-char { opacity: 1; animation: none; }
+@keyframes mtCharIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.mt-particles {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  pointer-events: none;
+  mix-blend-mode: normal;
+  opacity: .72;
+  filter: saturate(1.08) contrast(1.06);
+}
+.mt-particles .mt-particle-canvas {
+  width: 100% !important;
+  height: 100% !important;
+  display: block;
+}
+.memory-theater.is-scene-text .mt-particles { opacity: 1; }
+.memory-theater.is-scene-text .mt-fog { opacity: .24; }
+.memory-theater.is-scene-text .mt-petals { opacity: .3; }
+.memory-theater.is-scene-text .mt-petals .petal { filter: blur(1px); }
+
+.memory-canvas,
+.memory-fallback {
+  transition: filter .5s var(--game-ease), opacity .45s var(--game-ease), -webkit-mask-image .45s, mask-image .45s;
+}
+.memory-theater.is-actor-hidden .memory-canvas,
+.memory-theater.is-actor-hidden .memory-fallback { opacity: 0; }
+
+.mt-next-hint {
+  position: absolute;
+  left: 50%;
+  bottom: 8.6vh;
+  translate: -50% 0;
+  z-index: 15;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid rgba(92, 64, 46, .26);
+  background: rgba(253, 249, 242, .52);
+  backdrop-filter: blur(6px);
+  opacity: 0;
+  transition: opacity .45s var(--game-ease);
+  pointer-events: none;
+}
+.mt-next-hint::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  translate: -30% -50%;
+  width: 0;
+  height: 0;
+  border-style: solid;
+  border-width: 4px 0 4px 6px;
+  border-color: transparent transparent transparent rgba(75, 54, 44, .7);
+}
+.mt-next-hint.is-on { opacity: .6; animation: mtNextHint 2.2s ease-in-out infinite; }
+@keyframes mtNextHint {
+  0%, 100% { translate: -50% 0; opacity: .4; }
+  50% { translate: -50% -4px; opacity: .75; }
+}
+
+/* The game's memory entrance is a paper-white bloom, not a dark card. */
+.mt-intro {
+  background:
+    radial-gradient(ellipse 58% 58% at 50% 48%, rgba(255, 253, 247, .97), rgba(247, 240, 229, .96) 58%, rgba(236, 225, 210, .98));
+  color: var(--game-ink);
+}
+.mt-intro__kicker { color: rgba(143, 43, 49, .8); }
+.mt-intro strong { text-shadow: 0 4px 24px rgba(255, 255, 255, .8); }
+.mt-intro em { color: rgba(74, 56, 47, .68); }
+.mt-intro__line { background: linear-gradient(90deg, transparent, rgba(143, 43, 49, .5), transparent); }
+
+@media (max-width: 1240px) {
+  .memory-theater.is-scene-text { --mt-unit: 0.132vh; }
+}
+@media (max-width: 620px) {
+  .memory-theater.is-scene-text .memory-copy {
+    inset: auto 12px 92px;
+    display: block;
+    padding: 16px 18px 18px;
+    border: 1px solid rgba(122, 90, 62, .24);
+    border-radius: 6px;
+    background: linear-gradient(180deg, #fcf8f1, #f5ecdd);
+    box-shadow: 0 16px 40px rgba(40, 26, 18, .24), inset 0 0 0 1px rgba(255, 255, 255, .5);
+  }
+  .memory-theater.is-scene-text .memory-line {
+    position: relative;
+    left: auto;
+    top: auto;
+    width: auto;
+    margin: 0 0 .5em;
+    transform: none;
+    font-size: clamp(17px, 4.9vw, 24px);
+    text-shadow: none;
+  }
+  .memory-theater.is-scene-text .memory-line:last-child { margin-bottom: 0; }
+  .memory-theater.is-scene-text .memory-line.has-bg::before { display: none; }
+  .mt-next-hint { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .memory-theater.is-scene-text .memory-line.is-revealing .mt-char { animation: none; opacity: 1; }
+  .mt-next-hint.is-on { animation: none; }
+}
+
+/* MEManim_happy / sad / bloom / bright mood grades */
+.memory-stage { transition: filter .75s var(--game-ease); }
+.memory-theater.mood-happy .memory-stage { filter: saturate(1.08) brightness(1.035) sepia(.05); }
+.memory-theater.mood-sad .memory-stage { filter: saturate(.8) brightness(.955) contrast(.98) hue-rotate(-4deg); }
+.memory-theater.mood-bloom .memory-stage { filter: brightness(1.07) saturate(1.06) contrast(.97); }
+.memory-theater.mood-bright .memory-stage { filter: brightness(1.1) saturate(1.04); }
+.memory-theater.mood-bloom .memory-stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(ellipse 52% 58% at 52% 44%, rgba(255, 248, 230, .18), transparent 72%);
+  mix-blend-mode: screen;
+}
+
+/* Keep the reading HUD out of the artwork: a thin line, not a white pill. */
+.memory-theater.is-scene-text .memory-foot__seek {
+  width: min(520px, calc(100% - 150px));
+  min-height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  grid-template-columns: minmax(0, 1fr) max-content;
+  gap: 12px;
+  bottom: 18px;
+  opacity: .48;
+  transition: opacity .3s var(--game-ease);
+}
+.memory-theater.is-scene-text .memory-foot:hover .memory-foot__seek,
+.memory-theater.is-scene-text .memory-foot__seek:focus-within { opacity: .9; }
+.memory-theater.is-scene-text .memory-foot__seek label { display: none; }
+.memory-theater.is-scene-text .memory-foot__seek output {
+  font-size: 9px;
+  letter-spacing: .14em;
+  color: rgba(70, 52, 44, .8);
+}
+.memory-theater.is-scene-text .memory-foot__seek input { height: 24px; }
+.memory-theater.is-scene-text .memory-foot__seek input::-webkit-slider-runnable-track {
+  height: 2px;
+  background: linear-gradient(to right, rgba(119, 47, 55, .7) var(--memory-position, 0%), rgba(92, 64, 46, .18) 0);
+}
+.memory-theater.is-scene-text .memory-foot__seek input::-webkit-slider-thumb {
+  width: 9px;
+  height: 9px;
+  margin-top: -3.5px;
+  border: 1px solid rgba(255, 252, 246, .9);
+  background: rgba(119, 47, 55, .85);
+  box-shadow: none;
+}
+
+.memory-theater.is-scene-text .mt-end {
+  background: radial-gradient(ellipse at 50% 46%, rgba(253, 249, 241, .62), rgba(238, 228, 213, .74));
+  backdrop-filter: blur(3px) saturate(.94);
+}
+
+/* A quiet scenario post pass: paper grain + a soft warm bloom, matching the
+   post effects authored on the game's ScenarioScene view. */
+.mt-grain {
+  position: absolute;
+  inset: 0;
+  z-index: 9;
+  pointer-events: none;
+  background-image: url("/assets/gameui/paper_game.png");
+  background-size: 440px 440px;
+  mix-blend-mode: multiply;
+  opacity: .055;
+}
+.memory-theater.is-scene-text .mt-grain { opacity: .075; }
+.memory-stage::before {
+  content: "";
+  position: absolute;
+  inset: -4%;
+  z-index: 1;
+  pointer-events: none;
+  background: radial-gradient(ellipse 44% 52% at 48% 44%, rgba(255, 247, 226, .22), transparent 72%);
+  mix-blend-mode: screen;
+  opacity: .55;
+  transition: opacity .9s var(--game-ease);
+}
+.memory-theater.mood-bright .memory-stage::before { opacity: .9; }
+.memory-theater.mood-bloom .memory-stage::before { opacity: 1; background: radial-gradient(ellipse 50% 58% at 50% 42%, rgba(255, 247, 220, .34), transparent 74%); }
+.memory-theater.mood-sad .memory-stage::before { opacity: .22; }
+.mt-particles { opacity: .9; }

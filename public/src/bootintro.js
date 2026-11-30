@@ -12,15 +12,17 @@
  */
 
 /** Gap between the tap and the paper bloom starting to open. */
-const LEAVE_DELAY_MS = 240;
-/** From the tap to the boot being removed. Keep the paper flash brief. */
-const OUTRO_MS = 1500;
+const LEAVE_DELAY_MS = 220;
+/** From the tap to the boot being removed. Give the iris reveal room to land. */
+const OUTRO_MS = 2150;
 /** Hard stop if the opening clip never ends. */
 const INTRO_MAX_MS = 8000;
 /** If autoplay is refused, do not hold the viewer on a still frame. */
 const INTRO_START_CHECK_MS = 1500;
 /** Start dissolving into the title before the clip's last beat (seconds). */
 const INTRO_CROSSFADE_AT = 5.15;
+/** Official opening theme, restored when a custom one is cleared. */
+const DEFAULT_THEME_SRC = '/assets/memento/title/theme.m4a';
 
 const REDUCED_MOTION = (() => {
   try {
@@ -125,7 +127,7 @@ export const bootIntro = {
   hiddenTimer: 0,
   themeFadeToken: 0,
 
-  init() {
+  init({ themeUrl = '' } = {}) {
     if (this.ready) return;
     const boot = document.getElementById('boot');
     if (!boot) return;
@@ -142,6 +144,7 @@ export const bootIntro = {
     this.titleFilm = document.getElementById('bootFilm');
     this.theme = document.getElementById('bootTheme');
     this.prompt = document.getElementById('bootPrompt');
+    if (themeUrl) this.setThemeSource(themeUrl);
     if (this.titleFilm) {
       this.titleFilm.addEventListener('playing', () => this.boot?.classList.add('is-playing'), { once: true });
     }
@@ -240,6 +243,24 @@ export const bootIntro = {
     if (node && version) node.textContent = `Ver.${version}`;
   },
 
+  /** Swap the theme before the title card starts, or for the next launch. */
+  setThemeSource(url = '') {
+    const audio = this.theme || document.getElementById('bootTheme');
+    if (!audio) return;
+    const next = String(url || DEFAULT_THEME_SRC);
+    const current = audio.getAttribute('src') || '';
+    if (current === next) return;
+    this.themeFadeToken += 1;
+    try { audio.pause(); } catch { /* ignore */ }
+    audio.src = next;
+    try { audio.load(); } catch { /* ignore */ }
+    if (this.titleShown && !this.finished && !this.themeBlocked) {
+      this.fadeTheme(0.42, 1300);
+      const attempt = audio.play();
+      if (attempt?.catch) attempt.catch(() => { this.themeBlocked = true; });
+    }
+  },
+
   /** The game's opening theme, faded in under the clip and title screen. */
   startTheme() {
     const audio = this.theme;
@@ -287,13 +308,21 @@ export const bootIntro = {
     boot.setAttribute('aria-busy', 'false');
     const width = Math.max(1, window.innerWidth);
     const height = Math.max(1, window.innerHeight);
-    const hasPoint = Number.isFinite(event?.clientX) && Number.isFinite(event?.clientY);
+    // Keyboard activation / synthetic clicks report (0, 0); that is not a tap
+    // point, so fall back to the centre-bottom of the title art.
+    const hasPoint = Number.isFinite(event?.clientX) && Number.isFinite(event?.clientY)
+      && (event.clientX !== 0 || event.clientY !== 0);
     const x = hasPoint ? event.clientX : width * 0.5;
     const y = hasPoint ? event.clientY : height * 0.82;
     const px = `${(Math.min(Math.max(x, 0), width) / width * 100).toFixed(2)}%`;
     const py = `${(Math.min(Math.max(y, 0), height) / height * 100).toFixed(2)}%`;
     boot.style.setProperty('--wx', px);
     boot.style.setProperty('--wy', py);
+    const app = document.getElementById('app');
+    if (app) {
+      app.style.setProperty('--ax', px);
+      app.style.setProperty('--ay', py);
+    }
 
     const ripple = document.getElementById('bootRipple');
     if (ripple) {
@@ -303,7 +332,7 @@ export const bootIntro = {
     }
     buildMotes(document.getElementById('bootMotes'));
     boot.classList.add('is-leaving');
-    this.fadeTheme(0, 1200, () => {
+    this.fadeTheme(0, 1600, () => {
       try { this.theme?.pause(); } catch { /* ignore */ }
     });
 
@@ -311,12 +340,11 @@ export const bootIntro = {
       boot.classList.add('is-done');
     }, LEAVE_DELAY_MS);
 
-    const app = document.getElementById('app');
     setTimeout(() => {
       if (!app) return;
       app.classList.add('is-arriving');
-      setTimeout(() => app.classList.remove('is-arriving'), 1400);
-    }, REDUCED_MOTION ? 0 : 420);
+      setTimeout(() => app.classList.remove('is-arriving'), REDUCED_MOTION ? 500 : 2050);
+    }, REDUCED_MOTION ? 0 : 300);
 
     this.hiddenTimer = setTimeout(() => {
       try { this.introFilm?.pause(); } catch { /* ignore */ }
@@ -329,6 +357,6 @@ export const bootIntro = {
       const brand = document.querySelector('.topbar .brand');
       const handoff = brand && brand.getClientRects().length ? brand : document.getElementById('main');
       handoff?.focus({ preventScroll: true });
-    }, REDUCED_MOTION ? 480 : OUTRO_MS);
+    }, REDUCED_MOTION ? 520 : OUTRO_MS);
   },
 };

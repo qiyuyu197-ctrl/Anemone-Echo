@@ -40,7 +40,7 @@ protocol.registerSchemesAsPrivileged([{
   privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true },
 }]);
 const APP_TITLE = 'Anemone Echo';
-const PET_SIZE = { width: 430, height: 575 };
+const PET_SIZE = { width: 660, height: 800 };
 const PET_CHAT_WIDTH = 350;
 const IS_DEV = process.env.ANEMONE_DEV === '1';
 app.setName(APP_TITLE);
@@ -63,6 +63,7 @@ let mainWindow = null;
 let petWindow = null;
 let petVisible = false;
 let petDrag = null;
+let petDragTimer = 0;
 let petChatBounds = null;
 let songReceiver = null;
 let pendingPetSong = null;
@@ -158,18 +159,21 @@ function mainWindowState() {
 
 function createMainWindow() {
   const area = dipWorkArea();
-  // Windows reports the screen in physical pixels at some DPI scales; convert
-  // back to DIP so the window never extends past the actual work area.
-  const width = Math.min(1440, Math.max(900, area.width - 28));
-  const height = Math.min(920, Math.max(560, area.height - 28));
+  // Open already covering the whole work area. Creating at a smaller size and
+  // maximizing after `ready-to-show` made the opening frame visibly grow after
+  // launch; the boot/loading page must be full-screen from the first paint.
+  const width = Math.max(720, Math.round(area.width));
+  const height = Math.max(560, Math.round(area.height));
   mainWindow = new BrowserWindow({
+    x: Math.round(area.x),
+    y: Math.round(area.y),
     width,
     height,
     minWidth: Math.min(720, width),
     minHeight: Math.min(640, height),
     show: false,
     frame: false,
-    backgroundColor: '#efe8dc',
+    backgroundColor: '#f6f0e6',
     title: APP_TITLE,
     icon: path.join(__dirname, 'icon.ico'),
     autoHideMenuBar: true,
@@ -243,6 +247,7 @@ function showPetWindow() {
 
 function hidePetWindow() {
   if (!petWindow || petWindow.isDestroyed()) return;
+  stopPetDrag();
   petVisible = false;
   petWindow.hide();
   sendPetState();
@@ -262,15 +267,18 @@ function createPetWindow() {
     : defaultPetBounds();
   petWindow = new BrowserWindow({
     ...bounds,
-    minWidth: 320,
-    minHeight: 420,
+    minWidth: 380,
+    minHeight: 520,
     maxWidth: 1100,
-    maxHeight: 960,
+    maxHeight: 1000,
     frame: false,
     transparent: true,
     hasShadow: false,
-    resizable: true,
-    movable: true,
+    // 固定尺寸 + 无不可见 resize 边框：高 DPI 下 setPosition 之后
+    // Windows 不会再因为 WS_THICKFRAME 多算 1~2px，拖动就不会抖。
+    thickFrame: false,
+    resizable: false,
+    movable: false,
     show: false,
     skipTaskbar: true,
     alwaysOnTop: true,
@@ -293,6 +301,7 @@ function createPetWindow() {
     if (petVisible) petWindow.showInactive();
   });
   petWindow.on('closed', () => {
+    stopPetDrag();
     petWindow = null;
     petChatBounds = null;
     petVisible = false;
@@ -331,6 +340,84 @@ function deliverPetSong() {
   if (!pendingPetSong || !songReceiver || songReceiver !== mainWindow?.webContents || songReceiver.isDestroyed()) return;
   songReceiver.send('pet:song', pendingPetSong);
   pendingPetSong = null;
+}
+
+/**
+ * Long-press dragging is driven from the main process: once the renderer
+ * reports a drag start, the OS cursor is polled and the window follows it.
+ * Relying only on renderer pointermove events is fragile when the window is
+ * moving under the pointer (transparent, always-on-top windows can stop
+ * receiving them mid-drag), so the poll keeps the motion continuous.
+ */
+function applyPetDrag() {
+  if (!petDrag || !petWindow || petWindow.isDestroyed()) { stopPetDrag(); return; }
+  const cursor = screen.getCursorScreenPoint();
+  // 光标没动就别碰窗口：窗口自己移动后 Chromium 会补发同位置的 pointermove，
+  // 反复 setPosition 会让透明窗口逐帧重新合成，看起来就是抖。
+  if (cursor.x === petDrag.cursorX && cursor.y === petDrag.cursorY) return;
+  const rawX = petDrag.windowX + (cursor.x - petDrag.cursorX);
+  const rawY = petDrag.windowY + (cursor.y - petDrag.cursorY);
+  const bounds = petWindow.getBounds();
+  const area = screen.getDisplayNearestPoint({ x: Math.round(cursor.x), y: Math.round(cursor.y) }).workArea;
+  // 拖动时至少留 90×64 在屏幕内，免得把桌宠丢到看不见的地方。
+  const grabWidth = Math.min(90, Math.round(bounds.width * 0.4));
+  const grabHeight = Math.min(64, Math.round(bounds.height * 0.4));
+  const x = Math.max(area.x - bounds.width + grabWidth, Math.min(area.x + area.width - grabWidth, rawX));
+  const y = Math.max(area.y - bounds.height + grabHeight, Math.min(area.y + area.height - grabHeight, rawY));
+  const nextX = Math.round(x);
+  const nextY = Math.round(y);
+  if (nextX === petDrag.lastX && nextY === petDrag.lastY) return;
+  petDrag.lastX = nextX;
+  petDrag.lastY = nextY;
+  // 固定尺寸移动：只改位置，避免拖拽过程中窗口被意外改尺寸而重新排版。
+  petWindow.setBounds({ x: nextX, y: nextY, width: bounds.width, height: bounds.height }, false);
+}
+
+function startPetDrag(_point) {
+  if (!petWindow || petWindow.isDestroyed()) return;
+  stopPetDrag();
+  const cursor = screen.getCursorScreenPoint();
+  const [x, y] = petWindow.getPosition();
+  petDrag = {
+    cursorX: cursor.x,
+    cursorY: cursor.y,
+    windowX: x,
+    windowY: y,
+    lastX: x,
+    lastY: y,
+  };
+  petDragTimer = setInterval(applyPetDrag, 16);
+}
+
+function stopPetDrag() {
+  if (petDragTimer) {
+    clearInterval(petDragTimer);
+    petDragTimer = 0;
+  }
+  if (!petDrag) return;
+  petDrag = null;
+  // 松手后再连着校正几帧尺寸：Windows 有时会在平移之后补一次原生 resize。
+  settlePetSize();
+  schedulePetStateWrite();
+}
+
+/** 连续三帧把外框锁回目标尺寸，把高 DPI 下迟到的 1~2px 换算吃掉。 */
+function settlePetSize() {
+  if (!petWindow || petWindow.isDestroyed()) return;
+  let pass = 0;
+  const correct = () => {
+    if (!petWindow || petWindow.isDestroyed()) return;
+    const bounds = petWindow.getBounds();
+    const target = petChatBounds ? petChatBounds.expanded : null;
+    const width = target?.width || PET_SIZE.width;
+    const height = target?.height || PET_SIZE.height;
+    if (bounds.width !== width || bounds.height !== height) {
+      petWindow.setBounds({ x: bounds.x, y: bounds.y, width, height }, false);
+    }
+    pass += 1;
+    if (pass < 3) setTimeout(correct, 70);
+  };
+  correct();
 }
 
 function registerIpc() {
@@ -372,32 +459,21 @@ function registerIpc() {
     petWindow.setAlwaysOnTop(Boolean(on), 'floating');
     return petWindow.isAlwaysOnTop();
   });
-  ipcMain.on('pet:drag-start', (event, point) => {
-    if (!petWindow || petWindow.isDestroyed()) return;
-    const cursor = screen.getCursorScreenPoint();
-    const [x, y] = petWindow.getPosition();
-    petDrag = {
-      cursorX: cursor.x,
-      cursorY: cursor.y,
-      windowX: x,
-      windowY: y,
-      pointerX: Number(point?.screenX) || cursor.x,
-      pointerY: Number(point?.screenY) || cursor.y,
-    };
+  ipcMain.on('pet:drag-start', (_event, point) => {
+    startPetDrag(point);
   });
-  ipcMain.on('pet:drag-move', (_event, point) => {
-    if (!petDrag || !petWindow || petWindow.isDestroyed()) return;
-    const cursor = screen.getCursorScreenPoint();
-    const x = petDrag.windowX + (cursor.x - petDrag.cursorX);
-    const y = petDrag.windowY + (cursor.y - petDrag.cursorY);
-    petWindow.setPosition(Math.round(x), Math.round(y), false);
+  ipcMain.on('pet:drag-move', () => {
+    if (!petDrag) return;
+    // The interval keeps the window following the pointer even if the
+    // renderer's pointermove stream stalls while the window travels.
+    applyPetDrag();
   });
   ipcMain.on('pet:drag-end', () => {
-    petDrag = null;
-    schedulePetStateWrite();
+    stopPetDrag();
   });
   ipcMain.on('pet:reset-placement', () => {
     if (!petWindow || petWindow.isDestroyed()) return;
+    stopPetDrag();
     const bounds = defaultPetBounds();
     const open = Boolean(petChatBounds);
     petChatBounds = null;
