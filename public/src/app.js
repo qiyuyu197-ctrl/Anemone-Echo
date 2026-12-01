@@ -1683,7 +1683,7 @@ function closeSheets({ except = '' } = {}) {
     if (!sheet.hidden) sheet.hidden = true;
   });
   if (dialogueWasOpen) stageChat?.closeSettings();
-  if (poemWasOpen) stageActor?.exitMonologue?.();
+  if (poemWasOpen) { stageActor?.setMouthMuted?.(false); stageActor?.exitMonologue?.(); }
   if (!except && !anyOpen) {
     $('#sheetBackdrop').hidden = true;
     document.body.classList.remove('has-sheet');
@@ -1995,6 +1995,8 @@ async function openPoem(language = state.poemLanguage) {
     renderPoemCharacter(character, entry, state.poemLanguage);
     if (state.characterById.get(character.id)?.hasModel) {
       stageActor?.enterMonologue();
+      // 抒情诗只展示诗页，不要让她跟着"念"——嘴保持闭合。
+      stageActor?.setMouthMuted?.(true);
     }
   } catch (error) {
     console.error(error);

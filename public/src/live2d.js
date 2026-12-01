@@ -740,7 +740,14 @@ export class Live2DActor {
     this.installOverlay(model);
     this.hideBackdropDrawables();
     model.internalModel?.on?.('afterMotionUpdate', () => {
-      if (model === this.model) this.hideBackdropDrawables();
+      if (model !== this.model) return;
+      this.hideBackdropDrawables();
+      // 独白 / 抒情诗时把嘴闭合：动作里带的口型是"念台词"，这里只需要安静的姿态。
+      if (this.mouthMuted) {
+        const core = model.internalModel?.coreModel;
+        const index = this.paramIndex('ParamMouthOpenY');
+        if (index >= 0) this.setParam(core, index, 0);
+      }
     });
     this.homeLoops = this.pickHomeLoops(model);
     this.bodyGroup = this.pickBodyGroup(model);
@@ -1155,6 +1162,15 @@ export class Live2DActor {
   async resumeLayers() {
     if (!this.active || !this.model || this.memoryMode || this.monologueMode) return;
     if (await this.attachLayers()) this.scheduleLayerRotation();
+  }
+
+  /** 独白 / 抒情诗时闭嘴：动作自带的口型会跟着念，用户不想要。 */
+  setMouthMuted(muted) {
+    this.mouthMuted = Boolean(muted);
+    if (!this.mouthMuted) return;
+    const core = this.model?.internalModel?.coreModel;
+    const index = this.paramIndex('ParamMouthOpenY');
+    if (core && index >= 0) this.setParam(core, index, 0);
   }
 
   async enterMonologue() {

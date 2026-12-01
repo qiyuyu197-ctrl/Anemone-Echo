@@ -500,7 +500,11 @@ export class MemoryTheater {
   sceneCaptionText(beat, line) {
     if (!beat) return '';
     const [primary, alternate] = this.language === 'cn' ? [beat.textCn, beat.text] : [beat.text, beat.textCn];
-    return String(primary?.[line] || alternate?.[line] || '');
+    // 只在整段缺少该语种时才整段回退；不能逐行回退——那样 CN 行数比 JP 少时，
+    // 多出来的那一行会把日语塞进中文气泡里（中日混编）。
+    const source = Array.isArray(primary) && primary.length ? primary : (Array.isArray(alternate) ? alternate : []);
+    const value = source[Number(line)];
+    return value == null ? '' : String(value);
   }
 
   captionLayout(cue) {
@@ -532,9 +536,24 @@ export class MemoryTheater {
     }
     const fontSize = size || (this.language === 'cn' ? 38 : 40);
     const width = message ? 900 : 640;
-    const textAlign = [1, 4, 7].includes(align) ? 'center' : [2, 5, 8].includes(align) ? 'right' : 'left';
+    let textAlign = [1, 4, 7].includes(align) ? 'center' : [2, 5, 8].includes(align) ? 'right' : 'left';
+    // 没有剧本坐标时（不少章节的 layout 是空的）要自己挑边：
+    // 按角色实际站的位置把字放到另一边，否则字和立绘会叠在一起。
+    const authored = Boolean(entry) || Boolean(timeline?.slots?.[`Left ${Number(cue.line) + 1}`]?.position)
+      || Boolean(timeline?.slots?.[`Right ${Number(cue.line) + 1}`]?.position);
+    let rightSide = this.root?.dataset?.side === 'right';
+    try {
+      const fit = this.visibleActor?.()?.lastFit;
+      const bounds = fit?.screenBounds;
+      const width = window.innerWidth || 1;
+      if (bounds && bounds.width > 0) {
+        const center = (bounds.x + bounds.width / 2) / width;
+        rightSide = center < 0.5;
+      }
+    } catch { /* 没有 actor 就用 data-side */ }
+    if (!message && rightSide) textAlign = 'right';
     return {
-      x, y, fontSize, width, textAlign, message,
+      x, y, fontSize, width, textAlign, message, authored, rightSide,
       left: (640 + x) / 1280 * 100,
       // Layout positions are the centre of the authored text block, not its
       // top edge.  Centering matters for slots whose text contains \n: two
@@ -656,6 +675,12 @@ export class MemoryTheater {
     node.style.setProperty('--mt-size', String(layout.fontSize));
     node.style.setProperty('--mt-width', `${(layout.width / 1280 * 100).toFixed(3)}%`);
     node.style.textAlign = layout.textAlign;
+    // 剧本没给坐标且角色在左边：改贴右边缘排，文字向左长，避免压在立绘上。
+    if (!layout.authored && layout.rightSide) {
+      node.style.left = 'auto';
+      node.style.right = '5.5%';
+      node.style.setProperty('--mt-width', '44%');
+    }
     if (layout.message) node.classList.add('is-message');
     if (cue.background?.active && Array.isArray(cue.background.color)) {
       node.classList.add('has-bg');
@@ -693,6 +718,34 @@ export class MemoryTheater {
     if (!this.root.classList.contains('is-scene-text')) return;
     // 整个字幕块里的行都算（包含日文/译文两个容器），别只看 #mtText。
     const nodes = [...(this.nodes.caption?.querySelectorAll('.memory-line') || [])];
+    if (!nodes.length) return;
+
+    // 1) 先在横向避开立绘：剧本坐标是给游戏的分辨率配的，窗口比例不同时
+    //    左侧字幕会正好压在她身上。按实际渲染盒判断，压到就换到另一边。
+    const bounds = this.visibleActor?.()?.lastFit?.screenBounds;
+    if (bounds && bounds.width > 0) {
+      const viewport = window.innerWidth || 1;
+      const actorLeft = bounds.x;
+      const actorRight = bounds.x + bounds.width;
+      for (const node of nodes) {
+        if (node.classList.contains('is-message') || node.dataset.sideLocked === '1') continue;
+        const rect = node.getBoundingClientRect();
+        const horizontal = rect.right > actorLeft + 24 && rect.left < actorRight - 24;
+        const vertical = rect.bottom > bounds.y && rect.top < bounds.y + bounds.height;
+        if (!horizontal || !vertical) continue;
+        const textCenter = rect.x + rect.width / 2;
+        const actorCenter = actorLeft + (actorRight - actorLeft) / 2;
+        const moveRight = textCenter < actorCenter;
+        node.style.left = moveRight ? 'auto' : '6%';
+        node.style.right = moveRight ? '6%' : 'auto';
+        node.style.textAlign = moveRight ? 'right' : 'left';
+        node.style.setProperty('--mt-width', '44%');
+        node.dataset.sideLocked = '1';
+        node.dataset.mirrored = moveRight ? 'right' : 'left';
+        void viewport;
+      }
+    }
+
     if (nodes.length < 2) return;
     for (const node of nodes) node.style.setProperty('--mt-shift', '0px');
     const items = nodes
@@ -762,6 +815,8 @@ export class MemoryTheater {
     if (Number.isFinite(x)) actorSide = Math.abs(x) < 2 ? '' : x > 0 ? 'right' : 'left';
     this.root.dataset.side = /right/i.test(actorSide) ? 'left' : /left/i.test(actorSide) ? 'right' : 'center';
     this.root.dataset.shot = /face/i.test(view) ? 'face' : 'chest';
+    // 镜头是 720ms 补间，字幕落位时角色还没走到位；等它停稳再量一次横向避让。
+    this.captionTimer(() => this.relaxSceneCaptionOverlap(), 900);
   }
 
   get sceneTimeline() {
