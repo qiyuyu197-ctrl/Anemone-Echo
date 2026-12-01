@@ -499,7 +499,7 @@
     linear-gradient(180deg, rgba(255, 252, 246, .7), rgba(248, 241, 230, .55)),
     url("/assets/gameui/game/panel-square.png") center / cover;
   box-shadow: 0 12px 30px rgba(48, 30, 20, .08);
-  max-height: calc(100vh - var(--topbar) - var(--dock) - 46px);
+  max-height: calc(100vh - var(--topbar) - var(--dock) - 176px);
 }
 .mem-char { border-radius: 4px; }
 .mem-char:hover { background: rgba(255, 251, 242, .8); }

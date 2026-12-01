@@ -1371,6 +1371,37 @@ function renderMemoryPage() {
   const read = Object.values(state.readMap || {}).reduce((sum, episodes) => sum + Object.keys(episodes || {}).length, 0);
   const progress = $('#memoryProgress');
   if (progress) progress.textContent = `${read} / ${total} 话已读`;
+  requestAnimationFrame(fitMemoryListHeight);
+}
+
+/**
+ * 回忆目录左栏要停在底栏以上，而它上方还有页头、搜索行和 22px 间距；
+ * 只按 100vh - 顶栏 - 底栏 算会多出一截，最后几位角色就藏到底栏下面，
+ * 必须整页往下滚才能看到。这里按左栏真正开始的位置算一次高度。
+ */
+function fitMemoryListHeight() {
+  const view = document.querySelector('#view-memory');
+  if (!view || view.hidden) return;
+  const aside = view.querySelector('.memory-characters');
+  if (!aside) return;
+  // 窄屏把左栏换成书籍下方的横向块，高度交给样式表。
+  if (!window.matchMedia('(min-width: 881px)').matches) {
+    aside.style.removeProperty('max-height');
+    return;
+  }
+  const main = document.querySelector('#main');
+  const footer = document.querySelector('.game-footer');
+  const footerHeight = footer?.getBoundingClientRect().height || 96;
+  // 左栏顶部在滚动容器里的位置不随页面滚动变化；逐层累加 offsetTop 最稳。
+  let top = aside.getBoundingClientRect().top;
+  if (main) {
+    let y = 0;
+    let node = aside;
+    while (node && node !== main) { y += node.offsetTop; node = node.offsetParent; }
+    if (node === main) top = y;
+  }
+  const available = Math.floor(window.innerHeight - top - footerHeight - 16);
+  aside.style.maxHeight = `${Math.max(240, available)}px`;
 }
 
 function openMemoryFor(characterId, episode = 1, beat = null) {
@@ -2290,7 +2321,7 @@ function bindStageWheel() {
   });
   window.addEventListener('pointercancel', () => { origin = null; });
   window.addEventListener('blur', () => { origin = null; closeStageWheel(); });
-  window.addEventListener('resize', () => closeStageWheel());
+  window.addEventListener('resize', () => { closeStageWheel(); fitMemoryListHeight(); });
   document.addEventListener('pointerdown', (event) => {
     if (event.button !== 2 && !event.target.closest('#stageActions, #btnStageActions')) closeStageWheel();
   });

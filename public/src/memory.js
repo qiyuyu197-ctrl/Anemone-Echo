@@ -88,6 +88,9 @@ export class MemoryTheater {
     this.particles = null;
     this.sceneTextCache = new Map();
     this.sceneCaptionTimers = new Set();
+    this.captionRelaxFrame = 0;
+    this.captionRelaxTimer = 0;
+    this.captionRelaxPending = 0;
     this.lastBgm = null;
     this.charFx = { whiteOut: 0, color: null, mask: 0 };
     this.nodes = {
@@ -368,6 +371,9 @@ export class MemoryTheater {
           if (kind === 'error') console.warn('[memory] actor', detail);
         },
       });
+      // 模型加载完 / 换构图后 fit() 会回调一次；字幕这时才第一次知道她
+      // 实际站在哪，必须重排，否则开场那几句会一直用旧位置判重。
+      this.actor.setHandlers({ onFit: () => this.scheduleCaptionRelax() });
     }
     this.actorInit ||= this.actor.init().catch((error) => {
       this.actorInit = null;
@@ -396,6 +402,7 @@ export class MemoryTheater {
     // The ticker may not have rendered since the model or camera changed.
     this.actor.renderNow();
     this.root.classList.add('has-live-actor');
+    this.scheduleCaptionRelax();
     this.audio.bindVoiceActor(this, this.visibleActor());
   }
 
@@ -675,12 +682,22 @@ export class MemoryTheater {
     node.style.setProperty('--mt-size', String(layout.fontSize));
     node.style.setProperty('--mt-width', `${(layout.width / 1280 * 100).toFixed(3)}%`);
     node.style.textAlign = layout.textAlign;
+    // 记下剧本原位，避让时每次都从原位重排——镜头移动后不能沿用上一次移动
+    // 过的 left/right，否则字会锁在错的一边。
+    node.dataset.mtHome = layout.message ? 'message' : layout.textAlign === 'right' ? 'right' : 'left';
+    node.dataset.mtLeft = node.style.getPropertyValue('--mt-left');
+    node.dataset.mtWidth = node.style.getPropertyValue('--mt-width');
+    node.dataset.mtAlign = layout.textAlign;
     // 剧本没给坐标且角色在左边：改贴右边缘排，文字向左长，避免压在立绘上。
     if (!layout.authored && layout.rightSide) {
       node.style.left = 'auto';
       node.style.right = '5.5%';
       node.style.setProperty('--mt-width', '44%');
+      node.dataset.mtHome = 'right';
+      node.dataset.mtRight = '5.5%';
+      node.dataset.mtWidth = '44%';
     }
+    node.dataset.mtAdjusted = '';
     if (layout.message) node.classList.add('is-message');
     if (cue.background?.active && Array.isArray(cue.background.color)) {
       node.classList.add('has-bg');
@@ -710,43 +727,82 @@ export class MemoryTheater {
   }
 
   /**
-   * 剧本里的字幕是按「每行一个槽位」绝对定位的，游戏按 720 高设计；窗口比例一变，
-   * 相邻两行就可能压在一起（中文换行更宽更高）。这里按实际渲染盒做一次垂直避让：
-   * 后面的行整体下移，保证行与行之间至少留 6px。
+   * 剧本里的字幕是按「每行一个槽位」绝对定位的，游戏按 720 高设计；窗口比
+   * 例一变，相邻两行就可能压在一起（中文换行更宽更高），或者正好落在她身上。
+   * 这里按实际渲染盒做两件事：
+   *  - 横向：先回到剧本原位；只有字真的压到「她本人」那一列时才收窄（优先），
+   *    收窄到连一行都放不下才换到另一侧。避让用的是以脸为中心的列，而不是
+   *    整只模型的包围盒——花、翅膀、武器会把包围盒撑满整屏，照它避让会把整块
+   *    字推到另一边、直接盖在她身上。
+   *  - 纵向：后面的行整体下移，保证行与行之间至少留 6px。
    */
   relaxSceneCaptionOverlap() {
     if (!this.root.classList.contains('is-scene-text')) return;
     // 整个字幕块里的行都算（包含日文/译文两个容器），别只看 #mtText。
     const nodes = [...(this.nodes.caption?.querySelectorAll('.memory-line') || [])];
     if (!nodes.length) return;
+    const containerWidth = Math.max(1, this.nodes.caption?.clientWidth || window.innerWidth || 1);
+    const margin = Math.max(16, containerWidth * 0.02);
+    this.restoreSceneCaptionOrigins(nodes);
 
-    // 1) 先在横向避开立绘：剧本坐标是给游戏的分辨率配的，窗口比例不同时
-    //    左侧字幕会正好压在她身上。按实际渲染盒判断，压到就换到另一边。
-    const bounds = this.visibleActor?.()?.lastFit?.screenBounds;
-    if (bounds && bounds.width > 0) {
-      const viewport = window.innerWidth || 1;
-      const actorLeft = bounds.x;
-      const actorRight = bounds.x + bounds.width;
+    const fit = this.visibleActor?.()?.lastFit;
+    let box = fit?.personScreenBounds || fit?.screenBounds;
+    if (box && box.width > 0) {
+      // 没有脸部包围盒时退回整只模型：花/翅膀可能把盒子撑满整屏，按它避让
+      // 会把字挤得没法读，所以最多按屏幕中间 46% 认作"她"。
+      if (box.width > containerWidth * 0.46) {
+        const center = box.x + box.width * 0.5;
+        box = {
+          x: center - containerWidth * 0.23,
+          y: box.y,
+          width: containerWidth * 0.46,
+          height: box.height,
+        };
+      }
+      const boxLeft = box.x;
+      const boxRight = box.x + box.width;
+      const minSide = containerWidth * 0.24;
+      const maxSide = containerWidth * 0.6;
       for (const node of nodes) {
-        if (node.classList.contains('is-message') || node.dataset.sideLocked === '1') continue;
+        if (node.classList.contains('is-message')) continue;
+        const home = node.dataset.mtHome === 'right' ? 'right' : 'left';
         const rect = node.getBoundingClientRect();
-        const horizontal = rect.right > actorLeft + 24 && rect.left < actorRight - 24;
-        const vertical = rect.bottom > bounds.y && rect.top < bounds.y + bounds.height;
-        if (!horizontal || !vertical) continue;
-        const textCenter = rect.x + rect.width / 2;
-        const actorCenter = actorLeft + (actorRight - actorLeft) / 2;
-        const moveRight = textCenter < actorCenter;
-        node.style.left = moveRight ? 'auto' : '6%';
-        node.style.right = moveRight ? '6%' : 'auto';
-        node.style.textAlign = moveRight ? 'right' : 'left';
-        node.style.setProperty('--mt-width', '44%');
-        node.dataset.sideLocked = '1';
-        node.dataset.mirrored = moveRight ? 'right' : 'left';
-        void viewport;
+        const vertical = rect.bottom > box.y + 8 && rect.top < box.y + box.height - 8;
+        if (!vertical) continue;
+        const inside = rect.right > boxLeft - margin && rect.left < boxRight + margin;
+        if (!inside) continue;
+        const leftRoom = boxLeft - margin - rect.left;
+        const rightRoom = rect.right - boxRight - margin;
+        const flipLeftRoom = boxLeft - 2 * margin;
+        const flipRightRoom = containerWidth - boxRight - 2 * margin;
+        let side = home;
+        let cap = home === 'left' ? leftRoom : rightRoom;
+        if (cap < minSide) {
+          const other = home === 'left' ? flipRightRoom : flipLeftRoom;
+          if (other > cap) {
+            side = home === 'left' ? 'right' : 'left';
+            cap = other;
+          }
+        }
+        cap = Math.max(140, Math.min(Math.floor(cap), maxSide));
+        if (side === home) {
+          // 留在剧本这一侧：只收窄，别动她的锚点和对齐。
+          node.style.maxWidth = `${cap}px`;
+        } else if (side === 'left') {
+          node.style.left = `${Math.round(margin)}px`;
+          node.style.right = 'auto';
+          node.style.textAlign = 'left';
+          node.style.maxWidth = `${cap}px`;
+        } else {
+          node.style.left = 'auto';
+          node.style.right = `${Math.round(margin)}px`;
+          node.style.textAlign = 'right';
+          node.style.maxWidth = `${cap}px`;
+        }
+        node.dataset.mtAdjusted = side;
       }
     }
 
-    if (nodes.length < 2) return;
     for (const node of nodes) node.style.setProperty('--mt-shift', '0px');
     const items = nodes
       .filter((node) => !node.classList.contains('is-message'))
@@ -765,11 +821,50 @@ export class MemoryTheater {
       }
     }
     if (shifted) this.root.dataset.captionRelaxed = String(shifted);
+    else delete this.root.dataset.captionRelaxed;
+  }
+
+  /** 把每一行恢复到剧本给的原位（left/top/width/对齐），再做避让。 */
+  restoreSceneCaptionOrigins(nodes) {
+    for (const node of nodes) {
+      if (node.classList.contains('is-message')) continue;
+      const home = node.dataset.mtHome === 'right' ? 'right' : 'left';
+      node.style.removeProperty('max-width');
+      node.style.setProperty('--mt-shift', '0px');
+      if (node.dataset.mtWidth) node.style.setProperty('--mt-width', node.dataset.mtWidth);
+      if (home === 'right') {
+        node.style.left = 'auto';
+        node.style.right = node.dataset.mtRight || '5.5%';
+        node.style.textAlign = 'right';
+      } else if (node.dataset.mtLeft) {
+        node.style.left = node.dataset.mtLeft;
+        node.style.right = 'auto';
+        node.style.textAlign = node.dataset.mtAlign || 'left';
+      } else {
+        node.style.removeProperty('left');
+        node.style.right = 'auto';
+        node.style.textAlign = node.dataset.mtAlign || 'left';
+      }
+      node.dataset.mtAdjusted = '';
+    }
+  }
+
+  /** 一帧内合并多次重排请求（模型 fit、字幕入场、镜头补间都会来). */
+  scheduleCaptionRelax() {
+    if (this.captionRelaxPending) return;
+    this.captionRelaxPending = requestAnimationFrame(() => {
+      this.captionRelaxPending = 0;
+      this.relaxSceneCaptionOverlap();
+    });
   }
 
   clearSceneCaptions() {
     this.clearCaptionTimers();
     clearTimeout(this.captionRelaxTimer);
+    if (this.captionRelaxPending) {
+      cancelAnimationFrame(this.captionRelaxPending);
+      this.captionRelaxPending = 0;
+    }
     this.captionSlots.clear();
     this.nodes.text?.replaceChildren();
     this.nodes.caption?.classList.remove('is-in');

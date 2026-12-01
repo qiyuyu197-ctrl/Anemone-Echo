@@ -38,6 +38,13 @@ const FADE = Object.freeze({
 // shrink the character in the fit.
 const EFFECT_DRAWABLE = /^(?:ef(?:[_\d]|$)|effect(?:[_\d]|$)|skill(?:[_\d]|$)|ring(?:[_\d]|$)|light(?:[_\d]|$)|bg(?:[_\d]|$)|background(?:[_\d]|$)|backdrop(?:[_\d]|$)|flower(?:[_\d]|$)|kumo|moya|stage(?:[_\d]|$)|ground(?:[_\d]|$))/i;
 
+// Head/face drawables used as the "person column" for memory caption layout.
+// Models name the eyes/face very differently ("face", "kao", "eyewhite_L",
+// "eye_white_L", "eyeball_L"...), so accept all of those; hair and head
+// silhouettes are deliberately excluded because they are much wider than she
+// actually is and would make the captions wrap for no reason.
+const FACE_DRAWABLE = /^(?:face|kao|eyewhite_[lr]|eye_white_[lr]|eyeballb?_[lr])$/i;
+
 const HOME_LOOP_ORDER = ['HomeIdle', 'Loop2', 'Loop3', 'Loop4'];
 
 let runtimePromise = null;
@@ -213,6 +220,12 @@ export class Live2DActor {
     this.mouth = 0;
     this.mouthTarget = 0;
     this.mouthShape = 0;
+    // 独白 / 抒情诗只摆姿态，不"念"台词：置位后所有口型参数都被压回 0。
+    this.mouthMuted = false;
+    this.mouthParams = [];
+    // 角色脸部的模型坐标包围盒（fit() 里换算成屏幕上的"人"一列），
+    // 字幕避让用它，而不是整只模型（花、武器、特效会把包围盒撑得很宽）。
+    this.faceLocalBox = null;
     this.focusTracks = new Map();
     this.nextIdleActionAt = performance.now() + 9_000 + Math.random() * 9_000;
     this.appearAt = 0;
@@ -606,11 +619,44 @@ export class Live2DActor {
     const renderedHeight = rotatedHeight * scale;
     this.model.scale.set(scale);
     this.model.rotation = radians;
+    const screenBounds = {
+      x: centerX - renderedWidth * 0.5,
+      y: centerY - renderedHeight * 0.5,
+      width: renderedWidth,
+      height: renderedHeight,
+    };
+    // 回忆字幕要避开的是"她本人"，不是她身边那一大团花、翅膀或武器：
+    // 整只模型的 visibleDrawableBounds 会把特效也算进去，宽度能撑满整屏，
+    // 按它避让反而会把字幕推到角色身上。这里以脸部包围盒为中心取一列。
+    let personScreenBounds = null;
+    if (memory) {
+      if (!this.faceLocalBox) {
+        this.faceLocalBox = this.visibleDrawableBounds(this.model, {
+          only: FACE_DRAWABLE,
+        }) || null;
+      }
+      if (this.faceLocalBox) {
+        const face = this.faceLocalBox;
+        const faceX = face.x + face.width * 0.5;
+        const faceY = face.y + face.height * 0.5;
+        const screenFaceX = this.model.position.x
+          + (cos * (faceX - pivotX) - sin * (faceY - pivotY)) * scale;
+        const faceWidth = face.width * scale;
+        const half = Math.max(faceWidth * 1.9, renderedHeight * 0.155, 80);
+        personScreenBounds = {
+          x: screenFaceX - half,
+          y: screenBounds.y,
+          width: half * 2,
+          height: screenBounds.height,
+        };
+      }
+    }
     this.lastFit = {
       displayScale: this.displayScale, focus: { ...this.focus }, scale, autoFitScale,
       layoutMode: memory ? 'memory' : 'myPage',
       localBounds: { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height },
-      screenBounds: { x: centerX - renderedWidth * 0.5, y: centerY - renderedHeight * 0.5, width: renderedWidth, height: renderedHeight },
+      screenBounds,
+      personScreenBounds,
       viewport: { width, height },
     };
     this.emitFit();
@@ -725,6 +771,8 @@ export class Live2DActor {
     this.mouth = this.mouthShape = this.mouthTarget = 0;
     this.memoryMode = false;
     this.monologueMode = false;
+    this.mouthMuted = false;
+    this.faceLocalBox = null;
     this.expressionMood = '';
     this.expressionFlags = 0;
     this.expressionMix = null;
@@ -742,12 +790,10 @@ export class Live2DActor {
     model.internalModel?.on?.('afterMotionUpdate', () => {
       if (model !== this.model) return;
       this.hideBackdropDrawables();
-      // 独白 / 抒情诗时把嘴闭合：动作里带的口型是"念台词"，这里只需要安静的姿态。
-      if (this.mouthMuted) {
-        const core = model.internalModel?.coreModel;
-        const index = this.paramIndex('ParamMouthOpenY');
-        if (index >= 0) this.setParam(core, index, 0);
-      }
+      // 独白 / 抒情诗只摆姿态：动作里自带的"念台词"口型全部压回 0，
+      // 包括 MouthOpen / MouthForm / MouthSize / JawOpen，只闭嘴不够——
+      // 口型形变也会让嘴看起来在动。
+      if (this.mouthMuted) this.muteMouthParams(model.internalModel?.coreModel);
     });
     this.homeLoops = this.pickHomeLoops(model);
     this.bodyGroup = this.pickBodyGroup(model);
@@ -1168,9 +1214,20 @@ export class Live2DActor {
   setMouthMuted(muted) {
     this.mouthMuted = Boolean(muted);
     if (!this.mouthMuted) return;
-    const core = this.model?.internalModel?.coreModel;
-    const index = this.paramIndex('ParamMouthOpenY');
-    if (core && index >= 0) this.setParam(core, index, 0);
+    this.mouth = this.mouthShape = this.mouthTarget = 0;
+    this.muteMouthParams(this.model?.internalModel?.coreModel);
+  }
+
+  /** 把动作 / 音频分析器推动的所有口型参数压回 0（独白与抒情诗用）。 */
+  muteMouthParams(core = this.model?.internalModel?.coreModel) {
+    if (!core) return;
+    for (const index of this.mouthParams || []) this.setParam(core, index, 0);
+    // 模型没有 LipSync 组时 mouthParams 可能为空，至少兜住常见的嘴。
+    if (!this.mouthParams?.length) {
+      for (const id of ['ParamMouthOpenY', 'ParamMouthForm', 'ParamMouthSize', 'ParamJawOpen']) {
+        this.setParam(core, this.paramIndex(id), 0);
+      }
+    }
   }
 
   async enterMonologue() {
@@ -1236,7 +1293,7 @@ export class Live2DActor {
       if (!this.memoryFraming) {
         const body = this.visibleDrawableBounds(this.model, { bodyOnly: true });
         if (!body) return;
-        const face = this.visibleDrawableBounds(this.model, { only: /^(face|kao|eyewhite_[lr])$/i });
+        const face = this.visibleDrawableBounds(this.model, { only: FACE_DRAWABLE });
         this.memoryFraming = {
           body,
           x: face ? face.x + face.width * 0.5 : body.x + body.width * 0.5,
@@ -1638,6 +1695,10 @@ export class Live2DActor {
     const jawOpen = this.paramIndex('ParamJawOpen');
     const authoredMouth = lipSyncIds.map((id) => this.paramIndex(String(id))).filter((index) => index >= 0 && index !== mouthForm);
     const mouthOpen = authoredMouth.length ? authoredMouth : [this.paramIndex('ParamMouthOpenY'), jawOpen].filter((index) => index >= 0);
+    // 闭嘴时要把所有会改变嘴形的参数一起按住：只关 MouthOpen 时，动作里的
+    // MouthForm / MouthSize 仍会让嘴一张一合。
+    const muteIds = ['ParamMouthOpenY', 'ParamMouthForm', 'ParamMouthSize', 'ParamJawOpen', ...lipSyncIds.map(String)];
+    this.mouthParams = [...new Set(muteIds.map((id) => this.paramIndex(id)).filter((index) => index >= 0))];
     this.lastOverlayAt = performance.now();
     const handler = () => {
       // The outgoing model can still draw while its replacement prepares.
@@ -1674,7 +1735,12 @@ export class Live2DActor {
         } catch { /* noop */ }
       }
       this.applyExpression(core, now);
-      const mouth = this.mouthValue(dt);
+      if (this.mouthMuted) {
+        this.mouth = 0;
+        this.mouthShape = 0;
+        this.mouthTarget = 0;
+      }
+      const mouth = this.mouthMuted ? 0 : this.mouthValue(dt);
       if (mouth > 0.004) {
         const open = Math.min(0.92, mouth * 0.94);
         try {
