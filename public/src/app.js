@@ -34,6 +34,9 @@ const PAGE_META = {
   sync: { kicker: 'GAME ↔ LIBRARY', title: '角色同步检查' },
 };
 
+const PLAYLIST_STORE = 'customPlaylists';
+const PLAYLIST_ACTIVE_STORE = 'playlistId';
+
 const state = {
   boot: null,
   characters: [],
@@ -66,6 +69,12 @@ const state = {
   readMap: Storage.read('memoryRead', {}),
   memoryPosition: Storage.read('memoryPosition', null),
   memoryCharacterId: '',
+  playlists: readPlaylists(),
+  playlistId: Storage.read('playlistId', '') || '',
+  playlistAdding: '',
+  playlistPickSong: 0,
+  songQueue: null,
+  queuePlaylistId: '',
   songFilter: 'ja',
   archiveFilter: 'all',
   archiveQuery: '',
@@ -950,18 +959,22 @@ function nextSong(direction = 1, { autoplay = true } = {}) {
     return;
   }
   if (!state.songs.length) return;
-  const list = state.songs;
+  // 从歌单播起来时，下一首/上一首在歌单里循环；否则走整个曲库。
+  const list = queueSongList() || state.songs;
   const index = list.findIndex((song) => String(song.number) === String(state.songId));
   const next = list[(index + direction + list.length) % list.length];
   playSongEntry(next, { autoplay });
 }
 
-function playSongEntry(song, { autoplay = true } = {}) {
+function playSongEntry(song, { autoplay = true, queue, playlistId = '' } = {}) {
   if (!song) return;
+  // queue 显式传入 null 才是"切回整个曲库"；缺省时保留当前队列（next/prev 用）。
+  if (queue !== undefined) setSongQueue(queue, playlistId);
   const previousPlaying = audio?.songPlaying;
   applySong(song, { autoplay: autoplay || previousPlaying, force: true });
   state.route = 'songs' === state.route ? 'songs' : state.route;
   updateActiveSongCard();
+  if (state.route === 'songs') renderPlaylistHead(currentPlaylist());
 }
 
 /* ---- NetEase online playback -------------------------------------------- */
@@ -1222,49 +1235,448 @@ function bindNeteasePage() {
   neteasePage.mount();
 }
 
-function renderSongsPage() {
-  const host = $('#songGrid');
-  if (!host) return;
-  const query = ($('#songSearch')?.value || '').trim().toLowerCase();
-  const language = state.language;
-  const filtered = state.songs.filter((song) => {
-    if (!query) return true;
-    const char = characterForSong(song);
-    return [
-      song.title?.ja, song.title?.en,
-      song.artist?.ja, song.artist?.en,
-      song.characterId, char?.name,
-    ].filter(Boolean).some((value) => String(value).toLowerCase().includes(query));
-  });
-  const eyebrow = $('#view-songs .section-head .eyebrow');
-  if (eyebrow) eyebrow.textContent = `CHARACTER SONGS · ${state.songs.length} TRACKS`;
-  const summary = $('#songSummary');
-  if (summary) {
-    summary.innerHTML = `
-      <span><b>${state.songs.length}</b> 首角色曲</span>
-      <span><b>${new Set(state.songs.map((song) => song.characterId)).size}</b> 位演唱者</span>
-      <span><b>${state.songs.filter((song) => song.audio?.[language]).length}</b> 首有 ${language === 'ja' ? '日本語' : 'English'} 音轨</span>
-    `;
+/* ---- custom playlists (bundled character songs) -------------------------- */
+
+/** localStorage 里只存 { id, name, songs:[number], createdAt, updatedAt }。 */
+function readPlaylists() {
+  const raw = Storage.read(PLAYLIST_STORE, []);
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item) => item && typeof item === 'object')
+    .map((item) => {
+      const id = String(item.id || '').trim();
+      const name = String(item.name || '').trim().slice(0, 40);
+      if (!id || !name) return null;
+      const songs = [...new Set((Array.isArray(item.songs) ? item.songs : [])
+        .map((value) => Number(value))
+        .filter((value) => Number.isInteger(value) && value > 0))];
+      return {
+        id,
+        name,
+        songs,
+        createdAt: Number(item.createdAt) || Date.now(),
+        updatedAt: Number(item.updatedAt) || Date.now(),
+      };
+    })
+    .filter(Boolean);
+}
+
+function savePlaylists() {
+  Storage.write(PLAYLIST_STORE, state.playlists);
+}
+
+function playlistById(id) {
+  return state.playlists.find((playlist) => playlist.id === id) || null;
+}
+
+function playlistSongs(playlist) {
+  if (!playlist) return [];
+  return playlist.songs
+    .map((number) => state.songByNumber.get(String(number)))
+    .filter(Boolean);
+}
+
+function playlistHasSong(playlist, number) {
+  return Boolean(playlist?.songs.includes(Number(number)));
+}
+
+function playlistCover(playlist) {
+  const song = playlistSongs(playlist)[0];
+  return song ? thumbOf(characterForSong(song)) : '';
+}
+
+function playlistDuration(playlist) {
+  return playlistSongs(playlist).reduce((total, song) => total + (Number(song.duration) || 0), 0);
+}
+
+function playlistQueueNumbers(playlist) {
+  return playlist ? playlist.songs.filter((number) => state.songByNumber.has(String(number))) : [];
+}
+
+function createPlaylist(name, songs = []) {
+  const clean = String(name || '').trim().slice(0, 40);
+  if (!clean) return null;
+  const playlist = {
+    id: `pl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+    name: clean,
+    songs: [...new Set(songs.map(Number).filter((value) => Number.isInteger(value) && value > 0))],
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+  };
+  state.playlists = [playlist, ...state.playlists];
+  savePlaylists();
+  return playlist;
+}
+
+function patchPlaylist(id, patch = {}) {
+  const playlist = playlistById(id);
+  if (!playlist) return null;
+  if (patch.name != null) {
+    const name = String(patch.name).trim().slice(0, 40);
+    if (!name) return null;
+    playlist.name = name;
   }
-  if (!filtered.length) {
-    host.innerHTML = '<div class="missing-empty">没有找到符合条件的曲目。</div>';
+  if (Array.isArray(patch.songs)) {
+    playlist.songs = [...new Set(patch.songs.map(Number).filter((value) => Number.isInteger(value) && value > 0))];
+  }
+  playlist.updatedAt = Date.now();
+  savePlaylists();
+  if (state.queuePlaylistId === id) state.songQueue = [...playlist.songs];
+  return playlist;
+}
+
+function deletePlaylist(id) {
+  const playlist = playlistById(id);
+  if (!playlist) return;
+  state.playlists = state.playlists.filter((item) => item.id !== id);
+  if (state.playlistId === id) {
+    state.playlistId = '';
+    Storage.write(PLAYLIST_ACTIVE_STORE, '');
+  }
+  if (state.playlistAdding === id) state.playlistAdding = '';
+  if (state.queuePlaylistId === id) {
+    state.songQueue = null;
+    state.queuePlaylistId = '';
+  }
+  savePlaylists();
+}
+
+function addSongToPlaylist(id, number) {
+  const playlist = playlistById(id);
+  const value = Number(number);
+  if (!playlist || !Number.isInteger(value) || value <= 0) return false;
+  if (playlist.songs.includes(value)) return false;
+  playlist.songs.push(value);
+  playlist.updatedAt = Date.now();
+  savePlaylists();
+  if (state.queuePlaylistId === id) state.songQueue = [...playlist.songs];
+  return true;
+}
+
+function removeSongFromPlaylist(id, number) {
+  const playlist = playlistById(id);
+  const value = Number(number);
+  if (!playlist) return false;
+  const next = playlist.songs.filter((item) => item !== value);
+  if (next.length === playlist.songs.length) return false;
+  return Boolean(patchPlaylist(id, { songs: next }));
+}
+
+function movePlaylistSong(id, number, direction) {
+  const playlist = playlistById(id);
+  const value = Number(number);
+  if (!playlist) return false;
+  const from = playlist.songs.indexOf(value);
+  const to = from + (direction < 0 ? -1 : 1);
+  if (from < 0 || to < 0 || to >= playlist.songs.length) return false;
+  const songs = [...playlist.songs];
+  [songs[from], songs[to]] = [songs[to], songs[from]];
+  return Boolean(patchPlaylist(id, { songs }));
+}
+
+function setSongQueue(numbers, playlistId = '') {
+  const list = Array.isArray(numbers)
+    ? numbers.map(Number).filter((value) => Number.isInteger(value) && state.songByNumber.has(String(value)))
+    : [];
+  state.songQueue = list.length ? list : null;
+  state.queuePlaylistId = list.length ? String(playlistId || '') : '';
+}
+
+function queueSongList() {
+  if (!Array.isArray(state.songQueue) || !state.songQueue.length) return null;
+  return state.songQueue.map((number) => state.songByNumber.get(String(number))).filter(Boolean);
+}
+
+function currentPlaylist() {
+  const playlist = playlistById(state.playlistId);
+  return playlist || null;
+}
+
+function selectPlaylist(id) {
+  state.playlistId = playlistById(id) ? String(id) : '';
+  state.playlistAdding = '';
+  Storage.write(PLAYLIST_ACTIVE_STORE, state.playlistId);
+  renderSongsPage();
+}
+
+function songMatchesQuery(song, query) {
+  if (!query) return true;
+  const char = characterForSong(song);
+  return [
+    song.title?.ja, song.title?.en,
+    song.artist?.ja, song.artist?.en,
+    song.characterId, char?.name,
+  ].filter(Boolean).some((value) => String(value).toLowerCase().includes(query));
+}
+
+function renderSongsPage() {
+  if (!state.playlistId || !playlistById(state.playlistId)) {
+    state.playlistId = '';
+    Storage.write(PLAYLIST_ACTIVE_STORE, '');
+  }
+  if (state.playlistAdding && !playlistById(state.playlistAdding)) state.playlistAdding = '';
+  const createForm = $('#playlistCreateForm');
+  const newButton = $('#btnPlaylistNew');
+  if (createForm) createForm.hidden = true;
+  if (newButton) newButton.hidden = false;
+  renderPlaylistRail();
+  renderPlaylistHead(currentPlaylist());
+  renderSongResults();
+  requestAnimationFrame(fitMemoryListHeight);
+}
+
+function renderPlaylistRail() {
+  const list = $('#playlistList');
+  const count = $('#playlistCount');
+  if (count) count.textContent = String(state.playlists.length);
+  const allButton = $('#btnPlaylistAll');
+  if (allButton) {
+    allButton.classList.toggle('is-active', !state.playlistId);
+    allButton.setAttribute('aria-current', String(!state.playlistId));
+  }
+  const allCount = $('#playlistAllCount');
+  if (allCount) allCount.textContent = `${state.songs.length} 首`;
+  if (!list) return;
+  list.innerHTML = state.playlists.length
+    ? state.playlists.map((playlist) => {
+      const cover = playlistCover(playlist);
+      const active = playlist.id === state.playlistId;
+      return `
+        <button type="button" class="playlist-row${active ? ' is-active' : ''}" data-playlist-id="${esc(playlist.id)}" aria-current="${active}">
+          <span class="playlist-row__cover">${cover ? `<img src="${esc(cover)}" alt="" loading="lazy" draggable="false">` : '<span class="playlist-row__note">♪</span>'}</span>
+          <span class="playlist-row__copy"><strong>${esc(playlist.name)}</strong><em>${playlist.songs.length} 首</em></span>
+          <span class="playlist-row__play" aria-hidden="true">›</span>
+        </button>
+      `;
+    }).join('')
+    : '<p class="playlist-empty">还没有歌单。把喜欢的角色曲收进来，就是一张自己的抒情诗合辑。</p>';
+}
+
+function renderPlaylistHead(playlist) {
+  const head = $('#playlistHead');
+  const banner = $('#playlistBanner');
+  if (!head) return;
+  head.hidden = !playlist;
+  if (!playlist) {
+    if (banner) banner.hidden = true;
     return;
   }
-  host.innerHTML = filtered.map((song) => {
+  const songs = playlistSongs(playlist);
+  const singers = new Set(songs.map((song) => song.characterId)).size;
+  const cover = playlistCover(playlist);
+  const coverHost = $('#playlistHeadCover');
+  if (coverHost) {
+    coverHost.innerHTML = cover
+      ? `<img src="${esc(cover)}" alt="" draggable="false">`
+      : '<span class="playlist-head__note">♪</span>';
+  }
+  const nameNode = $('#playlistHeadName');
+  if (nameNode) nameNode.textContent = playlist.name;
+  const meta = $('#playlistHeadMeta');
+  if (meta) {
+    const queueHint = state.queuePlaylistId === playlist.id ? ' · 正在作为播放队列' : '';
+    meta.textContent = `${playlist.songs.length} 首 · ${singers} 位演唱者 · ${fmtTime(playlistDuration(playlist))}${queueHint}`;
+  }
+  const playButton = $('#btnPlaylistPlay');
+  if (playButton) playButton.disabled = !songs.length;
+  const renameForm = $('#playlistRenameForm');
+  if (renameForm) renameForm.hidden = true;
+  const deleteButton = $('#btnPlaylistDelete');
+  if (deleteButton) {
+    clearTimeout(playlistDeleteTimer);
+    deleteButton.classList.remove('is-armed');
+    deleteButton.textContent = '删除歌单';
+  }
+  const addingTo = playlistById(state.playlistAdding);
+  if (banner) {
+    banner.hidden = !addingTo;
+    const text = $('#playlistBannerText');
+    if (text && addingTo) text.textContent = `正在添加到「${addingTo.name}」 · 点歌曲右侧的 ＋ 加入`;
+  }
+}
+
+function renderSongResults() {
+  const host = $('#songGrid');
+  if (!host) return;
+  const playlist = currentPlaylist();
+  const addingTo = playlistById(state.playlistAdding);
+  const playlistView = Boolean(playlist && !addingTo);
+  const target = playlist || addingTo;
+  const inPlaylist = (song) => Boolean(target && playlistHasSong(target, song.number));
+  const query = ($('#songSearch')?.value || '').trim().toLowerCase();
+  const language = state.language;
+  const source = playlistView ? playlistSongs(playlist) : state.songs;
+  const filtered = source.filter((song) => songMatchesQuery(song, query));
+  const eyebrow = $('#view-songs .section-head .eyebrow');
+  if (eyebrow) eyebrow.textContent = `CHARACTER SONGS · ${state.songs.length} TRACKS`;
+  host.classList.toggle('is-playlist', playlistView);
+  host.classList.toggle('is-adding', Boolean(addingTo));
+  const summary = $('#songSummary');
+  if (summary) {
+    if (playlistView) {
+      const singers = new Set(playlistSongs(playlist).map((song) => song.characterId)).size;
+      summary.innerHTML = `
+        <span><b>${playlist.songs.length}</b> 首 · ${singers} 位演唱者</span>
+        <span>总时长 <b>${fmtTime(playlistDuration(playlist))}</b></span>
+        ${query ? `<span>筛选出 <b>${filtered.length}</b> 首</span>` : ''}
+      `;
+    } else if (addingTo) {
+      summary.innerHTML = `
+        <span>正在为 <b>${esc(addingTo.name)}</b> 选歌 · 点右侧 ＋ 加入</span>
+        <span>已有 <b>${addingTo.songs.length}</b> 首</span>
+      `;
+    } else {
+      summary.innerHTML = `
+        <span><b>${state.songs.length}</b> 首角色曲</span>
+        <span><b>${new Set(state.songs.map((song) => song.characterId)).size}</b> 位演唱者</span>
+        <span><b>${state.songs.filter((song) => song.audio?.[language]).length}</b> 首有 ${language === 'ja' ? '日本語' : 'English'} 音轨</span>
+      `;
+    }
+  }
+  if (!filtered.length) {
+    host.innerHTML = playlistView
+      ? `<div class="missing-empty">${query ? '这张歌单里没有匹配的歌。' : '歌单还没有歌曲。点「添加歌曲」把喜欢的曲目收进来。'}</div>`
+      : '<div class="missing-empty">没有找到符合条件的曲目。</div>';
+    return;
+  }
+  host.innerHTML = filtered.map((song, index) => {
     const char = characterForSong(song);
+    const number = String(song.number);
+    const active = number === state.songId && !onlinePlayback && !localPlayback;
+    const added = inPlaylist(song);
+    const queueIndex = playlistView ? playlist.songs.indexOf(Number(song.number)) : -1;
+    const tools = playlistView
+      ? `<span class="song-card__tools">
+           <button type="button" class="song-tool" data-playlist-move="-1" data-playlist-song="${number}" title="上移" aria-label="上移" ${queueIndex <= 0 ? 'disabled' : ''}>↑</button>
+           <button type="button" class="song-tool" data-playlist-move="1" data-playlist-song="${number}" title="下移" aria-label="下移" ${queueIndex >= playlist.songs.length - 1 ? 'disabled' : ''}>↓</button>
+           <button type="button" class="song-tool song-tool--remove" data-playlist-remove="${number}" title="移出歌单" aria-label="移出歌单">×</button>
+         </span>`
+      : `<span class="song-card__tools">
+           <button type="button" class="song-tool song-tool--add${added ? ' is-added' : ''}" data-song-add="${number}" title="${added ? `已在「${esc(target.name)}」` : '加入歌单'}" aria-label="加入歌单">${added ? '✓' : '＋'}</button>
+         </span>`;
     return `
-      <article class="song-card${String(song.number) === state.songId ? ' is-active' : ''}" data-song="${song.number}" tabindex="0" role="button" aria-label="播放 ${esc(songTitle(song, language))}">
-        <span class="song-card__index">${String(song.number).padStart(3, '0')}</span>
+      <article class="song-card${active ? ' is-active' : ''}${playlistView ? ' is-queue' : ''}" data-song="${number}" tabindex="0" role="button" aria-label="播放 ${esc(songTitle(song, language))}">
+        <span class="song-card__index">${playlistView ? String(index + 1).padStart(2, '0') : String(song.number).padStart(3, '0')}</span>
         <span class="song-card__cover"><img src="${esc(thumbOf(char))}" alt="" loading="lazy" draggable="false"></span>
         <div class="song-card__info">
           <strong>${esc(songTitle(song, language))}</strong>
           <span>${esc(songArtist(song, language))} · ${esc(char?.name || song.characterId)}</span>
         </div>
-        <span class="song-card__beat" aria-hidden="true"><i></i><i></i><i></i></span>
+        ${tools}
+        ${playlistView ? '' : '<span class="song-card__beat" aria-hidden="true"><i></i><i></i><i></i></span>'}
       </article>
     `;
   }).join('');
   updateActiveSongCard();
+}
+
+function renderPlaylistPicker() {
+  const number = Number(state.playlistPickSong);
+  const song = state.songByNumber.get(String(number));
+  const title = $('#playlistPickSong');
+  if (title) {
+    title.textContent = song
+      ? `${songTitle(song)} · ${songArtist(song)} · ${characterForSong(song)?.name || song.characterId}`
+      : '—';
+  }
+  const host = $('#playlistPickList');
+  if (!host) return;
+  host.innerHTML = state.playlists.length
+    ? state.playlists.map((playlist) => {
+      const has = playlistHasSong(playlist, number);
+      const cover = playlistCover(playlist);
+      return `
+        <button type="button" class="playlist-pick${has ? ' is-added' : ''}" data-pick-playlist="${esc(playlist.id)}" ${has ? 'aria-disabled="true"' : ''}>
+          <span class="playlist-pick__cover">${cover ? `<img src="${esc(cover)}" alt="" loading="lazy" draggable="false">` : '<span class="playlist-pick__note">♪</span>'}</span>
+          <span class="playlist-pick__copy"><strong>${esc(playlist.name)}</strong><em>${playlist.songs.length} 首</em></span>
+          <span class="playlist-pick__action">${has ? '已在' : '加入'}</span>
+        </button>
+      `;
+    }).join('')
+    : '<p class="playlist-empty">还没有歌单。在下面给这张合辑起个名字。</p>';
+  const nameInput = $('#playlistPickName');
+  if (nameInput) nameInput.value = '';
+}
+
+function openPlaylistPicker(number) {
+  state.playlistPickSong = Number(number) || 0;
+  renderPlaylistPicker();
+  openSheet('playlistPickSheet');
+  requestAnimationFrame(() => $('#playlistPickList button')?.focus?.({ preventScroll: true }));
+}
+
+function handleSongAdd(number) {
+  const adding = playlistById(state.playlistAdding);
+  if (!adding) {
+    openPlaylistPicker(number);
+    return;
+  }
+  if (!addSongToPlaylist(adding.id, number)) {
+    toast(`「${adding.name}」里已经有这一首了`, 1800);
+    return;
+  }
+  toast(`已加入「${adding.name}」`, 1400);
+  // 只更新这一行和计数，不整页重绘：连续点选时按钮不会在脚下被换掉。
+  const button = document.querySelector(`[data-song-add="${number}"]`);
+  if (button) {
+    button.classList.add('is-added');
+    button.textContent = '✓';
+    button.title = `已在「${adding.name}」`;
+  }
+  renderPlaylistRail();
+  renderPlaylistHead(adding);
+  const summary = $('#songSummary');
+  if (summary) {
+    const spans = summary.querySelectorAll('span');
+    if (spans[1]) spans[1].innerHTML = `已有 <b>${adding.songs.length}</b> 首`;
+  }
+}
+
+function handlePlaylistRemove(number) {
+  const playlist = currentPlaylist();
+  if (!playlist) return;
+  if (removeSongFromPlaylist(playlist.id, number)) {
+    toast('已移出歌单', 1500);
+    renderSongsPage();
+  }
+}
+
+function handlePlaylistMove(number, direction) {
+  const playlist = currentPlaylist();
+  if (!playlist) return;
+  if (movePlaylistSong(playlist.id, number, direction)) renderSongsPage();
+}
+
+function playPlaylist(playlist, start = 0, { announce = false } = {}) {
+  if (!playlist) return;
+  const songs = playlistSongs(playlist);
+  if (!songs.length) {
+    toast('歌单还没有歌曲。', 1800);
+    return;
+  }
+  const index = Math.max(0, Math.min(Number(start) || 0, songs.length - 1));
+  playSongEntry(songs[index], {
+    autoplay: true,
+    queue: playlistQueueNumbers(playlist),
+    playlistId: playlist.id,
+  });
+  if (announce) toast(`播放歌单「${playlist.name}」· ${songs.length} 首`, 2000);
+}
+
+let playlistDeleteTimer = 0;
+
+function handlePlaylistPick(id) {
+  const playlist = playlistById(id);
+  const number = Number(state.playlistPickSong);
+  if (!playlist) return;
+  if (playlistHasSong(playlist, number)) {
+    toast(`「${playlist.name}」里已经有这一首了`, 2200);
+    return;
+  }
+  addSongToPlaylist(playlist.id, number);
+  toast(`已加入「${playlist.name}」`, 2000);
+  closeSheets();
+  renderSongsPage();
 }
 
 function currentSongNumber() {
@@ -1387,11 +1799,16 @@ function renderMemoryPage() {
  * 必须整页往下滚才能看到。这里按左栏真正开始的位置算一次高度。
  */
 function fitMemoryListHeight() {
-  const view = document.querySelector('#view-memory');
+  fitStickyRail('#view-memory', '.memory-characters');
+  fitStickyRail('#view-songs', '.playlist-rail');
+}
+
+function fitStickyRail(viewSelector, asideSelector) {
+  const view = document.querySelector(viewSelector);
   if (!view || view.hidden) return;
-  const aside = view.querySelector('.memory-characters');
+  const aside = view.querySelector(asideSelector);
   if (!aside) return;
-  // 窄屏把左栏换成书籍下方的横向块，高度交给样式表。
+  // 窄屏把左栏换成下方的横向块，高度交给样式表。
   if (!window.matchMedia('(min-width: 881px)').matches) {
     aside.style.removeProperty('max-height');
     return;
@@ -2365,11 +2782,133 @@ function togglePlayback() {
     return;
   }
   if (!audio.song.src) {
-    const song = currentSong() || state.songs[0];
+    const song = currentSong() || queueSongList()?.[0] || state.songs[0];
     if (song) applySong(song, { autoplay: true });
     return;
   }
   audio.toggleSong().catch(() => {});
+}
+
+function bindPlaylists() {
+  $('#btnPlaylistAll')?.addEventListener('click', () => selectPlaylist(''));
+  $('#btnPlaylistNew')?.addEventListener('click', () => {
+    const form = $('#playlistCreateForm');
+    const button = $('#btnPlaylistNew');
+    if (!form || !button) return;
+    form.hidden = false;
+    button.hidden = true;
+    $('#playlistCreateName')?.focus({ preventScroll: true });
+  });
+  $('#btnPlaylistCreateCancel')?.addEventListener('click', () => {
+    const form = $('#playlistCreateForm');
+    const button = $('#btnPlaylistNew');
+    if (form) form.hidden = true;
+    if (button) button.hidden = false;
+    const input = $('#playlistCreateName');
+    if (input) input.value = '';
+  });
+  $('#playlistCreateForm')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const input = $('#playlistCreateName');
+    const playlist = createPlaylist(input?.value || '');
+    if (!playlist) {
+      toast('先给歌单起个名字。', 1800);
+      input?.focus({ preventScroll: true });
+      return;
+    }
+    state.playlistId = playlist.id;
+    state.playlistAdding = '';
+    Storage.write(PLAYLIST_ACTIVE_STORE, playlist.id);
+    if (input) input.value = '';
+    const form = $('#playlistCreateForm');
+    const button = $('#btnPlaylistNew');
+    if (form) form.hidden = true;
+    if (button) button.hidden = false;
+    renderSongsPage();
+    toast(`歌单「${playlist.name}」已创建 · 点「添加歌曲」开始选曲`, 3000);
+  });
+  $('#btnPlaylistPlay')?.addEventListener('click', () => {
+    const playlist = currentPlaylist();
+    if (playlist) playPlaylist(playlist, 0, { announce: true });
+  });
+  $('#btnPlaylistAddSongs')?.addEventListener('click', () => {
+    const playlist = currentPlaylist();
+    if (!playlist) return;
+    state.playlistAdding = state.playlistAdding === playlist.id ? '' : playlist.id;
+    renderSongsPage();
+    const grid = $('#songGrid');
+    grid?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    if (state.playlistAdding) toast(`正在为「${playlist.name}」选歌 · 点歌曲右侧的 ＋`, 2600);
+  });
+  $('#btnPlaylistDone')?.addEventListener('click', () => {
+    state.playlistAdding = '';
+    renderSongsPage();
+  });
+  $('#btnPlaylistRename')?.addEventListener('click', () => {
+    const playlist = currentPlaylist();
+    if (!playlist) return;
+    const form = $('#playlistRenameForm');
+    const input = $('#playlistRenameName');
+    if (!form || !input) return;
+    input.value = playlist.name;
+    form.hidden = false;
+    input.focus({ preventScroll: true });
+    input.select?.();
+  });
+  $('#btnPlaylistRenameCancel')?.addEventListener('click', () => {
+    const form = $('#playlistRenameForm');
+    if (form) form.hidden = true;
+  });
+  $('#playlistRenameForm')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const playlist = currentPlaylist();
+    const input = $('#playlistRenameName');
+    if (!playlist || !input) return;
+    if (!patchPlaylist(playlist.id, { name: input.value })) {
+      toast('名称不能为空。', 1800);
+      input.focus({ preventScroll: true });
+      return;
+    }
+    renderSongsPage();
+    toast('歌单已改名', 1600);
+  });
+  $('#btnPlaylistDelete')?.addEventListener('click', () => {
+    const playlist = currentPlaylist();
+    const button = $('#btnPlaylistDelete');
+    if (!playlist || !button) return;
+    if (!button.classList.contains('is-armed')) {
+      button.classList.add('is-armed');
+      button.textContent = '再点一次删除';
+      clearTimeout(playlistDeleteTimer);
+      playlistDeleteTimer = setTimeout(() => {
+        button.classList.remove('is-armed');
+        button.textContent = '删除歌单';
+      }, 3200);
+      return;
+    }
+    clearTimeout(playlistDeleteTimer);
+    deletePlaylist(playlist.id);
+    renderSongsPage();
+    toast(`已删除歌单「${playlist.name}」`, 2200);
+  });
+  $('#playlistPickForm')?.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const number = Number(state.playlistPickSong);
+    const input = $('#playlistPickName');
+    const playlist = createPlaylist(input?.value || '', [number]);
+    if (!playlist) {
+      toast('先给新歌单起个名字。', 1800);
+      input?.focus({ preventScroll: true });
+      return;
+    }
+    if (input) input.value = '';
+    closeSheets();
+    state.playlistId = playlist.id;
+    state.playlistAdding = '';
+    Storage.write(PLAYLIST_ACTIVE_STORE, playlist.id);
+    renderSongsPage();
+    toast(`已新建「${playlist.name}」并加入这一首`, 2400);
+  });
 }
 
 function bindEvents() {
@@ -2406,11 +2945,65 @@ function bindEvents() {
       chooseCharacter(railChar.dataset.character, { autoplay: wasPlaying });
       return;
     }
+    const pickPlaylist = event.target.closest('[data-pick-playlist]');
+    if (pickPlaylist) {
+      handlePlaylistPick(pickPlaylist.dataset.pickPlaylist);
+      return;
+    }
+    const playlistRow = event.target.closest('[data-playlist-id]');
+    if (playlistRow) {
+      selectPlaylist(playlistRow.dataset.playlistId);
+      return;
+    }
+    const playlistMove = event.target.closest('[data-playlist-move]');
+    if (playlistMove) {
+      handlePlaylistMove(Number(playlistMove.dataset.playlistSong), Number(playlistMove.dataset.playlistMove));
+      return;
+    }
+    const playlistRemove = event.target.closest('[data-playlist-remove]');
+    if (playlistRemove) {
+      handlePlaylistRemove(Number(playlistRemove.dataset.playlistRemove));
+      return;
+    }
+    const songAdd = event.target.closest('[data-song-add]');
+    if (songAdd) {
+      handleSongAdd(Number(songAdd.dataset.songAdd));
+      return;
+    }
     const songCard = event.target.closest('.song-card[data-song]');
     if (songCard) {
+      if (event.target.closest('.song-tool')) return;
       const song = state.songByNumber.get(String(songCard.dataset.song));
-      if (song) playSongEntry(song, { autoplay: true });
+      if (!song) return;
+      const playlist = currentPlaylist();
+      const addingTo = playlistById(state.playlistAdding);
+      if (playlist && !addingTo) {
+        const songs = playlistSongs(playlist);
+        const index = songs.findIndex((item) => String(item.number) === String(song.number));
+        playPlaylist(playlist, Math.max(0, index));
+      } else {
+        playSongEntry(song, { autoplay: true, queue: null });
+      }
       return;
+    }
+  });
+
+  // 歌曲行是 role="button" 的 <article>，键盘要能回车/空格播放。
+  document.addEventListener('keydown', (event) => {
+    if (event.code !== 'Enter' && event.code !== 'Space') return;
+    const card = event.target.closest?.('.song-card[data-song]');
+    if (!card || event.target.closest('.song-tool')) return;
+    event.preventDefault();
+    const song = state.songByNumber.get(String(card.dataset.song));
+    if (!song) return;
+    const playlist = currentPlaylist();
+    const addingTo = playlistById(state.playlistAdding);
+    if (playlist && !addingTo) {
+      const songs = playlistSongs(playlist);
+      const index = songs.findIndex((item) => String(item.number) === String(song.number));
+      playPlaylist(playlist, Math.max(0, index));
+    } else {
+      playSongEntry(song, { autoplay: true, queue: null });
     }
   });
 
@@ -2483,6 +3076,7 @@ function bindEvents() {
 
   $('#btnPlayerLyrics')?.addEventListener('click', openLyricsEditor);
   bindLocalMedia();
+  bindPlaylists();
   $('#btnPoem')?.addEventListener('click', () => openPoem());
   $('#btnOpenSongs')?.addEventListener('click', () => routeTo('songs'));
   $('#btnCast')?.addEventListener('click', () => toggleCastDrawer());
@@ -2537,7 +3131,7 @@ function bindEvents() {
     const song = currentSong();
     if (song) applySong(song, { autoplay: audio.songPlaying, force: true });
   });
-  $('#songSearch')?.addEventListener('input', renderSongsPage);
+  $('#songSearch')?.addEventListener('input', renderSongResults);
   $('#btnOpenMemory')?.addEventListener('click', openSavedMemory);
   $('#btnMemoryContinue')?.addEventListener('click', () => {
     const character = state.characterById.get(state.memoryCharacterId);
@@ -2881,6 +3475,21 @@ function applyBootstrap(bootstrap, { preserveView = false } = {}) {
     lyricBook.overrides = bootstrap.lyrics?.songs || lyricBook.overrides;
     lyricBook.cache.clear();
   }
+  // 曲库变化时把歌单里已经不存在的编号清掉，再确认当前选中的歌单还在。
+  if (state.playlists.length) {
+    let changed = false;
+    for (const playlist of state.playlists) {
+      const before = playlist.songs.length;
+      playlist.songs = playlist.songs.filter((number) => state.songByNumber.has(String(number)));
+      if (playlist.songs.length !== before) changed = true;
+    }
+    if (changed) savePlaylists();
+  }
+  if (state.playlistId && !playlistById(state.playlistId)) {
+    state.playlistId = '';
+    Storage.write(PLAYLIST_ACTIVE_STORE, '');
+  }
+  if (state.playlistAdding && !playlistById(state.playlistAdding)) state.playlistAdding = '';
   state.assetAudit = bootstrap.audit;
   updateSyncPill();
   renderSyncPage();

@@ -98,7 +98,7 @@
 
     <div class="boot__foot" aria-hidden="true">
       <span>© Bank of Innovation, Inc.</span>
-      <span id="bootVersion">Ver.2.5.3</span>
+      <span id="bootVersion">Ver.2.5.4</span>
     </div>
 
     <div class="boot__sweep" aria-hidden="true"></div>
@@ -245,8 +245,52 @@
               <button type="button" class="soft-btn" id="btnLocalMedia" title="导入并播放自己的音频"><img src="/assets/gameui/music_play.png" alt="">本地曲目</button>
             </div>
           </div>
-          <div class="song-summary" id="songSummary"></div>
-          <div class="song-grid" id="songGrid"></div>
+          <div class="songs-layout">
+            <aside class="playlist-rail" aria-label="我的歌单">
+              <div class="mini-head"><span>我的歌单</span><span id="playlistCount">0</span></div>
+              <button type="button" class="playlist-row playlist-row--all is-active" id="btnPlaylistAll">
+                <span class="playlist-row__cover playlist-row__cover--all"><img src="/assets/gameui/icon_music.png" alt=""></span>
+                <span class="playlist-row__copy"><strong>全部曲目</strong><em id="playlistAllCount">—</em></span>
+                <span class="playlist-row__play" aria-hidden="true">›</span>
+              </button>
+              <div class="playlist-list" id="playlistList"></div>
+              <div class="playlist-newbar">
+                <button type="button" class="playlist-new" id="btnPlaylistNew">＋ 新建歌单</button>
+                <form class="playlist-create" id="playlistCreateForm" hidden>
+                  <input id="playlistCreateName" type="text" maxlength="40" placeholder="歌单名称" autocomplete="off" aria-label="新歌单名称">
+                  <button type="submit" class="soft-btn">创建</button>
+                  <button type="button" class="soft-btn" id="btnPlaylistCreateCancel">取消</button>
+                </form>
+              </div>
+            </aside>
+            <div class="songs-main">
+              <div class="playlist-head" id="playlistHead" hidden>
+                <span class="playlist-head__cover" id="playlistHeadCover"></span>
+                <div class="playlist-head__copy">
+                  <span class="eyebrow">MY PLAYLIST</span>
+                  <h3 id="playlistHeadName">—</h3>
+                  <p id="playlistHeadMeta">—</p>
+                  <div class="playlist-head__actions">
+                    <button type="button" class="action-btn action-btn--primary" id="btnPlaylistPlay">播放歌单</button>
+                    <button type="button" class="soft-btn" id="btnPlaylistAddSongs">添加歌曲</button>
+                    <button type="button" class="soft-btn" id="btnPlaylistRename">改名</button>
+                    <button type="button" class="soft-btn soft-btn--danger" id="btnPlaylistDelete">删除歌单</button>
+                  </div>
+                  <form class="playlist-rename" id="playlistRenameForm" hidden>
+                    <input id="playlistRenameName" type="text" maxlength="40" autocomplete="off" aria-label="歌单名称">
+                    <button type="submit" class="soft-btn">保存</button>
+                    <button type="button" class="soft-btn" id="btnPlaylistRenameCancel">取消</button>
+                  </form>
+                </div>
+              </div>
+              <div class="playlist-banner" id="playlistBanner" hidden>
+                <span id="playlistBannerText">—</span>
+                <button type="button" class="soft-btn" id="btnPlaylistDone">完成</button>
+              </div>
+              <div class="song-summary" id="songSummary"></div>
+              <div class="song-grid" id="songGrid"></div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -652,6 +696,24 @@
       </div>
       <p class="local-media__hint">文件只保存在这台设备（IndexedDB），不会上传，也不会写入游戏素材目录；清空浏览器数据会一并移除。</p>
       <div class="local-media__list" id="localTrackList"></div>
+    </div>
+  </section>
+
+  <section class="sheet" id="playlistPickSheet" hidden aria-label="加入歌单">
+    <header class="sheet__head">
+      <div>
+        <span class="eyebrow">ADD TO PLAYLIST</span>
+        <h2>加入歌单</h2>
+        <p class="sheet__sub" id="playlistPickSong">—</p>
+      </div>
+      <button type="button" class="icon-btn sheet__close" data-close-sheet aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button>
+    </header>
+    <div class="sheet__body">
+      <div class="playlist-pick-list" id="playlistPickList"></div>
+      <form class="playlist-pick-new" id="playlistPickForm">
+        <input id="playlistPickName" type="text" maxlength="40" placeholder="新歌单名称" autocomplete="off" aria-label="新歌单名称">
+        <button type="submit" class="soft-btn">新建并加入</button>
+      </form>
     </div>
   </section>
 
