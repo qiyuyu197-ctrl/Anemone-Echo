@@ -1739,6 +1739,8 @@ export class Live2DActor {
         this.mouth = 0;
         this.mouthShape = 0;
         this.mouthTarget = 0;
+        // 表情通道可能在 motion 之后又写了嘴形，这里在 core 更新前最后压一次。
+        this.muteMouthParams(core);
       }
       const mouth = this.mouthMuted ? 0 : this.mouthValue(dt);
       if (mouth > 0.004) {

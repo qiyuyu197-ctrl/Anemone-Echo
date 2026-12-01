@@ -203,17 +203,18 @@ function handleAudioState({ playing }) {
 
 function syncStageMouth() {
   const actor = stageActor;
-  if (!actor || audio.voicePlayback?.actor === actor) return;
-  if (onlinePlayback || localPlayback) {
-    audio.detachAnalyser(actor);
+  if (!actor) return;
+  const poemOpen = !$('#poemSheet')?.hidden;
+  if (audio.voicePlayback?.actor === actor) {
+    // 她在说话（点她 / 对话语音）：保留人声驱动的口型，除非诗页正盖在前面。
+    actor.setMouthMuted?.(poemOpen);
     return;
   }
-  if (actor.ready && state.route === 'stage' && audio.songPlaying
-      && currentSong()?.characterId === actor.character?.id) {
-    audio.attachSongAnalyser(actor);
-  } else {
-    audio.detachAnalyser(actor);
-  }
+  // 歌曲不再驱赶舞台口型：跟着音乐响度张嘴看着像在对口型唱歌，
+  // 抒情诗/歌曲播放时用户希望她安静地听。人声口型仍然保留。
+  audio.detachAnalyser(actor);
+  const songPlaying = state.route === 'stage' && audio.songPlaying;
+  actor.setMouthMuted?.(poemOpen || songPlaying);
 }
 
 function clearStageSpeech() {
@@ -245,6 +246,8 @@ function renderPlaybackProgress(current, duration) {
 }
 
 function handleSongEnded() {
+  // 这一首结束了：先解除“跟着歌曲闭嘴”的状态，下一首真正开播时会再按上。
+  syncStageMouth();
   if (localPlayback) {
     if (state.songMode === 'single') {
       audio.seek(0);
@@ -777,6 +780,8 @@ function playTapVoice(actor = stageActor) {
     },
   });
   if (started) {
+    // 她开口了：歌曲播放期间被按住的嘴要交回人声口型。
+    syncStageMouth();
     clearTimeout(stageCaptionTimer);
     actor.startTalk();
     stageBurst(1);
@@ -823,6 +828,8 @@ function playStageChatVoice(url, characterId, { rate = 1, temporary = false, onF
     },
   });
   if (started) {
+    // 声音开始后解除歌曲静音，让人声分析器重新驱动口型。
+    syncStageMouth();
     clearTimeout(stageCaptionTimer);
     void stageActor?.startTalk();
     stageBurst(0.7);
@@ -1714,7 +1721,7 @@ function closeSheets({ except = '' } = {}) {
     if (!sheet.hidden) sheet.hidden = true;
   });
   if (dialogueWasOpen) stageChat?.closeSettings();
-  if (poemWasOpen) { stageActor?.setMouthMuted?.(false); stageActor?.exitMonologue?.(); }
+  if (poemWasOpen) { stageActor?.exitMonologue?.(); syncStageMouth(); }
   if (!except && !anyOpen) {
     $('#sheetBackdrop').hidden = true;
     document.body.classList.remove('has-sheet');
