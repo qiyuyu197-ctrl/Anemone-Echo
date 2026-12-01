@@ -46,7 +46,12 @@ const run = (args, timeout = 7_200_000) => new Promise((resolve) => {
   child.once('error', (error) => { clearTimeout(timer); resolve({ code: -1, out, err: error.message }); });
 });
 
-const release = await api(`/repos/${owner}/${repo}/releases/tags/${tag}`);
+// A draft release is not reachable through /releases/tags/<tag>, so when the
+// caller knows the release id (draft workflow) it is addressed directly.
+const releaseId = process.env.GH_RELEASE_ID || '';
+const release = releaseId
+  ? await api(`/repos/${owner}/${repo}/releases/${releaseId}`)
+  : await api(`/repos/${owner}/${repo}/releases/tags/${tag}`);
 
 const assets = ['Anemone-Echo-Setup.exe', 'payload.001', 'payload.002', 'payload.003', 'payload.004', 'INSTALL.txt'];
 for (const name of assets) {
@@ -86,7 +91,9 @@ for (const name of assets) {
       // 422 = 同名附件已经存在；0 = curl 没拿到响应，但上传可能已经落盘。
       // 两种情况都去查一次真实状态，别盲目重传 1.7 GB。
       await new Promise((resolve) => setTimeout(resolve, 4000));
-      const fresh = await api(`/repos/${owner}/${repo}/releases/tags/${tag}`).catch(() => null);
+      const fresh = await api(releaseId
+        ? `/repos/${owner}/${repo}/releases/${releaseId}`
+        : `/repos/${owner}/${repo}/releases/tags/${tag}`).catch(() => null);
       const hit = (fresh?.assets || []).find((asset) => asset.name === name);
       if (hit && hit.state === 'uploaded' && hit.size === size) {
         ok = true;
