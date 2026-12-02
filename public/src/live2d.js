@@ -242,8 +242,27 @@ export class Live2DActor {
       'ef_b_black',
     ]);
     this.onTap = null;
+    this._tapStart = null;
+    this._hostPointerDown = (event) => {
+      // 只有左键才是"点她"的候选；右键会在 pointerdown 后不产生 click，
+      // 若在这里记了起点，会把下一次左键点击误判成拖动。
+      if (event.button !== 0) {
+        this._tapStart = null;
+        return;
+      }
+      this._tapStart = { x: event.clientX, y: event.clientY, at: performance.now() };
+    };
     this._hostClick = (event) => {
       if (event.target.closest?.('button, input, a')) return;
+      // 按下之后挪过位置就是拖动 / 划动，不该当成"点她"。
+      const start = this._tapStart;
+      this._tapStart = null;
+      if (start) {
+        const moved = Math.hypot(event.clientX - start.x, event.clientY - start.y);
+        if (moved > 10) return;
+        // 长按（>650ms）也当成拖动前的准备动作。
+        if (performance.now() - start.at > 650) return;
+      }
       this.onTap?.(event);
     };
     this._pointerMove = (event) => {
@@ -294,6 +313,7 @@ export class Live2DActor {
     this.app = app;
     this.resizeObserver = new ResizeObserver(() => this.scheduleFit());
     this.resizeObserver.observe(this.host);
+    this.host.addEventListener('pointerdown', this._hostPointerDown, { passive: true });
     this.host.addEventListener('pointermove', this._pointerMove, { passive: true });
     this.host.addEventListener('pointerleave', this._pointerLeave, { passive: true });
     this.host.addEventListener('click', this._hostClick);

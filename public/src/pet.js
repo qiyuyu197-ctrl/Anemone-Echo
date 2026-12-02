@@ -4,6 +4,9 @@ import { AudioBus } from './audio.js';
 import { bindPetDialogue } from './pet-dialogue.js';
 import { sfx } from './sfx.js';
 import { normalizeVoiceLang, mypageVoiceUrl, characterHasUsVoice } from './voice-lang.js';
+import {
+  FONT_SCALE_MIN, FONT_SCALE_MAX, applyFontScale, normalizeFontScale, readFontScale, saveFontScale,
+} from './font-scale.js';
 
 const params = new URLSearchParams(location.search);
 const desktop = Boolean(window.anemone?.desktop);
@@ -41,6 +44,8 @@ const state = {
   hintShown: false,
   // 语音语种跟主窗口共用 anemone.voiceLang，改一边两边都变。
   voiceLang: normalizeVoiceLang(Storage.read('voiceLang', 'jp')),
+  // 界面字号同样与主窗口共用。
+  fontScale: readFontScale(),
 };
 
 const els = {
@@ -65,6 +70,8 @@ const els = {
   scaleValue: $('#petScaleValue'),
   fontSize: $('#petFontSize'),
   fontValue: $('#petFontValue'),
+  fontScale: $('#petFontScale'),
+  fontScaleValue: $('#petFontScaleValue'),
   voiceLang: $('#petVoiceLang'),
   alwaysOnTop: $('#petAlwaysOnTop'),
   sfxToggle: $('#petSfx'),
@@ -113,6 +120,23 @@ function syncFontUi() {
   if (!els.fontSize) return;
   els.fontSize.value = String(state.settings.bubbleFont);
   if (els.fontValue) els.fontValue.textContent = `${state.settings.bubbleFont}px`;
+}
+
+/** 界面字号：与主界面共用 anemone.fontScale，改动会通过 storage 事件互通。 */
+function syncFontScaleUi() {
+  if (!els.fontScale) return;
+  els.fontScale.min = String(FONT_SCALE_MIN);
+  els.fontScale.max = String(FONT_SCALE_MAX);
+  els.fontScale.value = String(state.fontScale);
+  if (els.fontScaleValue) els.fontScaleValue.textContent = `${state.fontScale}%`;
+}
+
+function setFontScale(percent, { persist = false } = {}) {
+  state.fontScale = normalizeFontScale(percent);
+  if (persist) saveFontScale(state.fontScale);
+  else applyFontScale(state.fontScale);
+  syncFontScaleUi();
+  return state.fontScale;
 }
 
 /** 语种按钮的激活态；本角色没有英配时把英语按钮标灰。 */
@@ -571,6 +595,8 @@ function bindUi() {
     syncFontUi();
     saveSettings();
   });
+  els.fontScale?.addEventListener('input', () => setFontScale(els.fontScale.value));
+  els.fontScale?.addEventListener('change', () => setFontScale(els.fontScale.value, { persist: true }));
   els.voiceLang?.addEventListener('click', (event) => {
     const button = event.target.closest('button[data-value]');
     if (!button) return;
@@ -613,6 +639,10 @@ function bindUi() {
     }
   });
   window.addEventListener('storage', (event) => {
+    if (event.key === 'anemone.fontScale') {
+      try { setFontScale(JSON.parse(event.newValue ?? '100')); } catch { setFontScale(100); }
+      return;
+    }
     if (event.key === 'anemone.voiceLang' && event.newValue) {
       state.voiceLang = normalizeVoiceLang(JSON.parse(event.newValue || '"jp"'));
       syncVoiceLangUi();
@@ -636,6 +666,9 @@ function bindUi() {
 async function boot() {
   await restoreDesktopPreferences();
   state.settings = readSettings();
+  state.fontScale = readFontScale();
+  applyFontScale(state.fontScale);
+  syncFontScaleUi();
   applyBubbleFont();
   syncFontUi();
   sfx.setEnabled(state.settings.sfx);

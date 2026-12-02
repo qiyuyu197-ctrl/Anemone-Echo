@@ -1,7 +1,7 @@
 {
   "name": "anemone-echo",
   "productName": "Anemone Echo",
-  "version": "2.5.4",
+  "version": "2.7.2",
   "private": true,
   "type": "module",
   "description": "Anemone Echo - MementoMori memory theatre, character song player and desktop familiar",
@@ -23,5 +23,8 @@
     "player",
     "desktop-pet"
   ],
-  "license": "UNLICENSED"
+  "license": "UNLICENSED",
+  "dependencies": {
+    "@yakult-green-tea/qq-music-api": "^3.3.9"
+  }
 }

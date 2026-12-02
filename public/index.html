@@ -211,6 +211,16 @@
           <div class="theatre__rail" id="characterRail" aria-label="可选角色"></div>
         </section>
 
+        <section class="cast-drawer playlist-drawer" id="playlistDrawer" hidden aria-label="选择歌单">
+          <div class="cast-drawer__head">
+            <div>
+              <h2>歌单</h2>
+            </div>
+            <div class="cast-drawer__meta"><button type="button" id="btnPlaylistBack" class="playlist-back" hidden aria-label="返回歌单">‹ 歌单</button><span id="playlistDrawerIndex"></span><button type="button" id="btnPlaylistDrawerClose" aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button></div>
+          </div>
+          <div class="theatre__rail playlist-rail" id="playlistRail" aria-label="歌单列表"></div>
+        </section>
+
         <aside class="ledger-drawer" id="ledger" hidden>
           <button type="button" class="ledger-drawer__close" id="btnLedgerClose" aria-label="关闭">×</button>
           <div class="ledger__top">
@@ -300,13 +310,19 @@
             <div class="section-head__title">
               <span class="section-mark"><img src="/assets/gameui/music_player.png" alt=""></span>
               <div>
-                <span class="eyebrow">NETEASE PLAYLISTS</span>
-                <h2>网易云歌单</h2>
-                <p>连接你的网易云账号，在这里打开自己的歌单；点一首歌就会接进底部播放器。</p>
+                <span class="eyebrow" id="playlistKicker">NETEASE PLAYLISTS</span>
+                <h2 id="playlistTitle">网易云歌单</h2>
+                <p id="playlistSub">连接你的网易云账号，在这里打开自己的歌单；点一首歌就会接进底部播放器。</p>
               </div>
             </div>
             <div class="section-tools" id="neteaseAccountTools"></div>
+            <div class="section-tools" id="qqAccountTools" hidden></div>
           </div>
+          <nav class="platform-switch" id="platformSwitch" aria-label="音乐平台">
+            <button type="button" class="platform-switch__item is-active" data-platform="netease" aria-pressed="true">网易云音乐</button>
+            <button type="button" class="platform-switch__item" data-platform="qq" aria-pressed="false">QQ 音乐</button>
+          </nav>
+          <div data-platform-panel="netease">
           <div class="netease-search" id="neteaseSearch">
             <label class="search-box netease-search__box">
               <img src="/assets/gameui/icon_search.png" alt="">
@@ -325,6 +341,24 @@
             </div>
           </div>
           <div class="netease-page" id="neteasePage"></div>
+          </div>
+          <div data-platform-panel="qq" hidden>
+            <div class="netease-search" id="qqSearch">
+              <label class="search-box netease-search__box">
+                <img src="/assets/gameui/icon_search.png" alt="">
+                <input id="qqSearchInput" type="search" placeholder="搜索 QQ 音乐曲目 / 歌手 / 专辑，回车开始搜" aria-label="搜索 QQ 音乐曲目" autocomplete="off">
+              </label>
+              <button type="button" class="action-btn action-btn--primary" id="qqSearchGo">搜索</button>
+            </div>
+            <div class="netease-search-panel" id="qqSearchPanel" hidden>
+              <div class="netease-search-head">
+                <span id="qqSearchMeta"></span>
+                <button type="button" class="soft-btn" id="qqSearchClose">收起</button>
+              </div>
+              <div class="netease-search-list" id="qqSearchList"></div>
+            </div>
+            <div class="netease-page" id="qqPage"></div>
+          </div>
         </div>
       </section>
 
@@ -438,6 +472,26 @@
             <div class="meter-grid" id="meterGrid"></div>
             <p class="import-hint">重新核对会扫描本机资料库，并沿用已导入的游戏名册快照。</p>
           </div>
+
+          <div class="audit-completeness game-sync" id="gameSyncPanel">
+            <div class="mini-head"><span>游戏本体 · 新角色补齐</span><span class="badge" id="gameSyncBadge">未扫描</span></div>
+            <p class="import-hint" id="gameSyncStatus">填上本机 MementoMori 的位置，扫描会读出游戏母库里比播放器更新的角色。</p>
+            <div class="game-sync__row">
+              <input type="text" class="game-sync__path" id="gameDirInput" spellcheck="false"
+                placeholder="例：D:\MementoMori（安装目录，或 …\MementoMori-Windows 数据目录）" aria-label="MementoMori 位置">
+              <button type="button" class="soft-btn" id="btnGameBrowse">浏览…</button>
+              <button type="button" class="soft-btn" id="btnGameAuto">自动查找</button>
+              <button type="button" class="action-btn action-btn--primary" id="btnGameScan">扫描新角色</button>
+            </div>
+            <div class="game-sync__env" id="gameSyncEnv"></div>
+            <div class="missing-list" id="gameNewList" hidden></div>
+            <div class="game-sync__actions">
+              <button type="button" class="action-btn action-btn--primary" id="btnGameImport" disabled>补齐到 Anemone</button>
+              <button type="button" class="soft-btn" id="btnGameTools" hidden>获取 AssetStudio</button>
+              <span class="scan-note" id="gameImportNote">补齐会从官方 CDN 下载素材，需要几十秒到几分钟。</span>
+            </div>
+            <pre class="game-sync__log" id="gameImportLog" hidden></pre>
+          </div>
         </div>
       </section>
     </main>
@@ -526,6 +580,30 @@
       <div class="setting-row">
         <div><strong>按钮音效</strong><p>使用游戏内 UI 音效（SE_001001–001005）。</p></div>
         <label class="switch"><input type="checkbox" id="settingSfx" checked><span></span></label>
+      </div>
+      <div class="setting-row">
+        <div><strong>启动时跳过开场</strong><p>直接进入舞台，不播片头与标题画面；壁纸模式本来就会跳过。</p></div>
+        <label class="switch"><input type="checkbox" id="settingSkipIntro"><span></span></label>
+      </div>
+      <div class="setting-row" id="settingWallpaperRow">
+        <div><strong>桌面壁纸模式</strong><p>把首页挂进桌面壁纸层：角色在桌面图标下面，鼠标移上去仍能点她说话、拖动画面。仅桌面版。</p></div>
+        <label class="switch"><input type="checkbox" id="settingWallpaper"><span></span></label>
+      </div>
+      <div class="setting-row" id="settingWallpaperMouseRow">
+        <div><strong>壁纸模式保留交互</strong><p>用系统鼠标钩子把点击与悬停转发进壁纸层；关掉后只做纯展示。</p></div>
+        <label class="switch"><input type="checkbox" id="settingWallpaperMouse" checked><span></span></label>
+      </div>
+      <div class="setting-row" id="settingAutoStartWallpaperRow">
+        <div><strong>开机自启动桌面壁纸</strong><p>开机后自动启动并直接进入桌面壁纸模式，不弹普通窗口。仅桌面版；默认关闭。</p></div>
+        <label class="switch"><input type="checkbox" id="settingAutoStartWallpaper"><span></span></label>
+      </div>
+      <div class="setting-row" id="settingWallpaperLyricsRow">
+        <div><strong>壁纸模式隐藏歌词</strong><p>桌面上只留人物与台词；需要看歌词时点右上角面板里的「歌词」。</p></div>
+        <label class="switch"><input type="checkbox" id="settingWallpaperLyrics" checked><span></span></label>
+      </div>
+      <div class="setting-row">
+        <div><strong>界面字号</strong><p>所有页面文字一起缩放，含回忆字幕与桌宠窗口。</p></div>
+        <div class="inline-range"><input type="range" id="settingFontScale" min="85" max="150" step="1" value="100"><output id="settingFontScaleValue">100%</output></div>
       </div>
       <div class="setting-row">
         <div><strong>Live2D 大小</strong><p>舞台、回忆剧场与桌宠共享偏好。</p></div>
@@ -653,6 +731,44 @@
       </div>
     </header>
     <div class="sheet__body netease-tracks" id="neteaseTrackList"></div>
+  </section>
+
+  <section class="sheet netease-login-sheet" id="qqLoginSheet" hidden aria-label="连接 QQ 音乐">
+    <header class="sheet__head">
+      <div>
+        <span class="eyebrow">QQ MUSIC · CONNECT</span>
+        <h2>连接 QQ 音乐</h2>
+        <p class="sheet__sub">用 QQ音乐 App / 手机 QQ / 微信扫码，登录在本地完成。</p>
+      </div>
+      <button type="button" class="icon-btn sheet__close" data-close-sheet aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button>
+    </header>
+    <div class="sheet__body netease-login">
+      <nav class="netease-tabs qq-channels" id="qqChannels" aria-label="扫码通道"></nav>
+      <div class="netease-login__page">
+        <div class="netease-qr" id="qqQrBox"><p class="netease-qr__placeholder">正在生成二维码…</p></div>
+        <p class="netease-status" id="qqQrStatus" role="status">正在连接 QQ 音乐…</p>
+        <div class="netease-login__acts"><button type="button" class="soft-btn" id="qqQrRefresh">刷新二维码</button></div>
+      </div>
+      <p class="netease-risk">QQ 音乐是一个独立账号体系，扫码等价于在手机上授权一次登录；会话只存在本机。第三方登录有触发风控的可能。</p>
+    </div>
+  </section>
+
+  <section class="sheet sheet--wide netease-playlist-sheet" id="qqPlaylistSheet" hidden aria-label="QQ 音乐歌单详情">
+    <header class="sheet__head netease-pl-head">
+      <div class="netease-pl-id">
+        <span class="netease-pl-cover"><img id="qqPlCover" alt=""></span>
+        <div>
+          <span class="eyebrow">QQ MUSIC PLAYLIST</span>
+          <h2 id="qqPlTitle">—</h2>
+          <p class="sheet__sub" id="qqPlMeta">—</p>
+        </div>
+      </div>
+      <div class="netease-pl-actions">
+        <button type="button" class="action-btn action-btn--primary" id="qqPlayAll" disabled>播放全部</button>
+        <button type="button" class="icon-btn sheet__close" data-close-sheet aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button>
+      </div>
+    </header>
+    <div class="sheet__body netease-tracks" id="qqTrackList"></div>
   </section>
 
   <section class="sheet sheet--wide" id="lyricsSheet" hidden aria-label="歌词编辑">
@@ -859,6 +975,8 @@
   </section>
 
   <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+
   <script type="module" src="/src/app.js"></script>
 </body>
 </html>

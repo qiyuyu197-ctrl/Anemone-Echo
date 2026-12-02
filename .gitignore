@@ -6,6 +6,9 @@ app/desktop/node_modules/
 data/lyrics-overrides.json
 # Local-only runtime state (pet chat/config, encrypted NetEase login and device).
 data/pet-*.json
+data/game-sync.json
+data/qq-auth-state.json
+data/wallpaper-state.json
 data/pet-voice-cache/
 data/netease-data/
 *.log

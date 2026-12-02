@@ -1,0 +1,160 @@
+/* 置顶 dock 窗口：整页透明，只有面板本身可见。
+ *
+ * 这个页面不加载 app.css（那是主界面的整页样式），所以：
+ *   1. 按钮必须自己重置，否则用的是浏览器默认的白底灰边按钮；
+ *   2. --serif / --display 也要在这里补上，不然字体会掉到默认 serif。
+ */
+
+:root {
+  --serif: "Memento Serif", "Songti SC", "Yu Mincho", "Noto Serif CJK SC", serif;
+  --display: "Memento Display", "Memento Serif", "Songti SC", serif;
+  --dock-ink: #f8eedb;
+  --dock-ink-strong: #fffdf7;
+  --dock-ink-dim: #d8c6a6;
+  --dock-line: rgba(255, 246, 232, .18);
+  --dock-hover: rgba(255, 238, 210, .16);
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  -webkit-app-region: no-drag;
+  user-select: none;
+}
+
+body.dock-page {
+  --font-scale: 1;
+  font-family: var(--serif);
+  color: var(--dock-ink);
+}
+
+button {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+button:focus-visible {
+  outline: 1px solid rgba(255, 236, 200, .8);
+  outline-offset: 1px;
+}
+
+/* 热区：屏幕最右上角那一小块，平时看不见（窗口本身在穿透模式）。 */
+.dock-hot {
+  position: fixed;
+  top: 0;
+  right: 0;
+  width: 44px;
+  height: 44px;
+  background: transparent;
+  pointer-events: none;
+}
+
+/* 面板在窗口里绝对定位到右上角，和热区无缝衔接。 */
+.dock-floating {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+/* 深色玻璃面板：文字/图标都压在暗底上，保证一眼能看清。 */
+.dock-floating .wp-dock__panel {
+  top: 6px;
+  right: 8px;
+  padding: 8px;
+  gap: 3px;
+  border-radius: 13px;
+  border: 1px solid rgba(255, 246, 232, .22);
+  background: linear-gradient(168deg, rgba(38, 26, 28, .94), rgba(22, 14, 16, .96));
+  backdrop-filter: blur(16px) saturate(1.05);
+  box-shadow: none;
+  pointer-events: auto;
+}
+
+.dock-floating .wp-dock__head {
+  color: #ecd6ae;
+  padding: 3px 5px 7px;
+  font-size: calc(10.5px * var(--font-scale, 1));
+  letter-spacing: .2em;
+  opacity: 1;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, .5);
+}
+.dock-floating .wp-dock__head .wp-dock__glyph {
+  color: #e0b96f;
+  opacity: 1;
+}
+
+.dock-floating .wp-dock__item {
+  min-height: 34px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 246, 232, .13);
+  background: rgba(255, 246, 232, .06);
+  color: var(--dock-ink);
+  font-size: calc(12.5px * var(--font-scale, 1));
+  font-family: var(--serif);
+  letter-spacing: .05em;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, .55);
+  transition: background .15s var(--echo-ease), border-color .15s var(--echo-ease), color .15s var(--echo-ease);
+}
+
+/* 游戏 UI 的图标本来是给浅色纸面画的，压在暗底上要提亮一档。 */
+.dock-floating .wp-dock__item img {
+  width: 16px;
+  height: 16px;
+  opacity: 1;
+  filter: brightness(1.22) saturate(.9) drop-shadow(0 1px 1px rgba(0, 0, 0, .45));
+}
+.dock-floating .wp-dock__item svg {
+  width: 16px;
+  height: 16px;
+  opacity: 1;
+  stroke: #f3e6cf;
+  stroke-width: 1.5;
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, .45));
+}
+
+.dock-floating .wp-dock__item:hover,
+.dock-floating .wp-dock__item:focus-visible {
+  background: var(--dock-hover);
+  border-color: rgba(255, 240, 214, .34);
+  color: var(--dock-ink-strong);
+}
+
+.dock-floating .wp-dock__item.is-off {
+  opacity: .5;
+}
+
+.dock-floating .wp-dock__sep {
+  margin: 5px 3px;
+  background: rgba(255, 246, 232, .16);
+}
+
+.dock-floating .wp-dock__item--tool {
+  color: #e4d3b6;
+  font-size: calc(11.5px * var(--font-scale, 1));
+}
+
+.dock-floating .wp-dock__item--exit {
+  color: #f6c3c7;
+  border-color: rgba(246, 146, 156, .3);
+  background: rgba(150, 40, 52, .18);
+}
+.dock-floating .wp-dock__item--exit:hover {
+  background: rgba(170, 48, 60, .3);
+  border-color: rgba(246, 170, 178, .5);
+  color: #ffe6e8;
+}

@@ -12,8 +12,12 @@ import { StageFx } from './stagefx.js';
 import { bootIntro } from './bootintro.js';
 import { bindPetDialogue } from './pet-dialogue.js';
 import { createNeteasePage, Netease } from './netease.js';
+import { createQqPage, Qq } from './qq.js';
 import { LocalMedia } from './local-media.js';
 import { bindPersonaStudio } from './persona-studio.js';
+import {
+  FONT_SCALE_MIN, FONT_SCALE_MAX, applyFontScale, normalizeFontScale, readFontScale, saveFontScale,
+} from './font-scale.js';
 import {
   VOICE_LANGS, characterHasUsVoice, memoryVoiceUrl, mypageVoiceUrl, normalizeVoiceLang,
   voiceLangAvailable,
@@ -21,9 +25,29 @@ import {
 
 // The title card starts painting immediately, before the library loads.
 await restoreDesktopPreferences();
-// A user-imported opening theme must be in place before the title card starts.
-const openingTheme = await LocalMedia.themeUrl().catch(() => ({ url: '' }));
-bootIntro.init({ themeUrl: openingTheme?.url || '' });
+// 界面字号要在第一帧就用上，否则开场会先按 100% 画一遍再跳一下。
+applyFontScale(readFontScale());
+// A user-imported opening theme is only needed once the title card is up; do not
+// block the first frame on the IndexedDB lookup.
+const openingThemePromise = LocalMedia.themeUrl().catch(() => ({ url: '' }));
+// 开场只在第一次完整播；之后一秒钟过场，壁纸模式连过场都省掉（没人守在屏幕前点）。
+const introSeen = Storage.read('introSeen', false) === true;
+const skipIntro = Storage.read('skipIntro', false) === true;
+const wallpaperBoot = Boolean(window.anemone?.wallpaper);
+// 开场与 boot 都想知道壁纸状态，只问一次主进程。
+const wallpaperBootState = wallpaperBoot
+  ? await window.anemone.wallpaper.state().catch(() => null)
+  : null;
+const wallpaperEnabledAtBoot = Boolean(wallpaperBootState?.enabled);
+bootIntro.init({
+  themeUrl: '',
+  quick: introSeen,
+  autoStart: wallpaperEnabledAtBoot && !skipIntro,
+  skip: skipIntro,
+});
+openingThemePromise.then((theme) => {
+  if (theme?.url) bootIntro.setThemeSource(theme.url);
+}).catch(() => {});
 
 const PAGE_META = {
   stage: { kicker: 'MEMENTO THEATRE', title: '回声舞台' },
@@ -59,6 +83,7 @@ const state = {
   onlineLyricsLoaded: false,
   songMode: Storage.read('songMode', 'list') === 'single' ? 'single' : 'list',
   scale: clamp(Storage.read('scale', 100), 62, 180),
+  fontScale: readFontScale(),
   volume: clamp(Storage.read('volume', 78), 0, 100),
   memoryLang: Storage.read('memoryLang', 'cn') === 'jp' ? 'jp' : 'cn',
   voiceLang: normalizeVoiceLang(Storage.read('voiceLang', 'jp')),
@@ -86,6 +111,7 @@ const state = {
   settingsOpen: false,
   currentViewLoaded: new Set(),
   stageChatVoice: Storage.read('stageChatVoice', true) !== false,
+  musicPlatform: Storage.read('musicPlatform', 'netease') === 'qq' ? 'qq' : 'netease',
 };
 
 let stageActor = null;
@@ -100,6 +126,7 @@ let personaStudio = null;
 let memoryActor = null;
 let stageChat = null;
 let neteasePage = null;
+let qqPage = null;
 let onlinePlayback = null;
 let localPlayback = null;
 let localTracks = [];
@@ -206,6 +233,7 @@ function handleAudioState({ playing }) {
     syncStageMouth();
     updatePlayButtons();
     neteasePage?.syncPlaying(onlinePlayback?.track?.id || '', playing);
+  qqPage?.syncPlaying(onlinePlayback?.track?.id || '', playing);
     renderLocalMediaPlaying();
   }
 }
@@ -610,6 +638,15 @@ function applyStagePan() {
 }
 
 let stagePanMoved = false;
+function bindStageTap() {
+  // 用捕获阶段：即使某个子层在图里拦了冒泡，也能拿到这次点击。
+  document.addEventListener('click', (event) => {
+    if (!stageTapCandidate(event)) return;
+    if (!tapHitsActor(event)) return;
+    handleStageTap(event);
+  }, true);
+}
+
 function bindStagePan() {
   const frame = $('#theatreFrame');
   if (!frame) return;
@@ -620,6 +657,8 @@ function bindStagePan() {
   );
   frame.addEventListener('pointerdown', (event) => {
     if (event.button !== 0 || blocked(event.target)) return;
+    // 壁纸模式：人物就是桌面，不能被拖着跑。
+    if (document.body.classList.contains('is-wallpaper')) return;
     if (!stageActor?.setFocus) return;
     press = { id: event.pointerId, x: event.clientX, y: event.clientY, pan: stagePanValue() };
     moved = false;
@@ -659,6 +698,8 @@ function bindStagePan() {
   }, true);
   frame.addEventListener('dblclick', (event) => {
     if (blocked(event.target)) return;
+    // 壁纸模式锁定站位，双击不回中也不弹提示。
+    if (document.body.classList.contains('is-wallpaper')) return;
     Storage.write('stagePan', { x: 0, y: 0 });
     stageActor?.setFocus({ ...(stageActor.focus || {}), x: 0, y: 0 });
     toast('画面已回到中央。', 1600);
@@ -727,7 +768,10 @@ async function loadStageActor(character) {
           if (kind === 'error') console.warn('[stage] actor:', detail);
         },
       });
-      actor.setHandlers({ onTap: () => { stageChat?.markActivity?.(); playTapVoice(actor); }, onFit: handleStageFit });
+      actor.setHandlers({
+      onTap: handleStageTap,
+      onFit: handleStageFit,
+    });
       stageActor = actor;
     }
     const actor = stageActor;
@@ -757,6 +801,97 @@ function stageBurst(strength = 1) {
     ? { x: host.left + fit.x + fit.width * 0.5, y: host.top + fit.y + fit.height * 0.48 }
     : null;
   stageFx.burst(point, strength);
+}
+
+/* ---- 点角色的防误触闸门 ------------------------------------------------
+ * 舞台空白处点一下就说话，很容易和"关浮层""右键菜单""拖完手抖""连点两下"混在一起。
+ * 这里把这几种情况挡掉，只有真正想点她的时候才出声。 */
+let lastOverlayCloseAt = 0;
+let lastContextMenuAt = 0;
+let lastTapVoiceAt = 0;
+// 关闭浮层之后紧跟着的那一次 click（不管按住多久）都应该被吃掉。
+let overlayDismissPending = false;
+
+function markOverlayClosed() {
+  lastOverlayCloseAt = performance.now();
+  overlayDismissPending = true;
+}
+
+function anyOverlayOpen() {
+  if (!$('#stageActions')?.hidden) return true;
+  if (!$('#castDrawer')?.hidden) return true;
+  if (!$('#ledger')?.hidden) return true;
+  if (!$('#petChat')?.hidden) return true;
+  if (!$('#memoryTheater')?.hidden) return true;
+  return $$('.sheet').some((sheet) => !sheet.hidden);
+}
+
+/* 点击她：真实点击的 click.target 经常是 body（canvas 在按下与抬起之间会被重建），
+ * 所以不能只靠 host 上的 click，统一在 document 上用坐标判定。 */
+let lastTapKey = '';
+
+function handleStageTap(event) {
+  const key = `${Math.round(event?.clientX || 0)},${Math.round(event?.clientY || 0)},${Math.floor(performance.now() / 320)}`;
+  if (key === lastTapKey) return;
+  lastTapKey = key;
+  const reason = tapGuard(event);
+  if (reason) return;
+  stageChat?.markActivity?.();
+  playTapVoice(stageActor);
+}
+
+/** document 级点击：命中的元素不能是界面控件。 */
+function stageTapCandidate(event) {
+  const target = event?.target;
+  if (target?.closest?.('button, input, textarea, select, a, [role=button], [role=menu], .sheet, .stage-actions, .stage-wheel, .cast-drawer, .ledger-drawer, .playerbar, .topbar, .game-footer, .stage-lyrics, .stage__caption, .stage__tools, .stage-chat, #petChat')) return false;
+  if (state.route !== 'stage') return false;
+  if (!stageActor?.ready) return false;
+  return true;
+}
+
+/** 点击是否落在角色本身上（而不是整块舞台）。 */
+function tapHitsActor(event) {
+  if (!event || typeof event.clientX !== 'number') return true;
+  const fit = stageActor?.lastFit;
+  if (!fit?.screenBounds) return true;
+  const host = $('#live2dHost')?.getBoundingClientRect();
+  if (!host) return true;
+  const box = fit.screenBounds;
+  const x = event.clientX - host.left;
+  const y = event.clientY - host.top;
+  // 模型包围盒会把翅膀、花、特效一起算进去（经常接近整屏），
+  // 所以这里只认"人"站的那一块：水平居中约 52%，垂直从头顶到裙摆。
+  const centerX = box.x + box.width * 0.5;
+  const centerY = box.y + box.height * 0.52;
+  const halfW = box.width * 0.26;
+  const halfH = box.height * 0.36;
+  return Math.abs(x - centerX) <= halfW && Math.abs(y - centerY) <= halfH;
+}
+
+function tapGuard(event) {
+  const now = performance.now();
+  // 有浮层开着：那一下是交互，不是打招呼。
+  if (anyOverlayOpen()) return 'overlay-open';
+  // 刚刚是谁把浮层关掉的：这一次点击直接吞掉，不再看按住时长。
+  if (overlayDismissPending) {
+    overlayDismissPending = false;
+    // 只吞紧跟着的那一次点击；隔了几秒才点的（比如刚切过模式）不算取消动作。
+    if (now - lastOverlayCloseAt < 1500) return 'overlay-closed';
+  }
+  if (now - lastOverlayCloseAt < 700) return 'overlay-closed';
+  // 右键刚用过（轮盘 / 上下文菜单），紧接着的左键多半是取消。
+  if (now - lastContextMenuAt < 420) return 'context-menu';
+  // 连点两下不要连着喊两声。
+  if (now - lastTapVoiceAt < 260) return 'cooldown';
+  // 点在歌词、台词、工具条这些界面元素上不算点她。
+  const target = event?.target;
+  if (target?.closest?.('.stage-lyrics, .stage__caption, .stage__tools, .playerbar, .topbar, .game-footer, .stage-chat, .cast-drawer, .stage-wheel, .ledger-drawer')) {
+    return 'ui-target';
+  }
+  // 壁纸模式下整块舞台都在接收点击，必须只在角色身上才认。
+  if (!tapHitsActor(event)) return 'miss-actor';
+  lastTapVoiceAt = now;
+  return '';
 }
 
 function playTapVoice(actor = stageActor) {
@@ -984,6 +1119,14 @@ let onlineLyricToken = 0;
 const ONLINE_LYRIC_LANG = 'ja';
 
 const neteaseLyricKey = (trackId) => `ne-${trackId}`;
+const qqLyricKey = (trackId) => `qq-${trackId}`;
+/** 在线曲目来自哪个平台：QQ 音乐的曲目带 source='qq'，其余按网易云处理。 */
+const onlinePlatformOf = (track) => (track?.source === 'qq' ? 'qq' : 'netease');
+const onlineLyricKey = (track) => (onlinePlatformOf(track) === 'qq'
+  ? qqLyricKey(track?.id)
+  : neteaseLyricKey(track?.id));
+/** 在线曲目的歌词覆盖键既可能是 ne- 也可能是 qq-。 */
+const isOnlineLyricKey = (key) => String(key || '').startsWith('ne-') || String(key || '').startsWith('qq-');
 const localLyricKey = (trackId) => {
   const id = String(trackId || '');
   return id.startsWith('lm-') ? id : `lm-${id}`;
@@ -1013,7 +1156,7 @@ function linesWithOverride(key, baseLines, language = ONLINE_LYRIC_LANG) {
 function updateOnlineLyricButton() {
   const button = $('#btnPlayerLyrics');
   if (!button || !onlinePlayback) return;
-  const custom = lyricBook.hasOverride(neteaseLyricKey(onlinePlayback.track.id), ONLINE_LYRIC_LANG);
+  const custom = lyricBook.hasOverride(onlineLyricKey(onlinePlayback.track), ONLINE_LYRIC_LANG);
   button.disabled = false;
   button.classList.toggle('is-custom', custom);
   button.title = custom ? '网易云歌词已本地修改 · 点击继续编辑' : '编辑网易云歌词';
@@ -1022,15 +1165,17 @@ function updateOnlineLyricButton() {
 function updateOnlinePlayerUi(track, sourceName) {
   const cover = $('#playerThumb');
   if (cover) cover.src = track.cover || '/assets/gameui/music_player.png';
-  if ($('#playerTitle')) $('#playerTitle').textContent = track.title || '网易云歌曲';
-  if ($('#playerArtist')) $('#playerArtist').textContent = [track.artist, sourceName || '网易云'].filter(Boolean).join(' · ');
+  const platformLabel = onlinePlatformOf(track) === 'qq' ? 'QQ 音乐' : '网易云';
+  if ($('#playerTitle')) $('#playerTitle').textContent = track.title || `${platformLabel}歌曲`;
+  if ($('#playerArtist')) $('#playerArtist').textContent = [track.artist, sourceName || platformLabel].filter(Boolean).join(' · ');
   updateOnlineLyricButton();
-  document.title = `${track.title || '网易云歌曲'} · Anemone Echo`;
+  document.title = `${track.title || `${platformLabel}歌曲`} · Anemone Echo`;
   updateTimeDisplay();
 }
 
 function mergeOnlineLyric(lrc, tlyric) {
-  const credit = /^(作词|作曲|编曲|制作人|作詞|編曲|混音|母带|录音|和声|Lyrics|Composer|Arranger|Producer|Mixing|Mastering)\s*[:：]/i;
+  // 网易云写「作词：」，QQ 音乐写「词：」，两种都要挡掉。
+  const credit = /^(作词|作曲|编曲|制作人|作詞|編曲|混音|母带|录音|和声|吉他|贝斯|鼓|弦乐|监制|出品|发行人|Lyrics|Composer|Arranger|Producer|Mixing|Mastering|词|曲|编)\s*[:：]/i;
   const lines = parseLrc(lrc).filter((line) => !credit.test(line.text));
   const translations = new Map();
   for (const line of parseLrc(tlyric)) translations.set(Math.round(line.time * 1000), line.text);
@@ -1041,14 +1186,19 @@ function mergeOnlineLyric(lrc, tlyric) {
   }));
 }
 
-/** Fetch the official online lyric, then overlay this device's edits. */
+/** Fetch the official online lyric (NetEase or QQ Music), then overlay this device's edits. */
 async function fetchOnlineLyrics(track) {
-  const key = neteaseLyricKey(track.id);
+  const key = onlineLyricKey(track);
   let base = [];
   let failed = false;
   try {
-    const data = await Netease.lyric(track.id);
-    base = mergeOnlineLyric(data?.lrc || '', data?.tlyric || '');
+    if (onlinePlatformOf(track) === 'qq') {
+      const data = await Qq.song(track.id);
+      base = mergeOnlineLyric(data?.lyric?.lrc || '', data?.lyric?.translated || '');
+    } else {
+      const data = await Netease.lyric(track.id);
+      base = mergeOnlineLyric(data?.lrc || '', data?.tlyric || '');
+    }
   } catch (error) {
     failed = true;
     if (!storedOverrideLines(key)) throw error;
@@ -1082,7 +1232,8 @@ async function loadOnlineLyrics(track) {
   state.onlineLines = [];
   state.onlineLyricsLoaded = false;
   state.activeLyric = -1;
-  if (list) list.innerHTML = '<div class="lyric-empty">正在读取网易云歌词…</div>';
+  const platformLabel = onlinePlatformOf(track) === 'qq' ? 'QQ 音乐' : '网易云';
+  if (list) list.innerHTML = `<div class="lyric-empty">正在读取${platformLabel}歌词…</div>`;
   if (!track?.id) return;
   try {
     const { base, lines, failed } = await fetchOnlineLyrics(track);
@@ -1108,20 +1259,36 @@ async function playOnlineTrack(track, queue = [], sourceName = '网易云歌单'
   const token = ++onlineToken;
   const list = Array.isArray(queue) && queue.length ? queue : [track];
   const index = Math.max(0, list.findIndex((item) => String(item.id) === String(track.id)));
+  const platform = onlinePlatformOf(track);
+  const label = platform === 'qq' ? 'QQ 音乐' : '网易云';
   audio.ensureContext();
-  toast('正在解析网易云音源…', 1400);
-  let info;
+  toast(`正在解析${label}音源…`, 1400);
+  let info = null;
   try {
-    info = await Netease.trackInfo(track.id);
+    if (platform === 'qq') {
+      // 先把详情拿到手：既验证音源可用，也让歌词随后直接复用。
+      info = await Qq.song(track.id);
+    } else {
+      info = await Netease.trackInfo(track.id);
+    }
   } catch (error) {
     if (token !== onlineToken) return false;
-    toast(`网易云音源不可用：${error.message}`, 4800);
+    toast(`${label}音源不可用：${error.message}`, 4800);
     return false;
   }
   if (token !== onlineToken) return false;
+  if (platform === 'qq' && !info?.track && !info?.lyric?.lrc) {
+    // 详情接口没给曲子本身，但音频代理仍可能给出音源；这里只在两者都空时报错。
+    const probe = await fetch(Qq.audioUrl(track.id), { method: 'HEAD' }).catch(() => null);
+    if (probe && !probe.ok) {
+      toast(`QQ 音乐音源不可用：${(await probe.json().catch(() => ({}))).error || `HTTP ${probe.status}`}`, 4800);
+      return false;
+    }
+  }
+  if (token !== onlineToken) return false;
   localPlayback = null;
-  onlinePlayback = { track, queue: list, index, sourceName };
-  audio.setSong(Netease.audioUrl(track.id), { autoplay: true });
+  onlinePlayback = { track, queue: list, index, sourceName, platform };
+  audio.setSong(platform === 'qq' ? Qq.audioUrl(track.id) : Netease.audioUrl(track.id), { autoplay: true });
   renderPlaybackProgress(0, 0);
   updateOnlinePlayerUi(track, sourceName);
   state.lines = [];
@@ -1133,6 +1300,7 @@ async function playOnlineTrack(track, queue = [], sourceName = '网易云歌单'
   updateActiveSongCard();
   updatePlayButtons();
   neteasePage?.syncPlaying(track.id, true);
+  qqPage?.syncPlaying(track.id, true);
   renderLocalMediaPlaying();
   void loadOnlineLyrics(track);
   if (info?.trial) toast('当前账号只有这首歌的试听片段。', 4200);
@@ -1202,6 +1370,7 @@ async function playLocalTrack(track, queue = []) {
   onlinePlayback = null;
   localPlayback = { track, queue: list, index };
   neteasePage?.syncPlaying('', false);
+  qqPage?.syncPlaying('', false);
   audio.setSong(url, { autoplay: true });
   renderPlaybackProgress(0, 0);
   updateLocalPlayerUi(track);
@@ -1233,6 +1402,60 @@ function bindNeteasePage() {
     onPlay: playOnlineTrack,
   });
   neteasePage.mount();
+  qqPage = createQqPage({
+    openSheet,
+    closeSheets,
+    toast,
+    onPlay: playOnlineTrack,
+  });
+  bindPlatformSwitch();
+}
+
+/* ---- 音乐平台切换（网易云 / QQ 音乐）------------------------------------- */
+
+const PLATFORM_META = {
+  netease: {
+    kicker: 'NETEASE PLAYLISTS',
+    title: '网易云歌单',
+    sub: '连接你的网易云账号，在这里打开自己的歌单；点一首歌就会接进底部播放器。',
+  },
+  qq: {
+    kicker: 'QQ MUSIC PLAYLISTS',
+    title: 'QQ 音乐歌单',
+    sub: '扫码连接 QQ 音乐，把那边账号里的歌单也接进同一个播放器。',
+  },
+};
+
+function currentPlatform() {
+  return Storage.read('musicPlatform', 'netease') === 'qq' ? 'qq' : 'netease';
+}
+
+function applyPlatform(platform, { persist = true } = {}) {
+  const value = platform === 'qq' ? 'qq' : 'netease';
+  state.musicPlatform = value;
+  if (persist) Storage.write('musicPlatform', value);
+  const meta = PLATFORM_META[value];
+  if ($('#playlistKicker')) $('#playlistKicker').textContent = meta.kicker;
+  if ($('#playlistTitle')) $('#playlistTitle').textContent = meta.title;
+  if ($('#playlistSub')) $('#playlistSub').textContent = meta.sub;
+  $$('#platformSwitch .platform-switch__item').forEach((button) => {
+    const active = button.dataset.platform === value;
+    button.classList.toggle('is-active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+  $$('[data-platform-panel]').forEach((panel) => { panel.hidden = panel.dataset.platformPanel !== value; });
+  if ($('#neteaseAccountTools')) $('#neteaseAccountTools').hidden = value !== 'netease';
+  if ($('#qqAccountTools')) $('#qqAccountTools').hidden = value !== 'qq';
+  if (value === 'qq') qqPage?.activate();
+  else neteasePage?.activate();
+}
+
+function bindPlatformSwitch() {
+  $('#platformSwitch')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-platform]');
+    if (!button) return;
+    applyPlatform(button.dataset.platform);
+  });
 }
 
 /* ---- custom playlists (bundled character songs) -------------------------- */
@@ -2109,6 +2332,274 @@ function renderSyncPage() {
   }
 }
 
+/* ---- 游戏本体 → 资料库 -------------------------------------------------- */
+
+const gameSyncHeaders = () => ({ 'X-Anemone-Pet': '1', 'Content-Type': 'application/json' });
+let gameSyncJobTimer = 0;
+// 最近一次补齐的结果，用来在刷新后的状态行里补一句「刚刚补了几位」。
+let gameSyncLastImport = null;
+
+async function gameSyncApi(action, { method = 'GET', body } = {}) {
+  return fetchJson(`/api/game/${action}`, {
+    method,
+    headers: gameSyncHeaders(),
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  });
+}
+
+function renderGameSyncEnv(environment) {
+  const host = $('#gameSyncEnv');
+  if (!host || !environment) return;
+  const chips = [
+    ['Python', environment.python?.imports, environment.python?.label || ''],
+    ['AssetStudio', Boolean(environment.assetStudio?.path), environment.assetStudio?.label || ''],
+    ['ffmpeg', Boolean(environment.ffmpeg?.path), environment.ffmpeg?.label || ''],
+  ];
+  host.innerHTML = chips
+    .filter(([, , label]) => label)
+    .map(([, ok, label]) => `<span class="${ok ? 'is-ok' : 'is-bad'}">${esc(label)}</span>`)
+    .join('');
+  const tools = $('#btnGameTools');
+  if (tools) tools.hidden = Boolean(environment.assetStudio?.path);
+}
+
+function renderGameSyncReport(report) {
+  const badge = $('#gameSyncBadge');
+  const status = $('#gameSyncStatus');
+  const list = $('#gameNewList');
+  const importButton = $('#btnGameImport');
+  if (!report?.ok) {
+    if (badge) { badge.textContent = '无法扫描'; badge.className = 'badge badge--warn'; }
+    if (status) status.textContent = report?.reason || '扫描失败。';
+    if (list) { list.hidden = true; list.innerHTML = ''; }
+    if (importButton) importButton.disabled = true;
+    return;
+  }
+  const counts = report.counts || {};
+  const missing = report.missing || [];
+  const importable = missing.filter((entry) => entry.importable);
+  if (badge) {
+    badge.textContent = importable.length ? `${importable.length} 位可补齐` : '名册已是最新';
+    badge.className = `badge ${importable.length ? 'badge--warn' : 'badge--ok'}`;
+  }
+  if (status) {
+    const parts = [
+      `本机 ${counts.local} 位`,
+      `游戏母库 ${counts.master} 位`,
+      `可下载素材 ${counts.packs} 位`,
+      `剧情时间轴 ${counts.timelines} 位`,
+    ];
+    const when = (report.resolved?.catalogUpdatedAt || '').replace('T', ' ').slice(0, 16);
+    status.textContent = `${parts.join(' · ')}${when ? `；catalog ${when} 更新` : ''}。`;
+  }
+  if (list) {
+    list.hidden = missing.length === 0;
+    list.innerHTML = missing.length ? missing.map((entry) => `
+      <div class="missing-item">
+        <span class="missing-item__no">${String(entry.number).padStart(3, '0')}</span>
+        <div class="missing-item__main">
+          <strong>${esc(entry.name || `未知名册角色 ${entry.id}`)}</strong>
+          <p>${esc(entry.reason)}${entry.hasSong ? ' · 有角色曲' : ''}${entry.hasVoice ? ' · 有首页语音' : ''}</p>
+        </div>
+        <span class="missing-item__status">${entry.importable ? '可以补齐' : entry.state === 'pending' ? '等游戏放素材' : '剧情角色'}</span>
+      </div>
+    `).join('') : '<div class="missing-empty">游戏母库与播放器名册一致。</div>';
+  }
+  if (importButton) {
+    importButton.disabled = importable.length === 0;
+    importButton.textContent = importable.length ? `补齐 ${importable.length} 位角色` : '没有可补齐的角色';
+  }
+}
+
+function renderGameSyncJob(job) {
+  const log = $('#gameImportLog');
+  const status = $('#gameSyncStatus');
+  if (!job) {
+    if (log) { log.hidden = true; log.textContent = ''; }
+    return;
+  }
+  if (log) {
+    log.hidden = false;
+    log.textContent = (job.lines || []).map((line) => line.text).join('\n');
+    log.scrollTop = log.scrollHeight;
+  }
+  if (status) {
+    const label = job.state === 'running' ? '正在补齐…' : job.state === 'done' ? '补齐完成' : '补齐中断';
+    const detail = job.error ? ` · ${job.error}` : '';
+    status.textContent = `${label}${detail}`;
+  }
+}
+
+async function pollGameSyncJob() {
+  try {
+    const result = await gameSyncApi('job');
+    renderGameSyncJob(result.job);
+    if (result.job?.state === 'running') return;
+    clearInterval(gameSyncJobTimer);
+    gameSyncJobTimer = 0;
+    if (result.job?.state === 'done' && result.job.imported?.length) {
+      gameSyncLastImport = result.job.imported;
+      toast(`已补齐 ${result.job.imported.length} 位角色`, 4000);
+      await refreshLibraryAfterImport();
+    } else if (result.job?.state === 'failed') {
+      toast(`补齐没有完成：${result.job.error || '未知原因'}`, 6000);
+    }
+  } catch (error) {
+    clearInterval(gameSyncJobTimer);
+    gameSyncJobTimer = 0;
+    toast(`读取补齐进度失败：${error.message}`, 4200);
+  }
+}
+
+function startGameSyncPolling() {
+  if (gameSyncJobTimer) return;
+  gameSyncJobTimer = setInterval(pollGameSyncJob, 900);
+}
+
+async function refreshLibraryAfterImport() {
+  try {
+    const bootstrap = await fetchJson(`/api/bootstrap?refresh=1&t=${Date.now()}`);
+    applyBootstrap(bootstrap, { preserveView: true });
+    renderSyncPage();
+    renderArchivePage();
+    renderCharacterRail();
+  } catch (error) {
+    toast(`刷新资料库失败：${error.message}`, 4000);
+  }
+  try {
+    const report = await gameSyncApi('scan', { method: 'POST', body: {} });
+    renderGameSyncReport(report);
+    // 扫描会把状态行改写成汇总句；补一句「刚刚补了几位」，免得结果被盖掉。
+    const imported = gameSyncLastImport;
+    if (imported?.length) {
+      const status = $('#gameSyncStatus');
+      if (status) {
+        status.textContent = `刚刚补齐 ${imported.length} 位：${imported.map((entry) => entry.name || entry.id).join('、')}。${status.textContent}`;
+      }
+    }
+  } catch { /* 扫描失败不影响补齐结果 */ }
+  try {
+    const info = await gameSyncApi('config');
+    renderGameSyncEnv(info.environment);
+  } catch { /* noop */ }
+}
+
+async function loadGameSyncConfig({ silent = false } = {}) {
+  try {
+    const info = await gameSyncApi('config');
+    const input = $('#gameDirInput');
+    if (input && !input.value) {
+      input.value = info.config?.gameDir || info.resolved?.gameFolder || '';
+    }
+    renderGameSyncEnv(info.environment);
+    if (info.job) {
+      renderGameSyncJob(info.job);
+      if (info.job.state === 'running') startGameSyncPolling();
+    }
+    if (!info.resolved?.ok && input && !input.value) {
+      const status = $('#gameSyncStatus');
+      if (status) status.textContent = info.resolved?.reason || '还没有找到游戏本体，请填上路径。';
+    }
+    return info;
+  } catch (error) {
+    if (!silent) toast(`读取游戏同步设置失败：${error.message}`, 4200);
+    return null;
+  }
+}
+
+async function scanGameCharacters({ dir } = {}) {
+  const input = $('#gameDirInput');
+  const path = (dir ?? input?.value ?? '').trim();
+  const button = $('#btnGameScan');
+  if (button) { button.disabled = true; button.dataset.busy = '1'; }
+  const status = $('#gameSyncStatus');
+  if (status) status.textContent = '正在读取游戏母库与 Addressables 目录…';
+  try {
+    const report = await gameSyncApi('scan', { method: 'POST', body: { gameDir: path } });
+    renderGameSyncReport(report);
+    if (report.ok) {
+      const importable = report.counts?.importable || 0;
+      toast(importable ? `发现 ${importable} 位可以补齐的角色` : '游戏母库与播放器名册一致', 3600);
+    } else {
+      toast(report.reason || '扫描失败', 5000);
+    }
+    return report;
+  } catch (error) {
+    if (status) status.textContent = `扫描失败：${error.message}`;
+    toast(`扫描失败：${error.message}`, 5000);
+    return null;
+  } finally {
+    if (button) { button.disabled = false; button.dataset.busy = '0'; }
+  }
+}
+
+async function startGameImport() {
+  const button = $('#btnGameImport');
+  if (button) button.disabled = true;
+  try {
+    const result = await gameSyncApi('import', { method: 'POST', body: { auto: true } });
+    if (!result.ok) {
+      toast(result.reason || '没有可补齐的角色', 5000);
+      if (button) button.disabled = false;
+      return;
+    }
+    renderGameSyncJob(result.job);
+    startGameSyncPolling();
+    toast('开始补齐，日志会写在这个面板里。', 3200);
+  } catch (error) {
+    toast(`补齐没有启动：${error.message}`, 5000);
+    if (button) button.disabled = false;
+  }
+}
+
+async function pickGameFolder() {
+  const pick = window.anemone?.library?.pickFolder;
+  if (!pick) {
+    toast('浏览器预览不能选目录；直接把游戏路径粘进来即可。', 4000);
+    $('#gameDirInput')?.focus();
+    return;
+  }
+  const folder = await pick();
+  if (!folder) return;
+  const input = $('#gameDirInput');
+  if (input) input.value = folder;
+  await scanGameCharacters({ dir: folder });
+}
+
+function bindGameSyncPanel() {
+  $('#btnGameScan')?.addEventListener('click', () => scanGameCharacters());
+  $('#btnGameImport')?.addEventListener('click', () => startGameImport());
+  $('#btnGameBrowse')?.addEventListener('click', () => pickGameFolder());
+  $('#btnGameAuto')?.addEventListener('click', async () => {
+    const info = await loadGameSyncConfig({ silent: true });
+    const folder = info?.candidates?.[0] || info?.resolved?.gameFolder || '';
+    if (!folder) {
+      toast('没有自动找到游戏本体，请手动填上路径。', 4000);
+      return;
+    }
+    const input = $('#gameDirInput');
+    if (input) input.value = folder;
+    await scanGameCharacters({ dir: folder });
+  });
+  $('#btnGameTools')?.addEventListener('click', async () => {
+    const button = $('#btnGameTools');
+    if (button) button.disabled = true;
+    try {
+      await gameSyncApi('tools', { method: 'POST', body: {} });
+      const info = await loadGameSyncConfig({ silent: true });
+      renderGameSyncEnv(info?.environment);
+      toast('AssetStudio 已就绪。', 3200);
+    } catch (error) {
+      toast(`获取 AssetStudio 失败：${error.message}`, 5000);
+    } finally {
+      if (button) button.disabled = false;
+    }
+  });
+  $('#gameDirInput')?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') { event.preventDefault(); scanGameCharacters(); }
+  });
+}
+
 function updateSyncPill() {
   const missing = state.audit?.missing?.length || 0;
   const pill = $('#syncPill');
@@ -2130,13 +2621,16 @@ function openSheet(name) {
 
 function closeSheets({ except = '' } = {}) {
   let anyOpen = false;
+  let closedAny = false;
   const dialogueSheet = $('#dialogueSheet');
   const dialogueWasOpen = Boolean(dialogueSheet && !dialogueSheet.hidden);
   const poemWasOpen = !$('#poemSheet')?.hidden;
   $$('.sheet').forEach((sheet) => {
-    if (sheet.id === except) { sheet.hidden = false; anyOpen = true; return; } 
-    if (!sheet.hidden) sheet.hidden = true;
+    if (sheet.id === except) { sheet.hidden = false; anyOpen = true; return; }
+    if (!sheet.hidden) { sheet.hidden = true; closedAny = true; }
   });
+  // 只有这一次真的收起了面板，才把它算成"刚关闭"。
+  if (closedAny) markOverlayClosed();
   if (dialogueWasOpen) stageChat?.closeSettings();
   if (poemWasOpen) { stageActor?.exitMonologue?.(); syncStageMouth(); }
   if (!except && !anyOpen) {
@@ -2161,6 +2655,7 @@ function openSettings() {
   const proactiveNode = $('#settingProactive');
   if (proactiveNode) proactiveNode.checked = stageChat?.proactive?.().enabled !== false;
   $('#settingScaleValue').textContent = `${state.scale}%`;
+  syncFontScaleUi();
   $$('#settingMemoryLang button').forEach((button) => button.classList.toggle('is-active', button.dataset.value === state.memoryLang));
   applyVoiceLangUi();
   openSheet('settingsSheet');
@@ -2224,17 +2719,18 @@ function setVoiceLanguage(lang) {
 function openLyricsEditor() {
   if (onlinePlayback) {
     if (!state.onlineLyricsLoaded) {
-      toast('网易云歌词还在读取，请稍候再点一次。', 2600);
+      toast('在线歌词还在读取，请稍候再点一次。', 2600);
       return;
     }
     const track = onlinePlayback.track;
-    const key = neteaseLyricKey(track.id);
+    const key = onlineLyricKey(track);
+    const platform = onlinePlatformOf(track) === 'qq' ? 'QQ 音乐' : '网易云';
     editor.open(key, ONLINE_LYRIC_LANG, state.onlineLines, {
       custom: lyricBook.hasOverride(key, ONLINE_LYRIC_LANG),
-      title: track.title || '网易云歌曲',
+      title: track.title || `${platform}歌曲`,
       artist: track.artist || '',
-      subtitle: `${track.title || '网易云歌曲'}${track.artist ? ` · ${track.artist}` : ''} · 网易云歌词`,
-      sourceLabel: '网易云歌词',
+      subtitle: `${track.title || `${platform}歌曲`}${track.artist ? ` · ${track.artist}` : ''} · ${platform}歌词`,
+      sourceLabel: `${platform}歌词`,
     });
     openSheet('lyricsSheet');
     return;
@@ -2468,6 +2964,25 @@ function setScale(percent) {
   memoryTheater?.actor?.setDisplayScale(state.scale / 100);
 }
 
+/** 界面字号：主界面、回忆字幕、抽屉和桌宠窗口一起缩放。 */
+function syncFontScaleUi() {
+  const slider = $('#settingFontScale');
+  if (slider) {
+    slider.min = String(FONT_SCALE_MIN);
+    slider.max = String(FONT_SCALE_MAX);
+    slider.value = String(state.fontScale);
+  }
+  const output = $('#settingFontScaleValue');
+  if (output) output.textContent = `${state.fontScale}%`;
+}
+
+function setFontScale(percent) {
+  state.fontScale = normalizeFontScale(percent);
+  applyFontScale(state.fontScale);
+  syncFontScaleUi();
+  return state.fontScale;
+}
+
 function toggleBare(force) {
   const app = $('#app');
   const on = typeof force === 'boolean' ? force : !app.classList.contains('is-bare');
@@ -2487,7 +3002,9 @@ function applyLowMode() {
 
 function closeCastDrawer() {
   const drawer = $('#castDrawer');
-  if (drawer) drawer.hidden = true;
+  if (!drawer || drawer.hidden) return;
+  markOverlayClosed();
+  drawer.hidden = true;
 }
 
 function toggleCastDrawer(force) {
@@ -2529,10 +3046,13 @@ function routeTo(name, { push = true } = {}) {
   $('#pageTitle').textContent = meta.title;
   $('#main').scrollTop = 0;
   if (name === 'songs') renderSongsPage();
-  if (name === 'playlists') neteasePage?.activate();
+if (name === 'playlists') applyPlatform(state.musicPlatform, { persist: false });
   if (name === 'memory') renderMemoryPage();
   if (name === 'archive') renderArchivePage();
-  if (name === 'sync') renderSyncPage();
+  if (name === 'sync') {
+    renderSyncPage();
+    loadGameSyncConfig({ silent: true });
+  }
   if (name === 'stage') {
     stageActor?.setActive(true);
     syncStageMouth();
@@ -2643,6 +3163,424 @@ async function toggleFullscreen() {
   } catch { toast('当前窗口无法进入全屏。', 1800); }
 }
 
+/* ---- 桌面壁纸模式 -------------------------------------------------------- */
+
+let wallpaperState = { available: false, enabled: false, attached: false, forwardMouse: true, error: '' };
+
+let wallpaperLook = false;
+
+function applyWallpaperUi(next = {}) {
+  wallpaperState = { ...wallpaperState, ...next };
+  // 只要开着壁纸模式就按壁纸外观渲染：启动时主进程要等页面画好才挂 WorkerW，
+  // 用 attached 判断会让完整界面先闪一下。
+  const attached = Boolean(wallpaperState.attached || (wallpaperState.enabled && wallpaperState.available));
+  wallpaperLook = attached;
+  document.body.classList.toggle('is-wallpaper', attached);
+  const row = $('#settingWallpaperRow');
+  const mouseRow = $('#settingWallpaperMouseRow');
+  if (row) row.hidden = !wallpaperState.available;
+  if (mouseRow) mouseRow.hidden = !wallpaperState.available || !wallpaperState.enabled;
+  const toggle = $('#settingWallpaper');
+  if (toggle) toggle.checked = Boolean(wallpaperState.attached || wallpaperState.enabled);
+  const lyricsToggle = $('#settingWallpaperLyrics');
+  if (lyricsToggle) lyricsToggle.checked = wallpaperHideLyrics();
+  const lyricsRow = $('#settingWallpaperLyricsRow');
+  if (lyricsRow) lyricsRow.hidden = !wallpaperState.available;
+  // 开机自启动：读主进程的登录项状态（默认关）。
+  const autoRow = $('#settingAutoStartWallpaperRow');
+  if (autoRow) autoRow.hidden = !wallpaperState.available;
+  const autoToggle = $('#settingAutoStartWallpaper');
+  if (autoToggle) {
+    window.anemone?.wallpaper?.autoStart?.().then((result) => {
+      autoToggle.checked = result?.enabled === true;
+      autoToggle.disabled = false;
+    }).catch(() => { autoToggle.disabled = false; });
+  }
+  const skipIntroToggle = $('#settingSkipIntro');
+  if (skipIntroToggle) skipIntroToggle.checked = Storage.read('skipIntro', false) === true;
+  const mouseToggle = $('#settingWallpaperMouse');
+  if (mouseToggle) mouseToggle.checked = wallpaperState.forwardMouse !== false;
+  applyWallpaperLyrics();
+  // 壁纸模式的层数与普通模式不同，进来/出去都按当前模式重建一次装饰。
+  if (typeof seedPetals === 'function' && currentCharacter()) seedPetals();
+  if (attached) {
+    // 壁纸层里只有舞台：把无关页面收起来，免得鼠标转发停下来时留着一个回不去的界面。
+    closeSheets();
+    closeCastDrawer();
+    stageChat?.closeChat?.();
+    closeStageWheel();
+    // 拖拽会让人物在桌面上乱跑，壁纸模式下锁死站位。
+    stageActor?.setFocus?.(stagePanValue());
+    if (state.route !== 'stage') routeTo('stage');
+  }
+}
+
+/* ---- 壁纸模式：隐藏歌词 / 锁定拖拽 -------------------------------------- */
+
+function wallpaperHideLyrics() {
+  return Storage.read('wallpaperHideLyrics', true) !== false;
+}
+
+function applyWallpaperLyrics() {
+  const hide = wallpaperLook && wallpaperHideLyrics();
+  document.body.classList.toggle('is-wallpaper-lyrics-off', hide);
+  const lyrics = $('#stageLyrics');
+  if (lyrics) lyrics.hidden = hide;
+  // 右上角置顶面板需要知道当前的歌词开关状态。
+  window.anemone?.dock?.pushState?.({ lyricsVisible: !wallpaperHideLyrics() });
+}
+
+function toggleWallpaperLyrics() {
+  const hide = !wallpaperHideLyrics();
+  Storage.write('wallpaperHideLyrics', hide);
+  applyWallpaperLyrics();
+  toast(hide ? '壁纸里隐藏歌词。' : '壁纸里显示歌词。', 2200);
+}
+
+async function initWallpaper() {
+  const bridge = window.anemone?.wallpaper;
+  if (!bridge) {
+    // 浏览器预览：没有桌面壁纸层，把这两行藏起来。
+    $('#settingWallpaperRow')?.setAttribute('hidden', '');
+    $('#settingWallpaperMouseRow')?.setAttribute('hidden', '');
+    $('#settingWallpaperLyricsRow')?.setAttribute('hidden', '');
+    return;
+  }
+  // 模块顶部已经问过一次，直接用，省一次 IPC。
+  if (wallpaperBootState) applyWallpaperUi(wallpaperBootState);
+  try {
+    const report = await bridge.state();
+    applyWallpaperUi(report || {});
+  } catch { /* 拿不到状态就当没开 */ }
+  bridge.onState((report) => applyWallpaperUi(report || {}));
+}
+
+async function setWallpaperMode(enabled) {
+  const bridge = window.anemone?.wallpaper;
+  if (!bridge) { toast('壁纸模式只在桌面版可用。', 3200); return; }
+  const toggle = $('#settingWallpaper');
+  if (toggle) toggle.disabled = true;
+  try {
+    const result = await bridge.set(enabled);
+    if (result?.available === false || result?.ok === false) {
+      throw new Error(result?.error || '没能切换壁纸模式');
+    }
+    applyWallpaperUi({ ...(result || {}), enabled: Boolean(enabled) });
+    toast(enabled ? '已切换成桌面壁纸；右上角悬停可以退出来。' : '已回到普通窗口。', 3200);
+  } catch (error) {
+    if (toggle) toggle.checked = !enabled;
+    toast(`壁纸模式切换失败：${error.message}`, 5000);
+  } finally {
+    if (toggle) toggle.disabled = false;
+  }
+}
+
+async function setWallpaperMouse(enabled) {
+  const bridge = window.anemone?.wallpaper;
+  if (!bridge) return;
+  try {
+    await bridge.setForwardMouse(enabled);
+    applyWallpaperUi({ forwardMouse: Boolean(enabled) });
+    toast(enabled ? '壁纸模式会转发鼠标。' : '壁纸模式变成纯展示。', 2600);
+  } catch (error) {
+    toast(`切换失败：${error.message}`, 4200);
+  }
+}
+
+async function setAutoStartWallpaper(enabled) {
+  const bridge = window.anemone?.wallpaper;
+  if (!bridge?.autoStart) { toast('开机自启动只在桌面版可用。', 3000); return; }
+  const toggle = $('#settingAutoStartWallpaper');
+  if (toggle) toggle.disabled = true;
+  try {
+    const result = await bridge.autoStart(enabled);
+    if (result?.packaged === false) {
+      // 开发模式下不写注册表，只记住偏好。
+      toast(enabled ? '已记录：打包版开机会直接进壁纸模式。' : '已关闭开机自启动。', 3200);
+    } else {
+      toast(enabled ? '开机后会直接进入桌面壁纸。' : '已关闭开机自启动。', 3000);
+    }
+  } catch (error) {
+    if (toggle) toggle.checked = !enabled;
+    toast(`设置失败：${error.message}`, 4200);
+  } finally {
+    if (toggle) toggle.disabled = false;
+  }
+}
+
+/* ---- 壁纸模式的歌单竖条（和换人同款样式） ---- */
+
+function playlistDrawerCover(playlist) {
+  try { return playlistCover(playlist); } catch { return ''; }
+}
+
+let onlinePlaylistCache = { at: 0, netease: null, qq: null };
+
+/** 在线歌单：拉一次缓存 60 秒，登录了哪个平台就只显示哪个。 */
+async function loadOnlinePlaylists(force = false) {
+  const now = Date.now();
+  if (!force && onlinePlaylistCache.at && now - onlinePlaylistCache.at < 60_000) return onlinePlaylistCache;
+  const [neteaseStatus, qqStatus] = await Promise.all([
+    Netease.status().catch(() => null),
+    Qq.status().catch(() => null),
+  ]);
+  const result = { at: now, netease: null, qq: null };
+  if (neteaseStatus?.bound) {
+    const data = await Netease.playlists().catch(() => null);
+    if (Array.isArray(data?.playlists)) result.netease = data.playlists;
+  }
+  if (qqStatus?.bound) {
+    const data = await Qq.playlists().catch(() => null);
+    if (Array.isArray(data?.playlists)) result.qq = data.playlists;
+  }
+  onlinePlaylistCache = result;
+  return result;
+}
+
+function playlistGroupHtml(title, items) {
+  if (!items.length) return '';
+  return `<span class="playlist-group__title">${esc(title)}</span>` + items.join('');
+}
+
+function renderPlaylistDrawer() {
+  const rail = $('#playlistRail');
+  if (!rail) return;
+  const playlists = state.playlists || [];
+
+  // 抒情诗：全部 + 自建歌单（本地）
+  const local = [];
+  local.push(`<button type="button" class="rail-thumb${!state.playlistId ? ' is-active' : ''}" data-playlist-id="">
+    <span class="rail-thumb__note">♪</span>
+    <span>全部歌曲</span>
+  </button>`);
+  for (const playlist of playlists) {
+    const cover = playlistDrawerCover(playlist);
+    const active = playlist.id === state.playlistId;
+    local.push(`
+      <button type="button" class="rail-thumb${active ? ' is-active' : ''}" data-playlist-id="${esc(playlist.id)}">
+        ${cover ? `<img src="${esc(cover)}" alt="" loading="lazy" draggable="false">` : '<span class="rail-thumb__note">♪</span>'}
+        <span>${esc(playlist.name)}</span>
+      </button>
+    `);
+  }
+
+  rail.innerHTML = playlistGroupHtml('抒情诗', local);
+  const index = $('#playlistDrawerIndex');
+  if (index) index.textContent = `${playlists.length} 张`;
+
+  // 在线歌单：异步补上，登录了哪个平台就出现哪一段。
+  void loadOnlinePlaylists().then((online) => {
+    if (!rail.isConnected) return;
+    const extra = [];
+    if (online.netease?.length) {
+      extra.push(playlistGroupHtml('网易云', online.netease.map((item) => `
+        <button type="button" class="rail-thumb" data-remote="netease" data-remote-id="${esc(item.id)}">
+          ${item.cover ? `<img src="${esc(item.cover)}" alt="" loading="lazy" draggable="false">` : '<span class="rail-thumb__note">♪</span>'}
+          <span>${esc(item.name)}</span>
+        </button>`)));
+    }
+    if (online.qq?.length) {
+      extra.push(playlistGroupHtml('QQ 音乐', online.qq.map((item) => `
+        <button type="button" class="rail-thumb" data-remote="qq" data-remote-id="${esc(item.id)}">
+          ${item.cover ? `<img src="${esc(item.cover)}" alt="" loading="lazy" draggable="false">` : '<span class="rail-thumb__note">♪</span>'}
+          <span>${esc(item.name)}</span>
+        </button>`)));
+    }
+    if (extra.length) rail.insertAdjacentHTML('beforeend', extra.join(''));
+  });
+}
+
+/* 在线歌单：先列出曲目，点哪首播哪首。 */
+let remoteTrackView = null;
+
+function renderRemoteTracks(platform, id, tracks, title) {
+  const rail = $('#playlistRail');
+  if (!rail) return;
+  remoteTrackView = { platform, id, tracks, title };
+  const index = $('#playlistDrawerIndex');
+  if (index) index.textContent = tracks.length + ' 首';
+  const head = $('#playlistDrawer h2');
+  if (head) head.textContent = String(title || '歌单').slice(0, 12);
+  $('#btnPlaylistBack')?.removeAttribute('hidden');
+  rail.innerHTML = tracks.map((track, i) => {
+    const name = String(track.name || track.title || '未命名');
+    return '<button type="button" class="rail-thumb rail-thumb--track" data-track="' + i + '">'
+      + '<span class="rail-thumb__note">' + (i + 1) + '</span>'
+      + '<span>' + esc(name) + '</span>'
+      + '</button>';
+  }).join('');
+}
+
+async function openRemotePlaylist(platform, id) {
+  const source = platform === 'qq' ? Qq : Netease;
+  const label = platform === 'qq' ? 'QQ 音乐' : '网易云';
+  const rail = $('#playlistRail');
+  if (rail) rail.innerHTML = '<p class="playlist-empty">正在读取…</p>';
+  try {
+    const data = await source.playlist(id);
+    const collection = data?.collection || data || {};
+    const tracks = (data?.tracks || collection.tracks || []).filter((track) => track?.id);
+    if (!tracks.length) {
+      toast('这张歌单里没有可播放的曲子。', 3200);
+      renderPlaylistDrawer();
+      return;
+    }
+    renderRemoteTracks(platform, id, tracks, collection.title || data?.title || label + '歌单');
+  } catch (error) {
+    toast(label + '歌单读取失败：' + error.message, 4600);
+    renderPlaylistDrawer();
+  }
+}
+
+/* 本地歌单：同样进二级，列出每首歌。 */
+let localTrackView = null;
+
+function renderLocalTracks(playlistId, name, songs) {
+  const rail = $('#playlistRail');
+  if (!rail) return;
+  localTrackView = { playlistId, songs };
+  const index = $('#playlistDrawerIndex');
+  if (index) index.textContent = songs.length + ' 首';
+  const head = $('#playlistDrawer h2');
+  if (head) head.textContent = String(name || '歌单').slice(0, 12);
+  $('#btnPlaylistBack')?.removeAttribute('hidden');
+  if (!songs.length) {
+    rail.innerHTML = '<p class="playlist-empty">这张歌单还没有歌。</p>';
+    return;
+  }
+  rail.innerHTML = songs.map((song, i) => {
+    // 本地曲目的 title 是 { ja, en } 这样的对象，直接 String() 会变成 [object Object]。
+    const label = String(song.title?.ja || song.title?.en || song.number || '未命名');
+    return '<button type="button" class="rail-thumb rail-thumb--track" data-local-track="' + i + '">'
+      + '<span class="rail-thumb__note">' + (i + 1) + '</span>'
+      + '<span>' + esc(label) + '</span>'
+      + '</button>';
+  }).join('');
+}
+
+function backToPlaylistGroups() {
+  remoteTrackView = null;
+  localTrackView = null;
+  const head = $('#playlistDrawer h2');
+  if (head) head.textContent = '歌单';
+  $('#btnPlaylistBack')?.setAttribute('hidden', '');
+  renderPlaylistDrawer();
+}
+function openPlaylistDrawer() {
+  const drawer = $('#playlistDrawer');
+  if (!drawer) return;
+  closeCastDrawer();
+  renderPlaylistDrawer();
+  drawer.hidden = false;
+  markOverlayClosed();
+}
+
+function closePlaylistDrawer() {
+  const drawer = $('#playlistDrawer');
+  if (!drawer || drawer.hidden) return;
+  drawer.hidden = true;
+  remoteTrackView = null;
+  localTrackView = null;
+  const head = $('#playlistDrawer h2');
+  if (head) head.textContent = '歌单';
+  $('#btnPlaylistBack')?.setAttribute('hidden', '');
+  markOverlayClosed();
+}
+
+function togglePlaylistDrawer(force) {
+  const drawer = $('#playlistDrawer');
+  if (!drawer) return;
+  const open = typeof force === 'boolean' ? force : drawer.hidden;
+  if (open) openPlaylistDrawer();
+  else closePlaylistDrawer();
+}
+
+function bindWallpaperControls() {
+  $('#playlistRail')?.addEventListener('click', (event) => {
+    // 曲目：播这一首，整张歌单做队列。
+    const trackNode = event.target.closest('[data-track]');
+    if (trackNode && remoteTrackView) {
+      const index = Number(trackNode.dataset.track) || 0;
+      const track = remoteTrackView.tracks[index];
+      if (!track) return;
+      void playOnlineTrack(track, remoteTrackView.tracks, remoteTrackView.title)
+        .then(() => closePlaylistDrawer());
+      return;
+    }
+    const remote = event.target.closest('[data-remote]');
+    if (remote) {
+      void openRemotePlaylist(remote.dataset.remote, remote.dataset.remoteId);
+      return;
+    }
+    // 本地曲目：播这一首，队列是整张歌单。
+    const localNode = event.target.closest('[data-local-track]');
+    if (localNode && localTrackView) {
+      const index = Number(localNode.dataset.localTrack) || 0;
+      const song = localTrackView.songs[index];
+      if (!song) return;
+      playSongEntry(song, { queue: localTrackView.songs, playlistId: localTrackView.playlistId });
+      closePlaylistDrawer();
+      return;
+    }
+    const item = event.target.closest('[data-playlist-id]');
+    if (!item) return;
+    // 抒情诗的歌单也进二级：先看歌，再决定播哪首。
+    const id = item.dataset.playlistId || '';
+    const playlist = id ? (state.playlists || []).find((p) => p.id === id) : null;
+    const songs = playlist ? playlistSongs(playlist) : (state.songs || []);
+    renderLocalTracks(id, playlist ? playlist.name : '全部歌曲', songs);
+  });
+  $('#btnPlaylistBack')?.addEventListener('click', () => backToPlaylistGroups());
+  $('#btnPlaylistDrawerClose')?.addEventListener('click', () => closePlaylistDrawer());
+  $('#playlistDrawer')?.addEventListener('click', (event) => {
+    // 点空白处收起（列表内部已处理）
+    if (event.target === event.currentTarget) closePlaylistDrawer();
+  });
+  $('#settingAutoStartWallpaper')?.addEventListener('change', (event) => {
+    void setAutoStartWallpaper(event.target.checked);
+  });
+  $('#settingSkipIntro')?.addEventListener('change', (event) => {
+    Storage.write('skipIntro', Boolean(event.target.checked));
+    toast(event.target.checked ? '下次启动直接进入舞台。' : '下次启动会播开场。', 2600);
+  });
+  $('#settingWallpaper')?.addEventListener('change', (event) => {
+    void setWallpaperMode(event.target.checked);
+  });
+  $('#settingWallpaperMouse')?.addEventListener('change', (event) => {
+    void setWallpaperMouse(event.target.checked);
+  });
+  $('#settingWallpaperLyrics')?.addEventListener('change', (event) => {
+    Storage.write('wallpaperHideLyrics', Boolean(event.target.checked));
+    applyWallpaperLyrics();
+    toast(event.target.checked ? '壁纸里只留人物与台词。' : '壁纸里也会显示歌词。', 2400);
+  });
+  // 右上角面板是独立置顶窗口（app/desktop/dock.cjs）：它把按钮动作发过来，这里执行。
+  window.anemone?.dock?.onAction?.((action) => {
+    const proxy = {
+      memory: '#btnOpenMemory',
+      poem: '#btnPoem',
+      voice: '#btnTapVoice',
+      chat: '#btnStageChat',
+      cast: '#btnCast',
+      motion: '#btnMotionPreview',
+    }[action];
+    if (proxy) $(proxy)?.click();
+    else if (action === 'pause') {
+      togglePlayback();
+      window.anemone?.dock?.pushState?.({ lyricsVisible: !wallpaperHideLyrics(), playing: !audio?.song?.paused });
+    } else if (action === 'playlist') togglePlaylistDrawer();
+    else if (action === 'lyrics') toggleWallpaperLyrics();
+    else if (action === 'settings') openSettings();
+    else if (action === 'home') {
+      // 回到 Anemone 主界面：退出壁纸并把窗口拉到前台。
+      void setWallpaperMode(false).then(() => window.anemone?.window?.showMain?.());
+    } else if (action === 'exit') void setWallpaperMode(false);
+  });
+
+  // 托盘菜单的「打开设置」。
+  window.anemone?.menu?.onOpenSettings?.(() => { if (!state.settingsOpen) openSettings(); });
+}
+
 function bindWindowControls() {
   const desktop = window.anemone?.window;
   const fullscreenButton = $('#btnFullscreen');
@@ -2674,6 +3612,7 @@ function closeStageWheel({ restoreFocus = false } = {}) {
   const menu = $('#stageActions');
   const trigger = $('#btnStageActions');
   if (!menu || menu.hidden) return;
+  markOverlayClosed();
   menu.hidden = true;
   trigger.ariaExpanded = 'false';
   if (restoreFocus) trigger.focus({ preventScroll: true });
@@ -2724,14 +3663,18 @@ function bindStageWheel() {
   });
   stage.addEventListener('pointerdown', (event) => {
     if (event.button !== 2 || !available(event.target)) return;
+    // 壁纸模式用右上角那条面板，右键轮盘在桌面上太容易误触。
+    if (document.body.classList.contains('is-wallpaper')) return;
     event.preventDefault();
     origin = { x: event.clientX, y: event.clientY };
     open(origin.x, origin.y);
   });
   menu.addEventListener('contextmenu', (event) => event.preventDefault());
   stage.addEventListener('contextmenu', (event) => {
+    lastContextMenuAt = performance.now();
     if (!menu.hidden || available(event.target)) event.preventDefault();
   });
+  window.addEventListener('contextmenu', () => { lastContextMenuAt = performance.now(); }, true);
   window.addEventListener('pointermove', (event) => {
     if (!menu.hidden && origin && (event.buttons & 2)) selectFromPointer(event);
   });
@@ -3171,9 +4114,12 @@ function bindEvents() {
   });
   bindStageWheel();
   bindStagePan();
+  bindStageTap();
   bindStageChat();
   bindNeteasePage();
+  bindGameSyncPanel();
   bindWindowControls();
+  bindWallpaperControls();
   const petButton = $('#btnPet');
   petButton?.addEventListener('click', openPetWindow);
   if (window.anemone?.pet && petButton) {
@@ -3191,6 +4137,11 @@ function bindEvents() {
   });
 
   $('#settingScale')?.addEventListener('input', (event) => setScale(Number(event.target.value), { source: 'settings' }));
+  $('#settingFontScale')?.addEventListener('input', (event) => setFontScale(event.target.value));
+  $('#settingFontScale')?.addEventListener('change', () => {
+    saveFontScale(state.fontScale);
+    toast(`界面字号 ${state.fontScale}%`, 1800);
+  });
 
   $('#btnSettings')?.addEventListener('click', openSettings);
   $('#sheetBackdrop')?.addEventListener('click', () => closeSheets());
@@ -3330,6 +4281,15 @@ function bindEvents() {
   }, { passive: true });
 
   window.addEventListener('storage', (event) => {
+    if (event.key === 'anemone.fontScale' && event.newValue) {
+      // 桌宠窗口里调了字号，主界面跟着改。
+      try {
+        state.fontScale = normalizeFontScale(JSON.parse(event.newValue));
+        applyFontScale(state.fontScale);
+        syncFontScaleUi();
+      } catch { /* invalid storage event */ }
+      return;
+    }
     if (event.key === 'anemone.voiceLang' && event.newValue) {
       // 桌宠窗口里换了语种，主界面跟着换，避免两边不一致。
       try {
@@ -3402,7 +4362,11 @@ function makePetals(host, count, { foreground = false } = {}) {
     petal.style.setProperty('--w', `${size.toFixed(1)}px`);
     petal.style.setProperty('--h', `${(size * (.62 + Math.random() * .55)).toFixed(1)}px`);
     petal.style.setProperty('--o', `${(foreground ? .18 + Math.random() * .32 : .16 + Math.random() * .3).toFixed(2)}`);
-    petal.style.setProperty('--blur', `${(foreground ? Math.random() * 2.4 : Math.random() * 1.2).toFixed(1)}px`);
+    // 模糊滤镜会让每个花瓣每帧重新光栅化，桌面壁纸层承受不起；壁纸模式下不加模糊。
+    const blurPx = document.body.classList.contains('is-wallpaper')
+      ? 0
+      : (foreground ? Math.random() * 2.4 : Math.random() * 1.2);
+    petal.style.setProperty('--blur', `${blurPx.toFixed(1)}px`);
     petal.style.setProperty('--dur', `${(22 + Math.random() * 28).toFixed(1)}s`);
     petal.style.setProperty('--delay', `${(-Math.random() * 44).toFixed(1)}s`);
     petal.style.setProperty('--rot', `${(Math.random() * 360).toFixed(0)}deg`);
@@ -3414,8 +4378,11 @@ function makePetals(host, count, { foreground = false } = {}) {
 }
 function seedPetals(character = currentCharacter()) {
   const n = Number(character?.number || 2);
-  makePetals($('#worldPetals'), 24);
-  makePetals($('#stagePetals'), 14, { foreground: true });
+  // 桌面壁纸层每帧都要和图标层一起合成：花瓣（带模糊的持续动画）是这里最贵的一层，
+  // 壁纸模式下只留一小部分，观感还在，合成成本降下来。
+  const wallpaper = document.body.classList.contains('is-wallpaper');
+  makePetals($('#worldPetals'), wallpaper ? 9 : 24);
+  makePetals($('#stagePetals'), wallpaper ? 4 : 14, { foreground: true });
   const mtHost = $('#mtPetals');
   if (mtHost) makePetals(mtHost, 28, { foreground: true });
   document.documentElement.style.setProperty('--tone', `${(n % 5) + 1}`);
@@ -3508,6 +4475,8 @@ function applyBootstrap(bootstrap, { preserveView = false } = {}) {
 }
 
 async function boot() {
+  const mark = (name) => { try { performance.mark(name); } catch { /* 老内核没有 mark */ } };
+  mark('anemone:boot-start');
   bootLog('正在展开 Addressables 记忆目录…', 12);
   let bootstrap;
   try {
@@ -3516,6 +4485,7 @@ async function boot() {
     bootLog(`无法读取本地资料库 · ${error.message}`, 100);
     return;
   }
+  mark('anemone:bootstrap');
   bootLog('正在铺开纸页与金箔…', 34);
   state.boot = bootstrap;
   $('#appVersion').textContent = `Anemone Echo ${bootstrap.app.version}`;
@@ -3525,8 +4495,11 @@ async function boot() {
   lyricBook = new LyricBook(bootstrap);
   initAudio();
   applyBootstrap(bootstrap);
+  mark('anemone:applied');
+  // 舞台氛围与壁纸状态互不依赖，并行等。
   stageFx = new StageFx();
-  await stageFx.init();
+  await Promise.all([stageFx.init(), initWallpaper()]);
+  mark('anemone:stagefx');
   bootLog('正在整理 950 段回忆与声音…', 61);
   sfx.bind();
   setupStaticUi();
@@ -3551,12 +4524,12 @@ async function boot() {
     onSave: async (songId, language, lines) => {
       const key = String(songId);
       const resulting = await lyricBook.save(key, language, lines);
-      if (key.startsWith('ne-')) {
-        if (onlinePlayback && neteaseLyricKey(onlinePlayback.track.id) === key) {
+      if (isOnlineLyricKey(key)) {
+        if (onlinePlayback && onlineLyricKey(onlinePlayback.track) === key) {
           updateOnlineLyricButton();
           paintOnlineLyrics(linesWithOverride(key, state.onlineBaseLines));
         }
-        toast('网易云歌词已保存到本地。', 2400);
+        toast('在线歌词已保存到本地。', 2400);
       } else if (key.startsWith('lm-')) {
         if (localPlayback && localLyricKey(localPlayback.track.id) === key) {
           renderLocalLyrics();
@@ -3572,13 +4545,13 @@ async function boot() {
     onReset: async (songId, language) => {
       const key = String(songId);
       const resulting = await lyricBook.reset(key, language);
-      if (key.startsWith('ne-')) {
+      if (isOnlineLyricKey(key)) {
         const base = state.onlineBaseLines.map((line) => ({ time: line.time, text: line.text }));
-        if (onlinePlayback && neteaseLyricKey(onlinePlayback.track.id) === key) {
+        if (onlinePlayback && onlineLyricKey(onlinePlayback.track) === key) {
           updateOnlineLyricButton();
           paintOnlineLyrics(state.onlineBaseLines);
         }
-        toast('已恢复网易云官方歌词。', 2400);
+        toast('已恢复官方在线歌词。', 2400);
         return base;
       }
       if (key.startsWith('lm-')) {
@@ -3654,7 +4627,8 @@ async function boot() {
   renderArchivePage();
   renderSyncPage();
   renderLedger(currentCharacter());
-  await loadPersona(currentCharacter());
+  // 角色档案与其它首屏渲染可以并行：档案只影响对话栏的称呼，不影响舞台。
+  const personaPromise = loadPersona(currentCharacter());
   renderLyricsIntoPanel({ scrollTop: true });
   const initialWithSong = initialSong || state.songs[0];
   if (initialWithSong) applySong(initialWithSong, { autoplay: false, force: true });
@@ -3666,6 +4640,10 @@ async function boot() {
 
   // Load the actor after the stage has real dimensions; boot stays visible above.
   await chooseCharacter(initial, { autoplay: false, syncSong: false });
+  mark('anemone:actor-ready');
+  // 角色画好之后才让主进程把窗口挂进壁纸层：不和首帧加载抢资源。
+  window.anemone?.wallpaper?.ready?.();
+  void personaPromise;
   const playPetSong = ({ number, language } = {}) => {
     const song = state.songByNumber.get(String(number));
     if (!song || !['ja', 'en'].includes(language)) return;
@@ -3679,6 +4657,8 @@ async function boot() {
     try { playPetSong(JSON.parse(event.newValue)); } catch { /* invalid storage event */ }
   });
   bootLog('一切就绪', 100);
+  // 完整看过一次之后，下次只放一秒钟片头。
+  if (!introSeen) Storage.write('introSeen', true);
   bootIntro.done();
   // 语音开着的用户：开场结束后在后台把 v5 引擎拉起来，并顺手合成一句丢掉。
   // 模型加载 + CUDA graph 捕获是一次性的十几秒成本，摊在这里，第一条回复就不用等。
@@ -3704,6 +4684,7 @@ window.__anemone = {
   state,
   routeTo,
   chooseCharacter,
+  setFontScale,
   openMemoryFor,
   playSongEntry,
   openArchiveDetail,

@@ -27,10 +27,12 @@ if (process.env.ELECTRON_RUN_AS_NODE && process.env.ANEMONE_GUI_RELAUNCH !== '1'
  *   - a transparent, always-on-top Live2D pet window
  *   - an internal protocol for the bundled assets and library API
  */
-const { app, BrowserWindow, Menu, ipcMain, screen, shell, protocol, dialog } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, screen, shell, protocol, dialog, Tray, nativeImage } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { migratePreferences } = require('./migrate.cjs');
+const { createWallpaperController } = require('./wallpaper.cjs');
+const { createDockWindow } = require('./dock.cjs');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const VERSION = require(path.join(ROOT, 'package.json')).version;
@@ -43,6 +45,13 @@ const APP_TITLE = 'Anemone Echo';
 const PET_SIZE = { width: 660, height: 800 };
 const PET_CHAT_WIDTH = 350;
 const IS_DEV = process.env.ANEMONE_DEV === '1';
+// ANEMONE_PERF=1 时把启动各阶段的耗时打到 stderr，排查"启动慢"用。
+const PERF = process.env.ANEMONE_PERF === '1';
+const BOOT_AT = Date.now();
+function perf(label) {
+  if (!PERF) return;
+  console.error(`[perf] +${String(Date.now() - BOOT_AT).padStart(5)}ms ${label}`);
+}
 app.setName(APP_TITLE);
 app.setPath('userData', path.join(app.getPath('appData'), APP_TITLE));
 const DATA_DIR = path.join(app.getPath('userData'), 'data');
@@ -69,6 +78,59 @@ let songReceiver = null;
 let pendingPetSong = null;
 let petStateTimer = 0;
 let booted = false;
+let wallpaper = null;
+let tray = null;
+let dockWindow = null;
+// 启动时自动挂壁纸：等渲染进程说"角色已经画好"再挂，别和首模型加载抢资源。
+let wallpaperAttachPending = false;
+
+/* ── 壁纸模式的偏好（wallpaper_mode / wallpaper_forward_mouse） ───────── */
+
+function wallpaperStoreFile() {
+  return path.join(app.getPath('userData'), 'wallpaper-state.json');
+}
+
+const wallpaperStore = {
+  data: {},
+  load() {
+    try { this.data = JSON.parse(fs.readFileSync(wallpaperStoreFile(), 'utf8')) || {}; }
+    catch { this.data = {}; }
+    return this;
+  },
+  get(key, fallback) {
+    return Object.prototype.hasOwnProperty.call(this.data, key) ? this.data[key] : fallback;
+  },
+  set(key, value) {
+    this.data[key] = value;
+    try {
+      fs.mkdirSync(path.dirname(wallpaperStoreFile()), { recursive: true });
+      fs.writeFileSync(wallpaperStoreFile(), JSON.stringify(this.data, null, 2));
+    } catch { /* 只读配置目录 */ }
+  },
+};
+
+/** 壁纸模式下窗口要像一张壁纸：铺满工作区、不上任务栏、不置顶。 */
+function applyWallpaperWindowMode(on) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (on) {
+    mainWindow.setSkipTaskbar(true);
+    mainWindow.setAlwaysOnTop(false);
+    if (mainWindow.isFullScreen()) mainWindow.setFullScreen(false);
+    if (mainWindow.isMaximized()) mainWindow.unmaximize();
+    const area = dipWorkArea(screen.getDisplayMatching(mainWindow.getBounds()));
+    mainWindow.setBounds({
+      x: Math.round(area.x), y: Math.round(area.y),
+      width: Math.round(area.width), height: Math.round(area.height),
+    });
+  } else {
+    mainWindow.setSkipTaskbar(false);
+    mainWindow.setAlwaysOnTop(false);
+    mainWindow.setBounds({ x: 0, y: 0, width: 1200, height: 800 });
+    mainWindow.maximize();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+}
 
 function petStateFile() {
   return path.join(app.getPath('userData'), 'pet-state.json');
@@ -132,6 +194,13 @@ function defaultPetBounds() {
 }
 
 function focusOrCreateMainWindow() {
+  // 壁纸模式下主窗口被挂进了桌面壁纸层，show() 拉不出来：先把壁纸模式退掉再当普通窗口用。
+  if (wallpaper?.isAttached()) {
+    wallpaper.setEnabled(false);
+    applyWallpaperWindowMode(false);
+    notifyWallpaperState();
+    return;
+  }
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
@@ -200,8 +269,12 @@ function createMainWindow() {
   window.webContents.on('did-finish-load', publishWindowState);
   mainWindow.on('page-title-updated', (event) => event.preventDefault());
   guardNavigation(mainWindow);
+  perf('窗口已创建，请求加载页面');
   mainWindow.loadURL(`${APP_URL}/`).catch(console.error);
+  mainWindow.webContents.once('dom-ready', () => perf('dom-ready'));
+  mainWindow.webContents.once('did-finish-load', () => perf('did-finish-load'));
   mainWindow.once('ready-to-show', () => {
+    perf('ready-to-show → 显示窗口');
     mainWindow.maximize();
     mainWindow.show();
     if (IS_DEV) mainWindow.webContents.openDevTools({ mode: 'detach' });
@@ -420,7 +493,180 @@ function settlePetSize() {
   correct();
 }
 
+/* ── 托盘：壁纸模式下窗口在桌面图标层里，托盘是把它叫回来/退出的地方 ────── */
+
+function createTray() {
+  if (tray) return tray;
+  let image = nativeImage.createFromPath(path.join(__dirname, 'icon.ico'));
+  if (!image.isEmpty()) image = image.resize({ width: 16, height: 16 });
+  try {
+    tray = new Tray(image);
+  } catch (error) {
+    console.warn('[tray] 创建失败', error);
+    return null;
+  }
+  tray.setToolTip(APP_TITLE);
+  refreshTrayMenu();
+  tray.on('click', () => focusOrCreateMainWindow());
+  perf('托盘已创建');
+  return tray;
+}
+
+function refreshTrayMenu() {
+  if (!tray) return;
+  const attached = Boolean(wallpaper?.isAttached());
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: attached ? '回到主窗口' : '显示主窗口', click: () => focusOrCreateMainWindow() },
+    { type: 'separator' },
+    {
+      label: '桌面壁纸模式',
+      type: 'checkbox',
+      checked: wallpaperStore.get('wallpaper_mode', false) === true,
+      click: (item) => {
+        if (!wallpaper) return;
+        const result = wallpaper.setEnabled(Boolean(item.checked));
+        applyWallpaperWindowMode(Boolean(item.checked));
+        notifyWallpaperState();
+        if (!result.ok && result.error) dialog.showMessageBox({ message: '壁纸模式没能打开', detail: result.error });
+        refreshTrayMenu();
+      },
+    },
+    {
+      label: '壁纸模式保留交互',
+      type: 'checkbox',
+      checked: wallpaperStore.get('wallpaper_forward_mouse', true) !== false,
+      click: (item) => {
+        wallpaper?.setForwardMouse(Boolean(item.checked));
+        notifyWallpaperState();
+        refreshTrayMenu();
+      },
+    },
+    { type: 'separator' },
+    {
+      label: '打开设置',
+      click: () => {
+        focusOrCreateMainWindow();
+        notify('anemone:open-settings');
+      },
+    },
+    { type: 'separator' },
+    { label: '退出 Anemone Echo', click: () => { wallpaper?.dispose(); app.quit(); } },
+  ]));
+}
+
+function notify(channel, payload) {
+  for (const win of [mainWindow, petWindow]) {
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      try { win.webContents.send(channel, payload); } catch { /* 正在销毁 */ }
+    }
+  }
+}
+
+function wallpaperReport() {
+  if (!wallpaper) {
+    return { available: false, enabled: false, attached: false, forwardMouse: false, mode: '', error: '壁纸模式只在桌面版可用' };
+  }
+  return { available: true, ...wallpaper.report() };
+}
+
+function notifyWallpaperState() {
+  const report = wallpaperReport();
+  for (const win of [mainWindow, petWindow]) {
+    if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
+      try { win.webContents.send('wallpaper:state', report); } catch { /* 正在销毁 */ }
+    }
+  }
+  return report;
+}
+
+/* ── 壁纸模式的右上角面板（独立置顶窗口） ─────────────────────────────── */
+
+function ensureDockWindow() {
+  if (dockWindow) return dockWindow;
+  dockWindow = createDockWindow({
+    app,
+    screen,
+    url: `${APP_URL}/dock.html`,
+    onAction: (action) => notify('anemone:dock-action', action),
+    // 光标在别的应用窗口上时面板不浮出，只在桌面上响应。
+    isDesktopCursor: () => (wallpaper?.probeCursor ? wallpaper.probeCursor() : Promise.resolve(null)),
+    log: console,
+  });
+  dockWindow.show();
+  perf('dock 窗口已创建');
+  return dockWindow;
+}
+
+function destroyDockWindow() {
+  if (!dockWindow) return;
+  dockWindow.destroy();
+  dockWindow = null;
+}
+
+function syncDockVisibility() {
+  if (wallpaper?.isAttached()) ensureDockWindow();
+  else destroyDockWindow();
+}
+
+/* ── 开机自启动（直接进壁纸模式） ───────────────────────────────────
+ * 只在打包版真正注册登录项；开发模式下 electron.exe 会被当成启动目标，
+ * 所以那里只记录偏好、不动系统设置。 */
+const AUTO_START_ARG = '--wallpaper';
+
+function applyAutoStart(enabled) {
+  const wanted = Boolean(enabled);
+  let registered = false;
+  if (app.isPackaged) {
+    try {
+      app.setLoginItemSettings({
+        openAtLogin: wanted,
+        path: process.execPath,
+        args: wanted ? [AUTO_START_ARG] : [],
+      });
+      registered = true;
+    } catch (error) {
+      console.warn('[auto-start] 设置登录项失败', error);
+    }
+  }
+  return { ok: true, enabled: wanted, registered, packaged: app.isPackaged };
+}
+
 function registerIpc() {
+  ipcMain.handle('wallpaper:get', () => wallpaperReport());
+  ipcMain.handle('wallpaper:set', async (_event, value) => {
+    if (!wallpaper) return { ok: false, error: '壁纸模式只在桌面版可用' };
+    const result = wallpaper.setEnabled(Boolean(value));
+    applyWallpaperWindowMode(Boolean(value));
+    notifyWallpaperState();
+    return result;
+  });
+  ipcMain.handle('wallpaper:auto-start', async (_event, value) => {
+    if (value === undefined) {
+      return { ok: true, enabled: wallpaperStore.get('auto_start_wallpaper', false) === true, packaged: app.isPackaged };
+    }
+    const report = applyAutoStart(Boolean(value));
+    wallpaperStore.set('auto_start_wallpaper', Boolean(value));
+    return report;
+  });
+  ipcMain.handle('wallpaper:forward-mouse', async (_event, value) => {
+    if (!wallpaper) return { ok: false, error: '壁纸模式只在桌面版可用' };
+    const report = wallpaper.setForwardMouse(Boolean(value));
+    notifyWallpaperState();
+    return report;
+  });
+  // 置顶面板：进热区要交互、离开要恢复穿透；按钮动作转给主窗口执行。
+  ipcMain.on('dock:set-interactive', (event, value) => {
+    if (!dockWindow || event.sender !== dockWindow.getWindow()?.webContents) return;
+    dockWindow.reportHover(Boolean(value));
+  });
+  ipcMain.on('dock:action', (event, action) => {
+    if (!dockWindow || event.sender !== dockWindow.getWindow()?.webContents) return;
+    dockWindow.dispatch(String(action));
+  });
+  ipcMain.on('dock:state', (event, state) => {
+    if (!dockWindow || event.sender !== mainWindow?.webContents) return;
+    try { dockWindow.getWindow()?.webContents.send('dock:state', state); } catch { /* 窗口未就绪 */ }
+  });
   ipcMain.on('pet:chat-open', (event, open) => {
     if (event.sender === petWindow?.webContents) setPetChatOpen(Boolean(open));
   });
@@ -484,6 +730,15 @@ function registerIpc() {
   ipcMain.on('window:show-main', focusOrCreateMainWindow);
   ipcMain.handle('library:open-data', async () => !(await shell.openPath(DATA_DIR)));
   ipcMain.handle('library:preferences', () => legacyPreferences);
+  ipcMain.handle('library:pick-folder', async (event) => {
+    const owner = BrowserWindow.fromWebContents(event.sender) || mainWindow || undefined;
+    const result = await dialog.showOpenDialog(owner, {
+      title: '选择 MementoMori 的位置',
+      buttonLabel: '使用这个位置',
+      properties: ['openDirectory'],
+    });
+    return result.canceled ? '' : (result.filePaths[0] || '');
+  });
   ipcMain.handle('window:state', (event) => {
     return event.sender === mainWindow?.webContents ? mainWindowState() : null;
   });
@@ -506,6 +761,7 @@ function registerIpc() {
 let legacyPreferences = {};
 
 async function boot() {
+  perf('app.whenReady → boot() 开始');
   Menu.setApplicationMenu(null);
   try {
     const { createLibrary } = await import('../library.mjs');
@@ -518,7 +774,9 @@ async function boot() {
     } catch (error) {
       if (!['EEXIST', 'ENOENT'].includes(error.code)) throw error;
     }
+    perf('开始 createLibrary');
     const handle = createLibrary({ publicDir, dataDir: DATA_DIR, version: VERSION });
+    perf('createLibrary 完成');
     protocol.handle('anemone', (request) => {
       if (new URL(request.url).host !== 'library') return new Response(null, { status: 404 });
       return handle(request);
@@ -529,8 +787,44 @@ async function boot() {
       return {};
     });
     registerIpc();
+    wallpaperStore.load();
+    wallpaper = createWallpaperController({
+      app,
+      screen,
+      getWindow: () => mainWindow,
+      getStore: () => wallpaperStore.load(),
+      helperDir: path.join(DATA_DIR, 'tools', 'wallpaper'),
+      log: console,
+    });
+    // 壁纸挂上时才有右上角面板；退出壁纸就把它销毁，别留一个置顶窗。
+    app.on('wallpaper:state', () => syncDockVisibility());
+    // 开机自启动：启动时先按偏好校准一次登录项，避免用户在系统设置里改乱了。
+    const autoStartWanted = wallpaperStore.get('auto_start_wallpaper', false) === true;
+    if (app.isPackaged) applyAutoStart(autoStartWanted);
+    // 由登录项带 --wallpaper 启动时，这一次直接进壁纸层。
+    const forcedWallpaper = process.argv.includes(AUTO_START_ARG);
     booted = true;
     createMainWindow();
+    createTray();
+    // 上次退出时是壁纸模式：等页面把第一个角色画好再挂进壁纸层。
+    if (forcedWallpaper || wallpaperStore.get('wallpaper_mode', false) === true) {
+      wallpaperStore.set('wallpaper_mode', true);
+      wallpaperAttachPending = true;
+      const attachNow = () => {
+        if (!wallpaperAttachPending) return;
+        wallpaperAttachPending = false;
+        if (!wallpaper || !mainWindow || mainWindow.isDestroyed()) return;
+        const result = wallpaper.setEnabled(true);
+        if (result.ok) applyWallpaperWindowMode(true);
+        notifyWallpaperState();
+        refreshTrayMenu();
+      };
+      mainWindow?.webContents.once('did-finish-load', () => {
+        // 页面报告角色就绪会提前触发；这里只是兜底（页面起不来也不能一直不挂）。
+        setTimeout(attachNow, 9000);
+      });
+      ipcMain.once('wallpaper:page-ready', attachNow);
+    }
     if (process.env.ANEMONE_PET_OPEN === 'true') {
       createPetWindow();
       showPetWindow();

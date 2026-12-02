@@ -69,6 +69,27 @@
 - **首页待机**：身体循环常驻，小型 MyPage 循环在它自己的循环边界换成下一段；偶尔插入一段 `IdleAction` 专属待机动作（作者时长 3.6–33 s），演完再换回循环，然后留出 22–47 s 的安静时间；外加一层「动作停了就回循环」的兜底，切路由或语音被打断都不会僵在原地。特效图层忽略身体参数，不会拽动她的身体。
 - 换人时旧模型淡出 620ms、新模型淡入 520ms，背景水彩同时双层交叉淡化，不会白屏或硬切。
 - Live2D 大小只在 **设置** 中调整，滑块范围 62% — 180%；`H` 键进入无界面模式。
+
+#### 桌面壁纸模式
+
+设置 → 外观里多了「桌面壁纸模式」：把整个首页挂进 Windows 的桌面壁纸层，角色就**趴在桌面上、在图标下面**，而且是活的。
+
+- **怎么挂上去的**：`app/desktop/wallpaper/wallpaper-helper.cs` 是个几十行的 C# helper（首次开启时用系统自带的 `csc.exe` 编译到 `%APPDATA%\Anemone Echo\data\tools\wallpaper\`，不额外下载东西）。它先给 `Progman` 发 `0x052C` 让 explorer 建出放壁纸的 `WorkerW`，再把主窗口 `SetParent` 进去：Win10 / 早期 Win11 挂到不含 `SHELLDLL_DefView` 的那个 `WorkerW`（classic），Win11 24H2+ 直接挂到 `Progman` 并**把窗口插到图标视图下面**（raised）——这台机器实测就是后者，`probe` 能看到 z 序是 `SHELLDLL_DefView → 我们的窗口 → WorkerW`，所以角色在图标之下，不挡桌面。
+- **交互没有丢**：窗口在图标层下面，真实光标的位置被图标层接走，Chromium 的 hover 会被反复重置。所以 helper 用低级鼠标钩子（`WH_MOUSE_LL`）把**物理像素**坐标读出来，主进程用 `screen.screenToDipPoint` 换算成 DIP 后 `webContents.sendInputEvent` 注入渲染进程——点她照样说话、拖画面照样平移、滚轮照样缩放。实测：鼠标移动 7 次全部转发、点击 3 次命中角色并浮出台词。不想交互时可以关掉「壁纸模式保留交互」，它就变成纯展示。
+- **铺满与看门狗**：attach 后按父窗口客户区铺满；helper 每 5 秒发心跳，主进程 15 秒收不到就重挂；explorer 重启或窗口被抢走时 helper 自己重新 `SetParent`（`--zguard`）；连续 3 次失败自动关掉壁纸模式，不会卡在一个回不去的状态。
+- **界面自动收起来**：进入壁纸模式后顶栏、底部导航、播放器、工具都淡出，右下角那条也去掉了。
+- **右上角面板是一个独立置顶小窗**（`app/desktop/dock.cjs` + `public/dock.html`）：原来把面板画在壁纸窗口里，它就在桌面图标层下面——桌上有图标、或有浏览器/资源管理器盖住右上角时，那块区域收到的点击属于上层窗口，面板根本点不到。现在改成 268×300 的透明置顶窗，平时 `setIgnoreMouseEvents(true, { forward: true })` 完全穿透（下面任何窗口照常点），鼠标碰到屏幕最右上角 44×44 的热区才捕获鼠标并把面板浮出来。
+- **不会一碰就跑**：面板与热区合并成一个命中区域，鼠标从热区滑到面板上不会触发收起；离开后由主进程的光标看门狗（120ms 轮询）开始 900ms 倒计时，到点恢复穿透并收起。之前用 CSS `:hover` 一离开就收，等于点不到里面的按钮。
+- **六个动作 + 设置/歌词/退出**：回忆、抒情诗、听她说、对话、换人、动作，和歌词开关、设置、退出壁纸都在这块面板里；按钮动作通过 IPC 转给主窗口执行，行为与轮盘完全一致。
+- **开机自启动桌面壁纸**（设置里，默认关闭）：打开后写入登录项 `"<exe>" --wallpaper`，开机后不弹普通窗口、直接进桌面壁纸层；关掉会同时移除登录项。开发模式（未打包）只记录偏好、不碰注册表。
+- **坐标不再缩水**：helper 现在声明 per-monitor v2 DPI 感知，`getContentBounds()` 的 DIP 也乘回 scaleFactor——之前 125% 缩放屏幕上，右上角的点击会被换算到屏幕中部，看起来就是"点了没反应"。
+- **台词跟着面板走**：点她说话时，名字与那句话显示在右上角、面板正下方（右对齐、最宽 300px）；面板展开时台词自动让位，不叠在一起。
+- **人物锁死**：壁纸模式下拖拽画面、双击回中全部关闭，角色就钉在桌面那个位置；换人、换动作仍可用。右键轮盘在壁纸上也不响应（改用右上角面板）。
+- **不抢别的窗口的点击**：helper 的低级鼠标钩子现在会先用 `WindowFromPoint` 看光标下是谁——只有光标确实落在桌面（explorer）或壁纸窗口上才转发，一旦有浏览器 / 播放器 / 全屏应用盖在上面就完全不转发。实测：Edge 窗口盖住的三个位置点击后，页面收到 0 个事件；桌面可见时点她照常说话。
+- **歌词可以藏起来**：壁纸模式默认不显示歌词（`body.is-wallpaper-lyrics-off`，同时 `pointer-events: none`，避免误点跳转）。右上角面板里的「歌词」随手开关，设置里也有「壁纸模式隐藏歌词」一行，偏好存 `anemone.wallpaperHideLyrics`。
+- **退出与恢复**：点「退出壁纸」立刻回到普通窗口；壁纸模式记在 `wallpaper-state.json`，下次启动会自动挂回去（页面按壁纸外观渲染，不会先闪一下完整界面）。壁纸模式下再点桌面快捷方式，会先把窗口从壁纸层摘出来再显示。
+- 浏览器预览里没有这两行设置（没有桌面壁纸层），网页版一切照旧。
+- **界面字号（设置 → 外观 → 「界面字号」85% — 150%）**：调的是**所有页面的文字**，不只是桌宠气泡。样式表里每个 `font-size` 都写成 `calc(<n>px * var(--font-scale, 1))`（`clamp()` 形式的标题也一样），字号 token `--echo-label / --echo-lead` 同步缩放，回忆剧场字幕的 `--mt-size` 走 `--mt-unit` 也乘了同一个变量，所以舞台、歌曲、歌单、回忆、档案、核对页、抽屉、设置页与桌宠窗口一起变。偏好写进 `localStorage` 的 `anemone.fontScale`，两个窗口靠 `storage` 事件互通；`tools/check.mjs` 里有一条断言保证没有漏网的固定 px 字号。
 - **角色操作轮盘**去掉了六块米白按钮底板，只保留悬停时的暖金晕光；其中的「桌宠」改为「对话」，点开后在首页左侧展开纸页对话栏，与桌宠窗口共用 AI、离线台词与聊天记录，接口配置也互通（是否播放语音由各页面独立开关）。
 - 右侧歌词是一列直接浮在水彩上的双语歌词，没有纸卷或卡片边框；当前行酒红放大、点击跳转，改词入口是播放器右侧的笔形按钮。动作菜单的「抒情诗」或右上方的 ♪ 独白徽记会打开角色 Lament 诗页，有 `Monologue_Loop` 素材的角色会切到专属独白姿态。
 - 拥有 `Monologue_Loop` 的 71 位角色，会在她的右上方浮出游戏里的 ♪ 独白徽记（带一圈金线呼吸光，`H` 无界面模式下自动隐藏）；点开即 Poem 诗页 + 专属独白姿态，关掉诗页会淡回待机。没有独白动作的角色不显示这枚徽记。
@@ -114,6 +135,16 @@
 - **在线歌词补全与删改**：网易云歌曲会读取 LRC 与官方译文，显示在首页右侧歌词列；译文以小一号字排在同一行下方，点击任意歌词行可以跳转到对应时间。歌词读取失败或纯音乐时，歌词列会给出明确提示；点播放器右侧的笔形按钮即可逐行删改并保存到本机，恢复官方歌词只需一键。
 - 协议与账号层复用 LUCKY KOI 的 `netease-eapi` / `netease-login` 实现（同一作者），在 Anemone Echo 里收纳在 `app/netease/`；第三方登录有触发网易云风控的可能，界面里保留了提示，建议用小号。
 
+### 4.1 多端登录：再加一个 QQ 音乐
+
+「歌单」页顶部多了一条平台切换：**网易云音乐 / QQ 音乐**，两边各自登录、各自歌单，播放器是同一个。
+
+- **QQ 音乐怎么做**：主进程里跑一个本地 API（`@yakult-green-tea/qq-music-api`），渲染进程只跟本应用的 `/api/qq/*` 说话。参考的是 Folia 的做法（`electron/qqBackend.cjs`）：包在 `require` 时自己 `listen`，所以只能在主进程里启动一次、之后复用同一个 server，拿不到包就降级成「后端未就绪」。
+- **三条扫码通道**：QQ 音乐 App、手机 QQ、微信，弹窗里切换即可；二维码用 `login/qr/key → create → check` 三步轮询（801 待扫码 / 802 待确认 / 803 成功），过期会提示刷新。
+- **接口都收成本地同源**：`/api/qq/status`、`/api/qq/qr/*`、`/api/qq/logout`、`/api/qq/playlists`、`/api/qq/playlist?id=`、`/api/qq/search`、`/api/qq/song`、`/api/qq/audio?id=`、`/api/qq/cover`。QQ 的会员曲目需要账号能播，拿不到音源时接口会回一句说明（例如「暂无播放链接（登录 QQ 音乐并确认账号能播这首后再试）」），不会静默失败。
+- **播放与歌词接进同一套**：QQ 曲目带 `source: 'qq'`，`playOnlineTrack` 按来源选音频地址；歌词从 `/api/qq/song` 取，走同一套本机删改（覆盖键 `qq-<mid>`，与网易云的 `ne-<id>` 分开存）。台词的「词：」「曲：」这类 QQ 写法也会被过滤掉。
+- **没登录也能搜**：QQ 的搜索是匿名的，登录只影响「自己的歌单」与会员曲目能不能播。
+
 ### 5. 歌词删改
 
 - 「编辑歌词」打开逐行编辑器：改时间、改文本、删除行、补新行、导入 `.lrc`、导出 `.lrc`。
@@ -133,6 +164,19 @@
 - 三方对照：**Anemone Echo 本地 138 位** / **游戏 CharacterMB 母库 138 位** / **Addressables 与 `D:\MementoMori_Unpacked` 的 MOC3 素材**。
 - 当前覆盖率 **100.0%**、缺口 0；「重新核对」会重新扫描本地已经导入的章节并刷新统计。
 - 回忆完整度仪表：角色、章节、原声语音、导入错误。
+
+#### 从游戏本体补齐新角色
+
+页面底部多了「游戏本体 · 新角色补齐」面板（`app/game-sync.mjs` + `app/import/anemone_characters.py`）：
+
+- **指一下游戏位置就行**：「浏览…」选目录（安装目录或 `…\MementoMori-Windows` 数据目录都认），「自动查找」会试 `MEMENTOMORI_DIR`、`D:\MementoMori` 与几个常见 Steam 库路径。路径存在 `data/game-sync.json`。
+- **扫描只读本机文件**：读 `com.unity.addressables/` 里最新的 catalog（75 MB 的 JSON）与 `Master/CharacterMB`、`TextResourceZhCnMB`（msgpack，Node 侧直接解），把游戏名册、模型素材包、角色曲、语音、剧情时间轴和本地 `characters.json` 对一遍，分成三类：
+  - **可以补齐**——catalog 里有 `Characters/<CHR>/model/`，说明游戏已经放出素材；
+  - **等游戏放素材**——母库有名册但还没有模型包；
+  - **剧情角色**——只在 `Timeline/` 里出现，不属于可游玩名册。
+- **补齐真的会动文件**：对可补齐的角色，按 catalog 解析出 Live2D / 图标 / 首页语音 / 角色曲所在的 bundle，从官方 CDN 下载（`.cache/missing-characters/` 有缓存就复用），用 **AssetStudioModCLI** 还原 moc3 / motions / physics，用 **UnityPy** 读 look / blend / basepoint 档案与图标，再用 **ffmpeg** 把 wav 转成和现有素材一致的 48 kHz 单声道 Vorbis，最后写回 `characters.json` / `songs.json`。补齐完自动 `bootstrap?refresh=1`，舞台、档案、歌曲页立刻能看到新角色。
+- **工具探测与自动装**：面板上会亮出 `Python · UnityPy 就绪` / `AssetStudio 就绪` / `ffmpeg 就绪` 三枚状态。缺 AssetStudio 时会从 GitHub 取 `AssetStudioModCLI_net472_win32_64.zip` 解到 `data/tools/assetstudio/`；Python 缺库会直接点名缺哪几个（并给出 `py -m pip install UnityPy msgpack addressablestools Pillow`）。
+- **进度看得见**：补齐在后台跑，面板里滚日志（下载了哪个 bundle、哪个角色完成 / 失败），状态行会留下「刚刚补齐 N 位：…」。任务状态在 `/api/game/job`，接口和桌宠一样校验 `X-Anemone-Pet` 与同源。
 
 ### 8. 桌宠
 
@@ -234,7 +278,7 @@
 
 - **首页台词不再有纸卡框**：点击角色时，名字与那句话直接浮在水彩上，没有底板、描边、阴影、圆角，也没有头像；靠三层文字阴影保证在任何配色下都读得清。内容、淡入淡出、`aria-live` 都没变，只是把「框」撤了。
 - **桌宠气泡在立绘左侧、没有底板**：`left: 12px`、`top: 28%`、`max-width: min(42%, 220px)`，只有文字 + 柔光描边（三层 `text-shadow`）和一个小酒红名字牌；水彩纸框、尾巴、阴影全部去掉。说话时不再推动/缩放立绘。
-- **字号可调**：设置 → 外观 → 「气泡字号」12~26px（默认 16），写进 `--pet-bubble-font` 并持久化；气泡正文直接用它。
+- **字号可调**：设置 → 外观 → 「气泡字号」12~28px（默认 18），写进 `--pet-bubble-font` 并持久化；气泡正文直接用它。桌宠外观页里还有「界面字号（与主界面互通）」，与主界面的 `anemone.fontScale` 是同一个值。
 - **Live2D 适配方式**：整只模型按 `min(宽 92%, 高 94%)` 完整放进舞台（不再为了凑高度裁掉两侧），居中后再按角色自身的 MyPage 偏移微调；倍率 55%~240%（`MODEL_SCALE_MAX` 从 1.8 放宽到 2.4，之前滑块拉到 180% 以上是无效的）。
 - **长按拖动**：按住 320ms 开始拖；拖动前手抖不超过 9px 不会取消长按，只会记成「这次不是点击」。主进程用 `screen.getCursorScreenPoint()` 跟随光标、按屏幕工作区限位（至少留 90×64 可抓回）、每次只 `setPosition` 并在松手后连续三帧把外框锁回目标尺寸；窗口改成 `resizable:false / movable:false / thickFrame:false`，避免高 DPI 下平移时的 1~2px 累积误差。
 - **首页舞台可以拖了**：按住画面拖动即为平移（`setFocus` 的 x/y，范围 ±0.25 / ±0.3），松手写入 `anemone.stagePan`，下次进来还在原位；双击画面回到中央。拖完那一下不会误触台词。
@@ -438,8 +482,15 @@ Anemone-Echo/
 │  ├─ src/pet.js              桌宠页面
 │  ├─ src/pet-dialogue.js     桌宠 AI / 离线对话
 │  ├─ src/netease.js          网易云歌单页、扫码登录与播放接入
+│  ├─ src/qq.js               QQ 音乐歌单页、扫码登录与播放接入
+│  ├─ src/font-scale.js       全站界面字号倍率（--font-scale）
 │  └─ assets/                 素材链接 + memory 数据 + 图标 + SE
 ├─ app/
+│  ├─ game-sync.mjs           游戏本体扫描 / 补齐任务的本地接口
+│  ├─ import/
+│  │  └─ anemone_characters.py  从游戏 Addressables + CDN 补齐角色（AssetStudio + UnityPy + ffmpeg）
+│  ├─ qq/
+│  │  └─ service.mjs          QQ 音乐本地 API 的启停与同源代理（登录 / 歌单 / 搜索 / 音频）
 │  ├─ netease/               网易云 eapi / 扫码登录 / 歌单 / 音频代理
 │  │  ├─ eapi.mjs            weapi / eapi / xeapi 协议
 │  │  ├─ login.mjs           会话、绑定、歌单与音源解析
@@ -449,10 +500,13 @@ Anemone-Echo/
 ├─ tools/
 │  ├─ import_memory.py        完整回忆导入器
 │  ├─ rebuild_memory_scenes.py  从 ScenarioScript 重建 v3 演出时间轴
-│  ├─ import_missing_characters.py  从当前 Addressables 补齐新角色
+│  ├─ import_missing_characters.py  命令行版补齐器（应用内面板用的是 app/import/）
 │  ├─ snapshot_memory_manifest.py 快速清单 / 审计刷新
 │  └─ check.mjs               自检
 └─ app/desktop/               Electron 主进程、preload、桌宠窗口
+   ├─ wallpaper.cjs           桌面壁纸模式的启停、心跳与鼠标注入
+   ├─ wallpaper/
+   │  └─ wallpaper-helper.cs  把窗口挂进 WorkerW / Progman 的 C# helper
    └─ node_modules/electron/  本地 Electron 运行时
 ```
 

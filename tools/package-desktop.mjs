@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { access, copyFile, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -65,14 +66,29 @@ async function build() {
     ], { stdio: 'inherit', windowsHide: true });
     if (iconPatch.status !== 0) console.warn('  ! icon patch failed; exe keeps the Electron icon');
     await mkdir(desktop, { recursive: true });
+    // 补齐新角色用的外部资源：本机已经准备好的 Python 依赖库与 AssetStudio 一并带上，
+    // 换一台机器装完就能直接扫描 + 补齐（没有就跳过，应用会在面板里提示缺什么）。
+    const optionalTrees = [
+      [path.join(root, '.cache', 'pylib'), path.join(resources, 'app', '.cache', 'pylib')],
+      [path.join(root, '.cache', 'tools', 'assetstudio'), path.join(resources, 'app', '.cache', 'tools', 'assetstudio')],
+    ].filter(([from]) => existsSync(from));
     await Promise.all([
       copyTree(path.join(root, 'public'), path.join(resources, 'public')),
       copyLyricsSeed(resources),
+      ...optionalTrees.map(([from, to]) => copyTree(from, to, ['/XF', 'as.zip'])),
       copyTree(path.join(root, 'app', 'pet'), path.join(resources, 'app', 'pet')),
       copyTree(path.join(root, 'app', 'netease'), path.join(resources, 'app', 'netease')),
+      copyTree(path.join(root, 'app', 'qq'), path.join(resources, 'app', 'qq')),
+      copyTree(path.join(root, 'app', 'import'), path.join(resources, 'app', 'import')),
+      copyTree(path.join(root, 'app', 'desktop', 'wallpaper'), path.join(desktop, 'wallpaper')),
+      // QQ 音乐本地 API 与它的依赖树：整个根 node_modules 只有这一个包和它的传递依赖。
+      ...(existsSync(path.join(root, 'node_modules'))
+        ? [copyTree(path.join(root, 'node_modules'), path.join(resources, 'node_modules'), ['/XD', '.bin', '.cache'])]
+        : []),
       copyFile(path.join(root, 'app', 'library.mjs'), path.join(resources, 'app', 'library.mjs')),
+      copyFile(path.join(root, 'app', 'game-sync.mjs'), path.join(resources, 'app', 'game-sync.mjs')),
       copyFile(path.join(root, 'app', 'persona-store.mjs'), path.join(resources, 'app', 'persona-store.mjs')),
-      ...['main.cjs', 'migrate.cjs', 'preload.cjs', 'icon.ico'].map((file) =>
+      ...['main.cjs', 'migrate.cjs', 'preload.cjs', 'wallpaper.cjs', 'dock.cjs', 'icon.ico'].map((file) =>
         copyFile(path.join(root, 'app', 'desktop', file), path.join(desktop, file))),
       writeFile(path.join(resources, 'package.json'), JSON.stringify({
         name: 'anemone-echo', productName, version, private: true, type: 'module', main: 'app/desktop/main.cjs',

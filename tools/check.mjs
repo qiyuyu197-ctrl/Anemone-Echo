@@ -303,6 +303,117 @@ async function main() {
       }
       return 'ne-* / lm-* round-trip OK';
     });
+    // 音乐平台：网易云与 QQ 音乐都走同源 /api/*，未登录时给出明确的 401 / 空歌单。
+    await expect('music platforms', async () => {
+      const qqStatus = await (await fetch(`${BASE}/api/qq/status`)).json();
+      if (!qqStatus.ok) throw new Error('QQ status rejected');
+      const service = qqStatus.service || {};
+      if (!['running', 'idle', 'unavailable', 'error'].includes(service.state)) {
+        throw new Error(`unexpected qq service state ${service.state}`);
+      }
+      const qqSearch = await (await fetch(`${BASE}/api/qq/search?q=%E6%99%B4%E5%A4%A9&limit=2`)).json();
+      const tracks = Array.isArray(qqSearch.tracks) ? qqSearch.tracks.length : 0;
+      const neStatus = await (await fetch(`${BASE}/api/netease/status`)).json();
+      if (!neStatus || typeof neStatus.ok !== 'boolean') throw new Error('netease status broken');
+      return `qq ${service.state} · search ${tracks} · netease ${neStatus.bound ? 'bound' : 'anonymous'}`;
+    });
+    // 桌面壁纸：helper 源码要在，能不能编译留给运行时判断。
+    await expect('wallpaper helper source', async () => {
+      const source = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'wallpaper', 'wallpaper-helper.cs'), 'utf8');
+      for (const keyword of ['SetParent', 'WorkerW', 'SHELLDLL_DefView', 'WH_MOUSE_LL']) {
+        if (!source.includes(keyword)) throw new Error(`helper missing ${keyword}`);
+      }
+      const controller = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'wallpaper.cjs'), 'utf8');
+      if (!controller.includes('createWallpaperController')) throw new Error('controller missing');
+      return 'SetParent · WorkerW · 鼠标钩子 · 看门狗';
+    });
+    // 壁纸模式的面板是独立置顶窗口：桌面被盖住时仍然能点。
+    await expect('dock 置顶窗口', async () => {
+      const dockModule = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'dock.cjs'), 'utf8');
+      for (const keyword of ['screen-saver', 'getCursorScreenPoint', 'cursorOnDesktop']) {
+        if (!dockModule.includes(keyword)) throw new Error(`dock.cjs missing ${keyword}`);
+      }
+      const dockPage = await fs.readFile(path.join(ROOT, 'public', 'dock.html'), 'utf8');
+      for (const keyword of ['wallpaperDock', 'data-dock="lyrics"', 'src/dock.js']) {
+        if (!dockPage.includes(keyword)) throw new Error(`dock.html missing ${keyword}`);
+      }
+      const mainSource = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'main.cjs'), 'utf8');
+      for (const keyword of ['createDockWindow', 'dock:action', 'syncDockVisibility']) {
+        if (!mainSource.includes(keyword)) throw new Error(`main missing ${keyword}`);
+      }
+      return 'floating dock · passthrough · cursor watchdog';
+    });
+    // 壁纸模式的操作面板：右上可伸缩、锁定拖拽、隐藏歌词、点击不穿透。
+    await expect('wallpaper dock + passthrough', async () => {
+      const helper = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'wallpaper', 'wallpaper-helper.cs'), 'utf8');
+      for (const keyword of ['IsDesktopUnderCursor', 'WindowFromPoint', 'GetShellWindow']) {
+        if (!helper.includes(keyword)) throw new Error(`helper missing ${keyword}`);
+      }
+      const html = await fs.readFile(path.join(ROOT, 'public', 'index.html'), 'utf8');
+      for (const keyword of ['settingWallpaperRow', 'settingWallpaperMouseRow', 'settingWallpaperLyrics']) {
+        if (!html.includes(keyword)) throw new Error(`html missing ${keyword}`);
+      }
+      const appSource = await fs.readFile(path.join(ROOT, 'public', 'src', 'app.js'), 'utf8');
+      for (const keyword of ['applyWallpaperLyrics', 'dock?.onAction', "classList.contains('is-wallpaper')"]) {
+        if (!appSource.includes(keyword)) throw new Error(`app missing ${keyword}`);
+      }
+      return 'dock · lyrics toggle · pan lock · desktop-only forwarding';
+    });
+    // 启动体验：重复启动只放一秒片头、壁纸模式自动进入、托盘能唤回窗口。
+    await expect('startup shortcuts', async () => {
+      const intro = await fs.readFile(path.join(ROOT, 'public', 'src', 'bootintro.js'), 'utf8');
+      for (const keyword of ['QUICK_CROSSFADE_AT', 'scheduleAutoStart', 'pendingAutoStart']) {
+        if (!intro.includes(keyword)) throw new Error(`bootintro missing ${keyword}`);
+      }
+      const appSource = await fs.readFile(path.join(ROOT, 'public', 'src', 'app.js'), 'utf8');
+      if (!appSource.includes("Storage.read('skipIntro'")) throw new Error('skip-intro setting missing');
+      if (!appSource.includes('anemone:actor-ready')) throw new Error('perf marks missing');
+      const mainSource = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'main.cjs'), 'utf8');
+      for (const keyword of ['createTray', 'refreshTrayMenu']) {
+        if (!mainSource.includes(keyword)) throw new Error(`main missing ${keyword}`);
+      }
+      return 'quick intro · auto start · skip setting · tray';
+    });
+    // 游戏同步：扫描要能读出母库与 catalog 的对照结果（没有游戏本体时只验证守卫）。
+    await expect('game sync · scan', async () => {
+      const guarded = await fetch(`${BASE}/api/game/config`);
+      if (guarded.status !== 403) throw new Error(`unprotected: ${guarded.status}`);
+      const config = await (await fetch(`${BASE}/api/game/config`, { headers: { 'x-anemone-pet': '1' } })).json();
+      if (!config.ok) throw new Error('config rejected');
+      if (!config.environment?.python) throw new Error('no environment report');
+      const scan = await (await fetch(`${BASE}/api/game/scan`, {
+        method: 'POST', headers: { 'x-anemone-pet': '1', 'content-type': 'application/json' },
+        body: JSON.stringify({}),
+      })).json();
+      if (scan.ok) {
+        if (!scan.counts || typeof scan.counts.local !== 'number') throw new Error('scan counts missing');
+        return `local ${scan.counts.local} · master ${scan.counts.master} · missing ${scan.counts.missing}`;
+      }
+      return `no game install · ${String(scan.reason || '').slice(0, 60)}`;
+    });
+    // 界面字号：样式表里不该再有不受 --font-scale 控制的 px 字号。
+    await expect('font scale tokens', async () => {
+      const files = ['app.css', 'game-ui.css', 'echo.css', 'pet.css'];
+      const offenders = [];
+      let tokens = 0;
+      for (const name of files) {
+        const css = await fs.readFile(path.join(ROOT, 'public', 'styles', name), 'utf8');
+        // 字号变量本身也要缩放：--echo-label / --echo-lead 是 echo.css 里的字号 token。
+        for (const match of css.matchAll(/(--[\w-]*(?:label|lead)[\w-]*)\s*:\s*([^;}]+)/g)) {
+          tokens += 1;
+          if (!match[2].includes('--font-scale')) offenders.push(`${name}: ${match[1]}`);
+        }
+        for (const match of css.matchAll(/font-size\s*:\s*([^;}]+)/g)) {
+          const value = match[1].trim();
+          if (value.includes('--font-scale') || value.includes('inherit') || value.includes('em')) continue;
+          // 引用字号 token 的写法等价于已经缩放过了（token 上面检查过）。
+          if (/^var\(--[\w-]*(?:label|lead)[\w-]*\)$/.test(value)) continue;
+          offenders.push(`${name}: ${value.slice(0, 40)}`);
+        }
+      }
+      if (offenders.length) throw new Error(`${offenders.length} unscaled · ${offenders[0]}`);
+      return `all font sizes scale with --font-scale (${tokens} tokens)`;
+    });
   } catch (error) {
     fail('server checks', error.message);
   } finally {

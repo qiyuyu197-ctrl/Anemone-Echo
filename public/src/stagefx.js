@@ -449,12 +449,21 @@ export class StageFx {
     const t = now / 1000;
     this.bokehAcc += dt;
     this.frontAcc += dt;
+    // 壁纸模式下这两层已经被 CSS 藏掉了，再画只是白烧 CPU/GPU。
+    const wallpaperIdle = document.body.classList.contains('is-wallpaper');
     if (this.bokehAcc >= 42) {
-      this.drawBokeh(t);
-      this.drawBack(t);
+      if (!wallpaperIdle) {
+        this.drawBokeh(t);
+        this.drawBack(t);
+        this.wallpaperBackDrawn = false;
+      } else if (!this.wallpaperBackDrawn) {
+        // 壁纸模式：这层水彩只画一次当静态底，之后不再逐帧重绘全屏 canvas。
+        this.drawBack(t);
+        this.wallpaperBackDrawn = true;
+      }
       this.bokehAcc = 0;
     }
-    if (this.frontAcc >= 22) {
+    if (!wallpaperIdle && this.frontAcc >= 22) {
       this.drawFront(t, this.frontAcc / 1000);
       this.frontAcc = 0;
     }

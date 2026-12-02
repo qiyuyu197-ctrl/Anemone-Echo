@@ -1,0 +1,209 @@
+'use strict';
+
+/**
+ * 壁纸模式的右上角面板：独立置顶小窗，只在"光标在桌面上、且靠到右上角"时才出现。
+ *
+ * 为什么这么绕：壁纸窗口挂在 Progman 的图标层下面，桌面图标或任何应用窗口盖住右上角时，
+ * 那块区域的点击属于上层窗口，画在壁纸里的面板根本点不到。所以面板必须是置顶窗。
+ *
+ * 又因为 setIgnoreMouseEvents 在"透明 + 置顶 + 无焦点"这套组合下切换不稳，
+ * 这里换个更直接的办法：窗口始终可点击，但**平时完全隐藏**（hide），
+ * 由主进程轮询光标位置决定什么时候 show 出来——不依赖窗口自己收鼠标事件。
+ */
+
+const { BrowserWindow } = require('electron');
+const path = require('node:path');
+
+const DOCK_WIDTH = 268;
+const DOCK_HEIGHT = 300;
+/** 右上角热区（屏幕坐标，从窗口右上角往内量）。 */
+const HOT_SIZE = 56;
+const HIDE_DELAY_MS = 1200;
+const POLL_MS = 100;
+
+function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = console }) {
+  let win = null;
+  let shown = false;
+  let hideTimer = null;
+  let pollTimer = null;
+  let probing = false;
+
+  function bounds() {
+    const area = screen.getPrimaryDisplay().workArea;
+    return {
+      x: Math.round(area.x + area.width - DOCK_WIDTH),
+      y: Math.round(area.y),
+      width: DOCK_WIDTH,
+      height: DOCK_HEIGHT,
+    };
+  }
+
+  async function cursorOnDesktop() {
+    if (typeof isDesktopCursor !== 'function') return true;
+    try {
+      const result = await isDesktopCursor();
+      if (!result) return true; // helper 没答复就别把面板锁死
+      return result.desktop === true;
+    } catch {
+      return true;
+    }
+  }
+
+  function create() {
+    if (win && !win.isDestroyed()) return win;
+    win = new BrowserWindow({
+      ...bounds(),
+      frame: false,
+      transparent: true,
+      hasShadow: false,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      skipTaskbar: true,
+      show: false,
+      alwaysOnTop: true,
+      backgroundColor: '#00000000',
+      title: 'Anemone Dock',
+      webPreferences: {
+        preload: path.join(__dirname, 'preload.cjs'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        backgroundThrottling: false,
+      },
+    });
+    win.setAlwaysOnTop(true, 'screen-saver');
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    win.loadURL(url).catch((error) => log.warn('[dock] load failed', error));
+    // 页面晚于第一次显示加载完时，把当前可见状态补发一次。
+    win.webContents.on('did-finish-load', () => { if (shown) notifyVisible(true); });
+    win.on('closed', () => {
+      win = null;
+      shown = false;
+      stopPoll();
+    });
+    return win;
+  }
+
+  function notifyVisible(next) {
+    try { win?.webContents.send('dock:visible', next); } catch { /* 还没加载好 */ }
+  }
+
+  function showPanel() {
+    const created = create();
+    if (!created || created.isDestroyed()) return;
+    if (!created.isVisible()) created.showInactive();
+    if (!shown) {
+      shown = true;
+      notifyVisible(true);
+    }
+  }
+
+  function hidePanel() {
+    if (!shown && (!win || !win.isVisible())) return;
+    shown = false;
+    notifyVisible(false);
+    if (win && !win.isDestroyed()) win.hide();
+  }
+
+  function scheduleHide() {
+    if (hideTimer) return;
+    hideTimer = setTimeout(() => {
+      hideTimer = null;
+      hidePanel();
+    }, HIDE_DELAY_MS);
+  }
+
+  function cancelHide() {
+    if (!hideTimer) return;
+    clearTimeout(hideTimer);
+    hideTimer = null;
+  }
+
+  /** 光标轮询：进入右上角热区且在桌面上就 show，离开窗口就延时 hide。 */
+  function startPoll() {
+    if (pollTimer) return;
+    pollTimer = setInterval(async () => {
+      if (!win || win.isDestroyed()) return;
+      if (probing) return;
+      let point;
+      try { point = screen.getCursorScreenPoint(); } catch { return; }
+      const box = win.getBounds();
+      const inHot = point.x >= box.x + box.width - HOT_SIZE && point.x <= box.x + box.width
+        && point.y >= box.y && point.y <= box.y + HOT_SIZE;
+      const inWindow = point.x >= box.x && point.x <= box.x + box.width
+        && point.y >= box.y && point.y <= box.y + box.height;
+
+      if (inHot) {
+        probing = true;
+        const onDesktop = await cursorOnDesktop();
+        probing = false;
+        if (!win || win.isDestroyed()) return;
+        if (onDesktop) {
+          cancelHide();
+          showPanel();
+        } else {
+          // 光标其实压在别的窗口上，不弹。
+          scheduleHide();
+        }
+        return;
+      }
+      if (inWindow && shown) {
+        cancelHide();
+        return;
+      }
+      if (shown) scheduleHide();
+    }, POLL_MS);
+    pollTimer.unref?.();
+  }
+
+  function stopPoll() {
+    if (!pollTimer) return;
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+
+  function show() {
+    create();
+    startPoll();
+  }
+
+  function destroy() {
+    cancelHide();
+    stopPoll();
+    if (win && !win.isDestroyed()) win.destroy();
+    win = null;
+    shown = false;
+  }
+
+  function reportHover(inside) {
+    // 页面仍会报告鼠标状态：进入就立刻确认一次，离开就交给延时。
+    if (inside) {
+      cancelHide();
+      showPanel();
+    } else if (shown) {
+      scheduleHide();
+    }
+  }
+
+  function dispatch(action) {
+    if (typeof onAction === 'function') onAction(action);
+  }
+
+  return {
+    create,
+    show,
+    hide: hidePanel,
+    destroy,
+    reportHover,
+    dispatch,
+    isVisible: () => shown,
+    getWindow: () => win,
+    hotSize: HOT_SIZE,
+    size: { width: DOCK_WIDTH, height: DOCK_HEIGHT },
+  };
+}
+
+module.exports = { createDockWindow, DOCK_WIDTH, DOCK_HEIGHT, HOT_SIZE, HIDE_DELAY_MS };

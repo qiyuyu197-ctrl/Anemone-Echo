@@ -9,6 +9,8 @@ import { createPetTools } from './pet/pet-tools.mjs';
 import { createOcr } from './pet/pet-ocr.mjs';
 import { createPersonaStore } from './persona-store.mjs';
 import { createNeteaseService } from './netease/service.mjs';
+import { createQqService } from './qq/service.mjs';
+import { createGameSync } from './game-sync.mjs';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -71,6 +73,15 @@ export function createLibrary({ publicDir, dataDir, version }) {
   });
   const petVoice = createPetVoice({ dataDir: DATA_DIR, publicDir: PUBLIC_DIR });
   const netease = createNeteaseService({ dataDir: DATA_DIR });
+  // QQ 音乐：本地拉起一个 API 服务，登录态与音源都留在主进程这一侧。
+  const qq = createQqService({ dataDir: DATA_DIR, version });
+  // 补齐新角色后要让 bootstrap 重新读 characters.json / songs.json。
+  const gameSync = createGameSync({
+    publicDir: PUBLIC_DIR,
+    dataDir: DATA_DIR,
+    version,
+    refresh: () => { bootstrapCache = null; },
+  });
 
   async function readJson(file, fallback) {
     try {
@@ -335,6 +346,8 @@ export function createLibrary({ publicDir, dataDir, version }) {
       return handleStudio(request, url);
     }
     if (pathname === '/api/netease' || pathname.startsWith('/api/netease/')) return netease.handle(request, url);
+    if (pathname === '/api/qq' || pathname.startsWith('/api/qq/')) return qq.handle(request, url);
+    if (pathname.startsWith('/api/game/')) return gameSync.handle(request, url);
     if (pathname === '/api/health') {
       return json(200, { ok: true, app: 'anemone-echo', time: new Date().toISOString() });
     }

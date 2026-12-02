@@ -21,6 +21,11 @@ const INTRO_MAX_MS = 8000;
 const INTRO_START_CHECK_MS = 1500;
 /** Start dissolving into the title before the clip's last beat (seconds). */
 const INTRO_CROSSFADE_AT = 5.15;
+/** Second and later launches: a one-second taste, then the title. */
+const QUICK_CROSSFADE_AT = 1.1;
+const QUICK_MAX_MS = 2600;
+/** 壁纸模式下标题画面停留多久自动进入（无人值守）。 */
+const AUTO_START_MS = 1800;
 /** Official opening theme, restored when a custom one is cleared. */
 const DEFAULT_THEME_SRC = '/assets/memento/title/theme.m4a';
 
@@ -127,13 +132,18 @@ export const bootIntro = {
   hiddenTimer: 0,
   themeFadeToken: 0,
 
-  init({ themeUrl = '' } = {}) {
+  init({ themeUrl = '', quick = false, autoStart = false, skip = false } = {}) {
     if (this.ready) return;
     const boot = document.getElementById('boot');
     if (!boot) return;
     this.ready = true;
     this.boot = boot;
     this.startedAt = performance.now();
+    // 看过一次之后只在片头留一小段；壁纸模式与「跳过开场」连这一小段也不要。
+    this.quick = Boolean(quick);
+    this.autoStart = Boolean(autoStart) || Boolean(skip);
+    this.immediate = Boolean(skip);
+    this.crossfadeAt = this.quick ? QUICK_CROSSFADE_AT : INTRO_CROSSFADE_AT;
 
     const rnd = mulberry32(0x2f6e1b93);
     buildDust(document.getElementById('bootDust'), rnd);
@@ -162,8 +172,9 @@ export const bootIntro = {
 
     this.startTheme();
 
-    if (REDUCED_MOTION) {
+    if (REDUCED_MOTION || this.autoStart) {
       this.showTitle({ instant: true });
+      if (this.autoStart) this.scheduleAutoStart();
       return;
     }
 
@@ -176,14 +187,30 @@ export const bootIntro = {
     intro.addEventListener('ended', () => this.showTitle());
     intro.addEventListener('error', () => this.showTitle());
     intro.addEventListener('timeupdate', () => {
-      if (intro.currentTime >= INTRO_CROSSFADE_AT) this.showTitle();
+      if (intro.currentTime >= this.crossfadeAt) this.showTitle();
     });
     const attempt = intro.play();
     if (attempt?.catch) attempt.catch(() => { /* poster stays */ });
-    this.introTimer = setTimeout(() => this.showTitle(), INTRO_MAX_MS);
+    this.introTimer = setTimeout(() => this.showTitle(), this.quick ? QUICK_MAX_MS : INTRO_MAX_MS);
     setTimeout(() => {
       if (!this.titleShown && this.introFilm && this.introFilm.paused) this.showTitle();
     }, INTRO_START_CHECK_MS);
+  },
+
+  /** 壁纸模式：无人值守，标题画面停留一小会儿就自己进入。 */
+  scheduleAutoStart() {
+    if (!this.autoStart || this.autoTimer) return;
+    const delay = this.immediate ? 0 : AUTO_START_MS;
+    if (delay === 0) {
+      this.pendingAutoStart = true;
+      return;
+    }
+    this.autoTimer = setTimeout(() => {
+      this.autoTimer = 0;
+      if (this.finished) return;
+      if (this.loaded) this.finish(null);
+      else this.pendingAutoStart = true;
+    }, delay);
   },
 
   /** Swap the opening clip for the title screen. */
@@ -223,6 +250,11 @@ export const bootIntro = {
     if (this.loaded || this.finished) return;
     this.loaded = true;
     if (this.titleShown) this.markReady();
+    // 自动进入的时间点落在素材还没就绪时，就在这一刻补上。
+    if (this.pendingAutoStart && !this.finished) {
+      this.pendingAutoStart = false;
+      setTimeout(() => { if (!this.finished) this.finish(null); }, 240);
+    }
   },
 
   handleTap(event) {
