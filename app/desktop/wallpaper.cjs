@@ -264,9 +264,6 @@ function createWallpaperController({
       case 'mousedown':
       case 'mouseup':
       case 'mousewheel':
-        if (process.env.ANEMONE_MOUSE_TRACE === '1') {
-          console.error('[wallpaper]', event.event, event.x, event.y, 'attached=' + attached);
-        }
         if (attached) injectMouse(event);
         break;
       case 'error':

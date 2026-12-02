@@ -13,9 +13,6 @@ const HIDE_HINT_MS = 400;
 let visible = false;
 let leaveTimer = 0;
 
-// 调试用：CDP 里读当前面板状态。
-window.__dockState = () => ({ visible, interactive: visible });
-
 function setVisible(next) {
   if (visible === next) return;
   visible = next;
