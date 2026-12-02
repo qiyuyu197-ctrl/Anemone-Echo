@@ -41,15 +41,6 @@ const api = async (p, { method = 'GET', body, raw = false } = {}) => {
   return raw ? text : (text ? JSON.parse(text) : null);
 };
 
-// 1) 删旧 release
-for (const old of oldTags) {
-  const existing = await api(`/repos/${owner}/${repo}/releases/tags/${old}`);
-  if (!existing) { console.log(`旧 release ${old} 不存在，跳过`); continue; }
-  await api(`/repos/${owner}/${repo}/releases/${existing.id}`, { method: 'DELETE' });
-  console.log(`已删除旧 release ${old}（id ${existing.id}）`);
-  await api(`/repos/${owner}/${repo}/git/refs/tags/${old}`, { method: 'DELETE' }).catch(() => {});
-}
-
 // 2) 建新 release（已存在则复用）
 let release = await api(`/repos/${owner}/${repo}/releases/tags/${tag}`);
 if (!release) {
@@ -105,6 +96,15 @@ for (const asset of assets) {
 // 4) 同步安装说明（中文名那份也传一份，方便直接看）
 if (existsSync(path.join(dir, '安装说明.txt'))) {
   copyFileSync(path.join(dir, '安装说明.txt'), path.join(dir, '安装说明.keep.txt'));
+}
+
+// 5) 新版上传成功之后，才动手删旧版（上传失败时旧包还在）
+for (const old of oldTags) {
+  const existing = await api(`/repos/${owner}/${repo}/releases/tags/${old}`);
+  if (!existing) { console.log(`旧 release ${old} 不存在，跳过`); continue; }
+  await api(`/repos/${owner}/${repo}/releases/${existing.id}`, { method: 'DELETE' });
+  console.log(`已删除旧 release ${old}（id ${existing.id}）`);
+  await api(`/repos/${owner}/${repo}/git/refs/tags/${old}`, { method: 'DELETE' }).catch(() => {});
 }
 
 console.log(`完成：https://github.com/${owner}/${repo}/releases/tag/${tag}`);

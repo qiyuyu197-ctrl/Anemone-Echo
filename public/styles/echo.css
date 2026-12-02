@@ -2048,7 +2048,13 @@
 
 /* ── 桌面壁纸模式 ─────────────────────────────────────────────────────── */
 
-/* 壁纸模式下只留舞台：顶栏、底部导航、播放器与右侧歌词都退场。 */
+/* 壁纸模式下只留舞台：顶栏、底部导航、播放器与右侧歌词都退场。
+ *
+ * 注意 visibility: hidden —— 只写 pointer-events: none 是挡不住的：
+ * .game-nav > button / .player-dock 在自己的规则里设了 pointer-events: auto，
+ * 子元素会把可点击性"抢"回来，底栏在桌面上照样能点。visibility 是可继承的，
+ * 写在这里会让整棵子树的命中测试一起失效，键盘 Tab 也进不去。
+ */
 body.is-wallpaper .topbar,
 body.is-wallpaper .game-footer,
 body.is-wallpaper .playerbar,
@@ -2058,7 +2064,19 @@ body.is-wallpaper .stage__actions,
 body.is-wallpaper .stage__scale,
 body.is-wallpaper .stage__expr-toggle,
 body.is-wallpaper .stage__monologue,
-body.is-wallpaper .grain { opacity: 0; pointer-events: none; }
+body.is-wallpaper .grain {
+  opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
+  transition: opacity .22s var(--echo-ease), visibility 0s linear .22s;
+}
+/* 再兜一层：任何残留的 pointer-events: auto 都不要在壁纸里生效。 */
+body.is-wallpaper .topbar *,
+body.is-wallpaper .game-footer *,
+body.is-wallpaper .playerbar *,
+body.is-wallpaper .stage__tools * {
+  pointer-events: none !important;
+}
 
 /* 壁纸层里不接鼠标：点击穿透交给 helper 判断，页面自己也不再吃事件。 */
 body.is-wallpaper .main { cursor: default; }

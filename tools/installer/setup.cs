@@ -85,6 +85,32 @@ static class Setup
         return total;
     }
 
+    /// <summary>
+    /// ZIP 里如果所有条目都压在一个顶层目录下（例如 "Anemone Echo 2.7.2/resources/…"），
+    /// 直接解到 targetDir 会多出一层，快捷方式和卸载登记就都指向空路径。
+    /// 这里算出这个公共前缀并剥掉，装出来永远是 targetDir\Anemone Echo.exe。
+    /// </summary>
+    static string SharedTopLevel(ZipArchive zip)
+    {
+        string prefix = null;
+        foreach (var entry in zip.Entries)
+        {
+            var name = entry.FullName;
+            if (string.IsNullOrEmpty(name)) continue;
+            // zip 里可能是 "/" 也可能是 "\"（Windows 打包工具常见），取最先出现的那个。
+            var fwd = name.IndexOf('/');
+            var bwd = name.IndexOf('\\');
+            var slash = fwd < 0 ? bwd : (bwd < 0 ? fwd : Math.Min(fwd, bwd));
+            if (slash <= 0) return string.Empty;            // 有文件直接躺在根上，说明没有多余层
+            var head = name.Substring(0, slash + 1);
+            if (prefix == null) prefix = head;
+            else if (prefix != head) return string.Empty;    // 顶层不一致，别乱剥
+        }
+        if (string.IsNullOrEmpty(prefix)) return string.Empty;
+        // 只有一个文件、且它就是根目录名时也保留
+        return zip.Entries.Count > 1 ? prefix : string.Empty;
+    }
+
     internal static void Install(string targetDir, Action<int, string> progress, bool desktopShortcut, bool launch)
     {
         var parts = PayloadParts();
@@ -101,16 +127,23 @@ static class Setup
             foreach (var entry in zip.Entries) total += entry.Length;
             long done = 0;
             int lastPercent = -1;
+            var strip = SharedTopLevel(zip);
             foreach (var entry in zip.Entries)
             {
-                var relative = entry.FullName.Replace('/', Path.DirectorySeparatorChar);
+                var name = entry.FullName;
+                if (strip.Length > 0 && name.StartsWith(strip, StringComparison.Ordinal)) name = name.Substring(strip.Length);
+                if (name.Length == 0) continue;
+                var relative = name.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
                 var destination = Path.Combine(targetDir, relative);
-                if (entry.FullName.EndsWith("/"))
+                // 目录条目可能以 "/" 结尾，也可能以 "\" 结尾（zip 来自 Windows 打包工具时）。
+                var isDirEntry = name.EndsWith("/") || name.EndsWith("\\");
+                if (isDirEntry)
                 {
-                    Directory.CreateDirectory(destination);
+                    try { Directory.CreateDirectory(destination); } catch { /* 空目录失败不该中断安装 */ }
                     continue;
                 }
-                Directory.CreateDirectory(Path.GetDirectoryName(destination));
+                var parent = Path.GetDirectoryName(destination);
+                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                 using (var input = entry.Open())
                 using (var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
                 {
