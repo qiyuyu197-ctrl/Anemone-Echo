@@ -438,6 +438,16 @@ internal static class AnemoneWallpaperHelper
     }
 
     /// <summary>沿父链向上找，判断 h 是不是 ancestor 本身或其子孙窗口。</summary>
+    /** 这个进程是不是 Windows 外壳（explorer）——桌面图标层就属于它。 */
+    private static bool IsShellProcess(uint pid)
+    {
+        var shell = GetShellWindow();
+        if (shell == IntPtr.Zero) return false;
+        uint shellPid;
+        GetWindowThreadProcessId(shell, out shellPid);
+        return pid == shellPid;
+    }
+
     private static bool IsWindowOrChildOf(IntPtr h, IntPtr ancestor)
     {
         var current = h;
@@ -478,6 +488,12 @@ internal static class AnemoneWallpaperHelper
                 var hit = WindowFromPoint(point);
                 if (hit == IntPtr.Zero) continue;
                 if (hit == _window || IsWindowOrChildOf(hit, _window)) return true;
+                // 壁纸窗口本来就挂在桌面图标层下面：平时 WindowFromPoint 拿到的是
+                // explorer 的 SysListView32（图标层），它是透明的，壁纸照样看得见。
+                // 只认"命中自己"会把这种情况误判成被遮挡，导致一直低帧。
+                uint hitPid;
+                GetWindowThreadProcessId(hit, out hitPid);
+                if (hitPid != 0 && IsShellProcess(hitPid)) return true;
             }
         }
         return false;

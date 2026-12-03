@@ -230,7 +230,7 @@ export class Live2DActor {
     this.nextIdleActionAt = performance.now() + 9_000 + Math.random() * 9_000;
     // 静止降帧用：最近一次"有动静"的时刻（交互、动作、换装、表情…）。
     this.lastBusyAt = performance.now();
-    this.idleFps = 30;
+    this.idleFps = 50;
     this.coverFps = 0;
     this.appearAt = 0;
     this.presentedModel = null;
@@ -271,7 +271,13 @@ export class Live2DActor {
       this.onTap?.(event);
     };
     this._pointerMove = (event) => {
-      this.markBusy();
+      // 鼠标静止时系统仍会零星发 pointermove：只有位移超过 3px 才算真的在动，
+      // 否则静止降帧会被这些事件一直打断。
+      const last = this._lastPointerAt;
+      if (!last || Math.abs(event.clientX - last.x) > 3 || Math.abs(event.clientY - last.y) > 3) {
+        this._lastPointerAt = { x: event.clientX, y: event.clientY };
+        this.markBusy();
+      }
       const rect = this.host.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
       this.setPointer(
@@ -326,6 +332,23 @@ export class Live2DActor {
     app.ticker.add(() => this.frameTick(performance.now()));
     this.fit();
     return app;
+  }
+
+  /**
+   * 调整内部渲染分辨率（canvas 的 CSS 尺寸不变）。
+   * 桌面壁纸层要和图标层一起合成，1920×1080 全分辨率重绘很贵；
+   * 0.85 倍在柔和插画上看不出差别，但像素少了近三成。
+   */
+  setRenderScale(scale) {
+    const app = this.app;
+    if (!app?.renderer) return;
+    const next = Math.max(0.6, Math.min(1, Number(scale) || 1));
+    if (Math.abs((app.renderer.resolution || 1) - next) < 0.01) return;
+    try {
+      app.renderer.resolution = next;
+      app.renderer.resize(this.host.clientWidth || 1, this.host.clientHeight || 1);
+      this.fit();
+    } catch { /* renderer 还没准备好 */ }
   }
 
   setActive(active) {
@@ -1797,8 +1820,10 @@ export class Live2DActor {
   applyIdleFps(now) {
     const ticker = this.app?.ticker;
     if (!ticker) return;
-    const idle = now - (this.lastBusyAt || 0) > 4_000
-      && this.phase === 'idle'
+    // 注意：不能要求 phase === 'idle'。角色平时播的是 HomeIdle 循环，
+    // phase 一直是 'action'，那样降帧永远不生效，等于全速空转。
+    // 只按"多久没有交互/一次性动作"来判断；回忆与独白需要满帧，排除掉。
+    const idle = now - (this.lastBusyAt || 0) > 8_000
       && !this.memoryMode
       && !this.monologueMode;
     // 被别的窗口盖住时（coverFps 有值）优先降到最低，用户反正看不见。

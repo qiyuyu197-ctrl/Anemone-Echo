@@ -3200,6 +3200,8 @@ function applyWallpaperUi(next = {}) {
   if (skipIntroToggle) skipIntroToggle.checked = Storage.read('skipIntro', false) === true;
   const mouseToggle = $('#settingWallpaperMouse');
   if (mouseToggle) mouseToggle.checked = wallpaperState.forwardMouse !== false;
+  // 壁纸层要跟桌面图标一起合成：内部渲染降到 0.85 倍，肉眼看不出差别。
+  stageActor?.setRenderScale?.(attached ? 0.85 : 1);
   applyWallpaperLyrics();
   // 壁纸模式的层数与普通模式不同，进来/出去都按当前模式重建一次装饰。
   if (typeof seedPetals === 'function' && currentCharacter()) seedPetals();
