@@ -762,10 +762,9 @@ async function loadStageActor(character) {
       const actor = new Live2DActor($('#live2dHost'), {
         maxFPS: 60,
         resolution: 1.3,
-        // 首页不再绘制模型里烤的那张矩形 MyPage 背景：舞台本身已有水彩世界观背景，
-        // 再垫一块矩形反而脏；而且这层是纯色大矩形，每帧都要占一次绘制，
-        // 实测省掉约 13ms/帧（这个模型共 372 个 drawable）。
-        hideBackdrop: true,
+        // 保留模型里那张 MyPage 背景（画在她的身后），只藏技能相框之类的杂物。
+        // 注意：不要为了省性能把它关掉——背景是她的一部分，藏了画面就不对了。
+        hideBackdrop: false,
         onStatus: ({ kind, detail }) => {
           if (kind === 'error') console.warn('[stage] actor:', detail);
         },
@@ -3241,11 +3240,11 @@ function applyWallpaperFps() {
   const fps = wallpaperFps();
   if (stageActor) {
     // 交互时仍然是满帧（maxFPS），这个值只决定"静止下来之后降到多少"。
-    // 主页（普通窗口）与壁纸层分开取值：这个模型一帧要 23~35ms，
-    // 50fps 需要 20ms/帧，跑不满会让 rAF 和渲染互相推挤、帧时间忽长忽短，
-    // 看起来就是"背景时不时闪一下卡一下"。主页给足余量取 36，输出才稳。
+    // 主页不必降帧：停掉 414 个节拍动画之后，一帧渲染只要 3.5ms 左右，
+    // 60fps（16.7ms/帧）有充足余量；降帧反而让她的动作看起来不够顺。
+    // 壁纸层仍按用户在设置里选的档位。
     const onWallpaper = document.body.classList.contains('is-wallpaper');
-    stageActor.idleFps = onWallpaper ? fps : 36;
+    stageActor.idleFps = onWallpaper ? fps : 60;
     stageActor.applyIdleFps?.(performance.now());
   }
   const group = $('#settingWallpaperFps');
