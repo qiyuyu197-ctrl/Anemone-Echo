@@ -3202,6 +3202,7 @@ function applyWallpaperUi(next = {}) {
   if (mouseToggle) mouseToggle.checked = wallpaperState.forwardMouse !== false;
   // 壁纸层要跟桌面图标一起合成：内部渲染降到 0.85 倍，肉眼看不出差别。
   stageActor?.setRenderScale?.(attached ? 0.85 : 1);
+  applyWallpaperFps();
   applyWallpaperLyrics();
   // 壁纸模式的层数与普通模式不同，进来/出去都按当前模式重建一次装饰。
   if (typeof seedPetals === 'function' && currentCharacter()) seedPetals();
@@ -3218,6 +3219,27 @@ function applyWallpaperUi(next = {}) {
 }
 
 /* ---- 壁纸模式：隐藏歌词 / 锁定拖拽 -------------------------------------- */
+
+/** 壁纸流畅度：60 流畅 / 50 均衡 / 30 省电。 */
+function wallpaperFps() {
+  const value = Number(Storage.read('wallpaperFps', 50));
+  return [60, 50, 30].includes(value) ? value : 50;
+}
+
+function applyWallpaperFps() {
+  const fps = wallpaperFps();
+  if (stageActor) {
+    // 交互时仍然是满帧（maxFPS），这个值只决定"静止下来之后降到多少"。
+    stageActor.idleFps = fps;
+    stageActor.applyIdleFps?.(performance.now());
+  }
+  const group = $('#settingWallpaperFps');
+  if (group) {
+    group.querySelectorAll('button').forEach((button) => {
+      button.classList.toggle('is-active', Number(button.dataset.value) === fps);
+    });
+  }
+}
 
 function wallpaperHideLyrics() {
   return Storage.read('wallpaperHideLyrics', true) !== false;
@@ -3498,6 +3520,15 @@ function togglePlaylistDrawer(force) {
 }
 
 function bindWallpaperControls() {
+  $('#settingWallpaperFps')?.addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-value]');
+    if (!button) return;
+    const value = Number(button.dataset.value);
+    if (![60, 50, 30].includes(value)) return;
+    Storage.write('wallpaperFps', value);
+    applyWallpaperFps();
+    toast(value === 60 ? '壁纸保持满帧，最跟手。' : (value === 50 ? '静止后降到 50fps。' : '静止后降到 30fps，最省电。'), 2600);
+  });
   $('#playlistRail')?.addEventListener('click', (event) => {
     // 曲目：播这一首，整张歌单做队列。
     const trackNode = event.target.closest('[data-track]');

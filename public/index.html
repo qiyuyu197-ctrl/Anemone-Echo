@@ -593,6 +593,10 @@
         <div><strong>壁纸模式保留交互</strong><p>用系统鼠标钩子把点击与悬停转发进壁纸层；关掉后只做纯展示。</p></div>
         <label class="switch"><input type="checkbox" id="settingWallpaperMouse" checked><span></span></label>
       </div>
+      <div class="setting-row" id="settingWallpaperFpsRow">
+        <div><strong>壁纸流畅度</strong><p>桌面上角色的渲染档位。看不见桌面时（被别的窗口盖住）会自动降到 8fps，不影响这里的选择。</p></div>
+        <div class="segmented segmented--small" id="settingWallpaperFps"><button type="button" data-value="60">流畅</button><button type="button" data-value="50" class="is-active">均衡</button><button type="button" data-value="30">省电</button></div>
+      </div>
       <div class="setting-row" id="settingAutoStartWallpaperRow">
         <div><strong>开机自启动桌面壁纸</strong><p>开机后自动启动并直接进入桌面壁纸模式，不弹普通窗口。仅桌面版；默认关闭。</p></div>
         <label class="switch"><input type="checkbox" id="settingAutoStartWallpaper"><span></span></label>
