@@ -647,6 +647,57 @@ function bindStageTap() {
   }, true);
 }
 
+/* ---- 壁纸模式：临时调整她的位置 ----------------------------------------
+ * 桌面上人物默认锁死（不然拖一下就跑偏了），但总得能摆。
+ * 打开「位置」后解锁拖动，停手 4 秒自动把位置存下来并重新锁定。 */
+const STAGE_ADJUST_IDLE_MS = 4000;
+let stageAdjustMode = false;
+let stageAdjustTimer = 0;
+
+function stageAdjustUi(on) {
+  document.body.classList.toggle('is-stage-adjust', Boolean(on));
+  const btn = $('#wallpaperDock [data-dock="position"]');
+  if (btn) btn.setAttribute('aria-pressed', String(Boolean(on)));
+  window.anemone?.dock?.pushState?.({ adjusting: Boolean(on) });
+}
+
+function finishStageAdjust(save = true) {
+  if (!stageAdjustMode) return;
+  stageAdjustMode = false;
+  clearTimeout(stageAdjustTimer);
+  stageAdjustTimer = 0;
+  if (save) {
+    const pan = stagePanValueFromActor();
+    Storage.write('stagePan', pan);
+    toast('位置已固定。', 2200);
+  } else {
+    applyStagePan();
+  }
+  stageAdjustUi(false);
+}
+
+function startStageAdjust() {
+  if (!document.body.classList.contains('is-wallpaper')) {
+    toast('位置调整只在桌面壁纸模式下可用。', 2600);
+    return;
+  }
+  if (!stageActor?.setFocus) {
+    toast('角色还没准备好。', 2200);
+    return;
+  }
+  stageAdjustMode = true;
+  stageAdjustUi(true);
+  toast('拖动她摆到想要的位置，停手 4 秒自动固定。', 3200);
+  bumpStageAdjustTimer();
+}
+
+/** 每次有动作就重置"停手"计时；停手够久就自动固定。 */
+function bumpStageAdjustTimer() {
+  if (!stageAdjustMode) return;
+  clearTimeout(stageAdjustTimer);
+  stageAdjustTimer = setTimeout(() => finishStageAdjust(true), STAGE_ADJUST_IDLE_MS);
+}
+
 function bindStagePan() {
   const frame = $('#theatreFrame');
   if (!frame) return;
@@ -657,8 +708,9 @@ function bindStagePan() {
   );
   frame.addEventListener('pointerdown', (event) => {
     if (event.button !== 0 || blocked(event.target)) return;
-    // 壁纸模式：人物就是桌面，不能被拖着跑。
-    if (document.body.classList.contains('is-wallpaper')) return;
+    // 壁纸模式：人物默认锁死（桌面就是背景，被拖跑很别扭），
+    // 只有从右上角面板点了「位置」才临时解锁。
+    if (document.body.classList.contains('is-wallpaper') && !stageAdjustMode) return;
     if (!stageActor?.setFocus) return;
     press = { id: event.pointerId, x: event.clientX, y: event.clientY, pan: stagePanValue() };
     moved = false;
@@ -678,9 +730,14 @@ function bindStagePan() {
     const x = clamp(press.pan.x + dx / Math.max(1, frame.clientWidth), -STAGE_PAN.x, STAGE_PAN.x);
     const y = clamp(press.pan.y + dy / Math.max(1, frame.clientHeight), -STAGE_PAN.y, STAGE_PAN.y);
     stageActor.setFocus({ ...(stageActor.focus || {}), x, y });
+    if (stageAdjustMode) bumpStageAdjustTimer();
   });
   const finish = () => {
-    if (press && moved) Storage.write('stagePan', stagePanValueFromActor());
+    if (press && moved) {
+      Storage.write('stagePan', stagePanValueFromActor());
+      // 调整模式下松手不立刻固定，给她 4 秒继续微调。
+      if (stageAdjustMode) bumpStageAdjustTimer();
+    }
     press = null;
     moved = false;
     frame.classList.remove('is-panning');
@@ -3206,6 +3263,8 @@ function applyWallpaperUi(next = {}) {
   if (mouseToggle) mouseToggle.checked = wallpaperState.forwardMouse !== false;
   // 壁纸层要跟桌面图标一起合成：内部渲染降到 0.85 倍，肉眼看不出差别。
   stageActor?.setRenderScale?.(attached ? 0.85 : 1);
+  // 进出壁纸模式都结束"调整位置"，免得留下一个锁不住的状态。
+  if (typeof finishStageAdjust === 'function') finishStageAdjust(Boolean(!attached));
   // 退出壁纸层时要清掉"被遮挡降帧"留下的封面帧率，
   // 否则回到普通窗口后会一直锁在 8fps（表里表现为 maxFPS 停在 10）。
   if (!attached && stageActor) {
@@ -3615,6 +3674,9 @@ function bindWallpaperControls() {
     else if (action === 'pause') {
       togglePlayback();
       window.anemone?.dock?.pushState?.({ lyricsVisible: !wallpaperHideLyrics(), playing: !audio?.song?.paused });
+    } else if (action === 'position') {
+      if (stageAdjustMode) finishStageAdjust(true);
+      else startStageAdjust();
     } else if (action === 'playlist') togglePlaylistDrawer();
     else if (action === 'lyrics') toggleWallpaperLyrics();
     else if (action === 'settings') openSettings();

@@ -2510,3 +2510,42 @@ body.is-wallpaper .rail-thumb--track .rail-thumb__note {
 .app[data-current-route="stage"] .stage__tools button[aria-pressed="true"] {
   background: rgba(255, 250, 240, .22);
 }
+
+/* ── 壁纸模式 · 调整位置 ──────────────────────────────────────────────
+ * 从右上角面板点「位置」进入：人物可拖动，并且给一个很克制的提示，
+ * 免得用户不知道现在处于可编辑状态。停手 4 秒自动固定并退出。
+ */
+body.is-wallpaper.is-stage-adjust .stage__live2d {
+  cursor: grab;
+}
+body.is-wallpaper.is-stage-adjust .stage__live2d:active {
+  cursor: grabbing;
+}
+/* 一圈几乎看不见的暖色描边，只在调整时出现，不干扰桌面。 */
+body.is-wallpaper.is-stage-adjust .stage {
+  outline: 1px dashed rgba(232, 185, 122, .38);
+  outline-offset: -10px;
+}
+body.is-wallpaper.is-stage-adjust .stage::after {
+  content: "拖动她摆好位置 · 停手 4 秒自动固定";
+  position: fixed;
+  left: 50%;
+  bottom: 26px;
+  translate: -50% 0;
+  padding: 7px 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(232, 185, 122, .42);
+  background: rgba(28, 18, 20, .78);
+  backdrop-filter: blur(10px);
+  color: #f3e6cf;
+  font-family: var(--serif);
+  font-size: calc(11.5px * var(--font-scale, 1));
+  letter-spacing: .06em;
+  pointer-events: none;
+  z-index: 86;
+}
+/* 面板上的「位置」按钮在调整状态下点亮。 */
+.wp-dock__item[data-dock="position"][aria-pressed="true"] {
+  color: #f8dbaa;
+  background: rgba(255, 244, 226, .16);
+}
