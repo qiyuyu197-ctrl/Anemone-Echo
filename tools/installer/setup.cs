@@ -170,11 +170,17 @@ static class Setup
 
         var exe = Path.Combine(targetDir, ExeName);
         if (!File.Exists(exe)) throw new FileNotFoundException("安装后找不到主程序。", exe);
-        // 桌面快捷方式总是创建：装完就能点。
-        CreateShortcut(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppName + ".lnk"), exe, targetDir);
-        CreateShortcut(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName + ".lnk"), exe, targetDir);
-        WriteUninstaller(targetDir);
-        RegisterUninstall(targetDir, exe);
+        // 只有在"真正安装"时才写系统痕迹（桌面/开始菜单/卸载器/注册表）。
+        // 静默验证（/S 且 desktopShortcut=false）必须完全不碰用户系统——
+        // 之前这里是无条件创建，结果每次做安装测试都会把用户桌面的快捷方式
+        // 改写成指向临时目录，测试目录一删快捷方式就失效了。
+        if (desktopShortcut)
+        {
+            CreateShortcut(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), AppName + ".lnk"), exe, targetDir);
+            CreateShortcut(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), AppName + ".lnk"), exe, targetDir);
+            WriteUninstaller(targetDir);
+            RegisterUninstall(targetDir, exe);
+        }
         if (launch) Process.Start(new ProcessStartInfo(exe) { WorkingDirectory = targetDir, UseShellExecute = true });
     }
 
