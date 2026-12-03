@@ -3577,6 +3577,16 @@ function bindWallpaperControls() {
     } else if (action === 'exit') void setWallpaperMode(false);
   });
 
+  // 壁纸被别的窗口盖住时把渲染压到最低（看不见就不用全速画）。
+  window.anemone?.stage?.onVisible?.((visible) => {
+    if (stageActor) {
+      stageActor.coverFps = visible ? 0 : 8;
+      stageActor.applyIdleFps?.(performance.now());
+    }
+    // 连带把舞台特效的 rAF 循环停掉：壁纸模式下它已静态化，看不见时不必每帧空转。
+    stageFx?.setActive?.(Boolean(visible));
+  });
+
   // 托盘菜单的「打开设置」。
   window.anemone?.menu?.onOpenSettings?.(() => { if (!state.settingsOpen) openSettings(); });
 }

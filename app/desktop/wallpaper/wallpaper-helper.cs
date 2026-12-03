@@ -451,6 +451,38 @@ internal static class AnemoneWallpaperHelper
         return false;
     }
 
+    /// <summary>
+    /// 壁纸窗口现在还能不能被看见：在窗口范围内取几个采样点，看 WindowFromPoint
+    /// 命中的是不是自己（或自己的子窗口）。被别的窗口整片盖住时返回 false，
+    /// 宿主可以据此把渲染降到最低，用户反正看不到。
+    /// </summary>
+    private static bool IsWindowVisibleAtSamples()
+    {
+        if (_window == IntPtr.Zero || !IsWindow(_window)) return false;
+        RECT rect;
+        if (!GetWindowRect(_window, out rect)) return false;
+        var width = rect.Right - rect.Left;
+        var height = rect.Bottom - rect.Top;
+        if (width <= 0 || height <= 0) return false;
+        // 只在中间那块取样：边缘常被任务栏/面板压着，不代表整窗不可见。
+        var fractions = new[] { 0.35, 0.5, 0.65 };
+        foreach (var fy in fractions)
+        {
+            foreach (var fx in fractions)
+            {
+                var point = new POINT
+                {
+                    X = rect.Left + (int)(width * fx),
+                    Y = rect.Top + (int)(height * fy),
+                };
+                var hit = WindowFromPoint(point);
+                if (hit == IntPtr.Zero) continue;
+                if (hit == _window || IsWindowOrChildOf(hit, _window)) return true;
+            }
+        }
+        return false;
+    }
+
     private static IntPtr MouseHook(int nCode, IntPtr wParam, IntPtr lParam)
     {
         if (nCode >= 0 && _forwardMouse)
@@ -610,6 +642,11 @@ internal static class AnemoneWallpaperHelper
                     {
                         Detach();
                         Environment.Exit(0);
+                    }
+                    if (command == "cover")
+                    {
+                        Emit("cover", "\"visible\":" + (IsWindowVisibleAtSamples() ? "true" : "false"));
+                        continue;
                     }
                     if (command == "hit")
                     {

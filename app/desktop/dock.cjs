@@ -20,6 +20,8 @@ const DOCK_HEIGHT = 300;
 const HOT_SIZE = 56;
 const HIDE_DELAY_MS = 1200;
 const POLL_MS = 100;
+/** 面板没显示时不必 100ms 一次：光标扫过右上角再快也够用。 */
+const POLL_IDLE_MS = 280;
 
 function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = console }) {
   let win = null;
@@ -71,7 +73,8 @@ function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = c
         contextIsolation: true,
         nodeIntegration: false,
         sandbox: true,
-        backgroundThrottling: false,
+        // 面板平时是隐藏的，允许 Chromium 在后台节流，省掉一份常驻开销。
+        backgroundThrottling: true,
       },
     });
     win.setAlwaysOnTop(true, 'screen-saver');
@@ -125,7 +128,9 @@ function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = c
   /** 光标轮询：进入右上角热区且在桌面上就 show，离开窗口就延时 hide。 */
   function startPoll() {
     if (pollTimer) return;
-    pollTimer = setInterval(async () => {
+    const tick = async () => {
+      pollTimer = setTimeout(tick, shown ? POLL_MS : POLL_IDLE_MS);
+      pollTimer.unref?.();
       if (!win || win.isDestroyed()) return;
       if (probing) return;
       let point;
@@ -145,7 +150,6 @@ function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = c
           cancelHide();
           showPanel();
         } else {
-          // 光标其实压在别的窗口上，不弹。
           scheduleHide();
         }
         return;
@@ -155,7 +159,8 @@ function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = c
         return;
       }
       if (shown) scheduleHide();
-    }, POLL_MS);
+    };
+    pollTimer = setTimeout(tick, POLL_MS);
     pollTimer.unref?.();
   }
 

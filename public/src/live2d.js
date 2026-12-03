@@ -228,6 +228,10 @@ export class Live2DActor {
     this.faceLocalBox = null;
     this.focusTracks = new Map();
     this.nextIdleActionAt = performance.now() + 9_000 + Math.random() * 9_000;
+    // 静止降帧用：最近一次"有动静"的时刻（交互、动作、换装、表情…）。
+    this.lastBusyAt = performance.now();
+    this.idleFps = 30;
+    this.coverFps = 0;
     this.appearAt = 0;
     this.presentedModel = null;
     this.frozenSince = 0;
@@ -253,6 +257,7 @@ export class Live2DActor {
       this._tapStart = { x: event.clientX, y: event.clientY, at: performance.now() };
     };
     this._hostClick = (event) => {
+      this.markBusy();
       if (event.target.closest?.('button, input, a')) return;
       // 按下之后挪过位置就是拖动 / 划动，不该当成"点她"。
       const start = this._tapStart;
@@ -266,6 +271,7 @@ export class Live2DActor {
       this.onTap?.(event);
     };
     this._pointerMove = (event) => {
+      this.markBusy();
       const rect = this.host.getBoundingClientRect();
       if (!rect.width || !rect.height) return;
       this.setPointer(
@@ -1779,11 +1785,33 @@ export class Live2DActor {
     model.internalModel.on('beforeModelUpdate', handler);
   }
 
+  /** 标记"有动静"，紧接着的几秒保持满帧。 */
+  markBusy() {
+    this.lastBusyAt = performance.now();
+  }
+
+  /**
+   * 静止降帧：人偶站着一动不动时，60fps 和 30fps 的呼吸/眨眼肉眼几乎分不出来，
+   * 但 GPU 占用差一倍。有空闲 4 秒以上就降到 30fps，任何交互都会立刻回到满帧。
+   */
+  applyIdleFps(now) {
+    const ticker = this.app?.ticker;
+    if (!ticker) return;
+    const idle = now - (this.lastBusyAt || 0) > 4_000
+      && this.phase === 'idle'
+      && !this.memoryMode
+      && !this.monologueMode;
+    // 被别的窗口盖住时（coverFps 有值）优先降到最低，用户反正看不见。
+    const target = this.coverFps || (idle ? this.idleFps : this.maxFPS);
+    if (ticker.maxFPS !== target) ticker.maxFPS = target;
+  }
+
   frameTick(now = performance.now()) {
     if (this.stepScale(now)) this.fit();
     this.stepAppearance(now);
     this.idleTick(now);
     this.watchHome(now);
+    this.applyIdleFps(now);
   }
 
   idleTick(now = performance.now()) {

@@ -50,6 +50,8 @@ function createWallpaperController({
   let helperPath = '';
   /** 等 helper 回 hit 的回调队列（FIFO，和 ssh 的 stdin 顺序一致）。 */
   const hitQueue = [];
+  /** 等 helper 回 cover 的回调队列。 */
+  const coverQueue = [];
 
   const store = () => (typeof getStore === 'function' ? getStore() : { get: () => undefined, set: () => {} });
 
@@ -101,6 +103,30 @@ function createWallpaperController({
    * 右上角面板用它来决定要不要浮出来——盖在别的应用窗口上时不该弹。
    * helper 没在跑时返回 null（调用方按"不知道"处理）。
    */
+  /** 问 helper「壁纸窗口现在还能看见吗」（取样点是否被别的窗口盖住）。 */
+  function probeCover(timeout = 1200) {
+    return new Promise((resolve) => {
+      if (!helper || !attached) { resolve(null); return; }
+      const done = (event) => resolve(event && typeof event.visible === 'boolean' ? event : null);
+      coverQueue.push(done);
+      try {
+        helper.stdin.write('cover\n');
+      } catch {
+        const index = coverQueue.indexOf(done);
+        if (index >= 0) coverQueue.splice(index, 1);
+        resolve(null);
+        return;
+      }
+      setTimeout(() => {
+        const index = coverQueue.indexOf(done);
+        if (index >= 0) {
+          coverQueue.splice(index, 1);
+          resolve(null);
+        }
+      }, timeout).unref?.();
+    });
+  }
+
   function probeCursor(timeout = 1200) {
     return new Promise((resolve) => {
       if (!helper) { resolve(null); return; }
@@ -260,6 +286,11 @@ function createWallpaperController({
         if (pending) pending(event);
         break;
       }
+      case 'cover': {
+        const pending = coverQueue.shift();
+        if (pending) pending(event);
+        break;
+      }
       case 'mousemove':
       case 'mousedown':
       case 'mouseup':
@@ -400,6 +431,7 @@ function createWallpaperController({
     setForwardMouse,
     dispose,
     probeCursor,
+    probeCover,
     isAttached: () => attached,
     isEnabled: enabled,
   };

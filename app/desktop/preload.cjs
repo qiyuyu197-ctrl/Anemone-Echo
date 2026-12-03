@@ -71,6 +71,15 @@ contextBridge.exposeInMainWorld('anemone', {
       });
     },
   },
+  // 壁纸是否真的可见（被别的窗口盖住时页面会降帧）。
+  stage: {
+    onVisible: (fn) => {
+      if (typeof fn !== 'function') return;
+      ipcRenderer.on('stage:visible', (_event, value) => {
+        try { fn(Boolean(value)); } catch { /* window gone */ }
+      });
+    },
+  },
   // 托盘菜单发过来的「打开设置」。
   menu: {
     onOpenSettings: (fn) => {

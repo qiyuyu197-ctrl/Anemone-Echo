@@ -110,6 +110,54 @@ const wallpaperStore = {
 };
 
 /** 壁纸模式下窗口要像一张壁纸：铺满工作区、不上任务栏、不置顶。 */
+/**
+ * 把主窗口重新亮出来（退出壁纸、点桌宠的"返回"、点桌面快捷方式都走这里）。
+ * 之所以要分几次：helper 的 detach 是异步的，窗口从 Progman 子窗口变回顶层窗口
+ * 需要一点时间，太早调用 show() 会被系统忽略。
+ */
+let revealTimers = [];
+function scheduleRevealMainWindow() {
+  const reveal = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    if (!mainWindow.isVisible()) mainWindow.show();
+    mainWindow.focus();
+  };
+  for (const timer of revealTimers) clearTimeout(timer);
+  revealTimers = [
+    setTimeout(reveal, 260),
+    setTimeout(reveal, 900),
+  ];
+  reveal();
+}
+
+/* ── 壁纸可见性：被别的窗口盖住时把渲染压到最低 ─────────────────────
+ * 用户在用别的程序时，桌面根本看不见，没必要继续 30fps 全屏重绘。 */
+let coverTimer = null;
+let coverVisible = true;
+
+function stopCoverWatch() {
+  if (!coverTimer) return;
+  clearInterval(coverTimer);
+  coverTimer = null;
+}
+
+function startCoverWatch() {
+  if (coverTimer) return;
+  coverTimer = setInterval(async () => {
+    if (!wallpaper?.isAttached()) return;
+    const result = await wallpaper.probeCover().catch(() => null);
+    if (!result) return;
+    const visible = result.visible !== false;
+    if (visible === coverVisible) return;
+    coverVisible = visible;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try { mainWindow.webContents.send('stage:visible', visible); } catch { /* not loaded */ }
+    }
+  }, 2000);
+  coverTimer.unref?.();
+}
+
 function applyWallpaperWindowMode(on) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (on) {
@@ -199,6 +247,9 @@ function focusOrCreateMainWindow() {
     wallpaper.setEnabled(false);
     applyWallpaperWindowMode(false);
     notifyWallpaperState();
+    // detach 是异步的（helper 要把窗口 SetParent 回桌面，几十到几百毫秒），
+    // 这一刻 show() 还挂在 Progman 下面，等于白亮；补几次确保用户真的看到窗口。
+    scheduleRevealMainWindow();
     return;
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -797,7 +848,18 @@ async function boot() {
       log: console,
     });
     // 壁纸挂上时才有右上角面板；退出壁纸就把它销毁，别留一个置顶窗。
-    app.on('wallpaper:state', () => syncDockVisibility());
+    let wasAttached = false;
+    app.on('wallpaper:state', (state) => {
+      syncDockVisibility();
+      const nowAttached = Boolean(state && state.attached);
+      if (wasAttached && !nowAttached) {
+        scheduleRevealMainWindow();
+        stopCoverWatch();
+        coverVisible = true;
+      }
+      if (!wasAttached && nowAttached) startCoverWatch();
+      wasAttached = nowAttached;
+    });
     // 开机自启动：启动时先按偏好校准一次登录项，避免用户在系统设置里改乱了。
     const autoStartWanted = wallpaperStore.get('auto_start_wallpaper', false) === true;
     if (app.isPackaged) applyAutoStart(autoStartWanted);
