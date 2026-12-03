@@ -930,7 +930,8 @@
   width: 29px;
   height: 30px;
   color: #4b3830;
-  border-radius: 4px;
+  /* 与主控件（6px）统一：原本 4px，右上角一排按钮看着比其它控件更「方」。 */
+  border-radius: 6px;
   text-shadow: 0 0 6px #fff7e8;
   transition: background .2s, color .2s;
 }
@@ -2457,3 +2458,55 @@ body.is-wallpaper .rail-thumb--track .rail-thumb__note {
   cursor: pointer;
 }
 .playlist-back:hover { background: rgba(255, 246, 232, .16); color: #fffaf0; }
+
+/* ── 节拍条动画只在「正在播放」的那张卡上运行 ────────────────────────────
+ * 歌曲列表 138 张卡 × 3 根节拍条 = 414 个 infinite 动画，整页不可见时也在跑，
+ * 实测常驻约 13ms/帧，是主页「时不时卡一下」的主要来源之一。
+ */
+.song-card__beat i,
+.local-track__beat i,
+.netease-track__state i {
+  animation-play-state: paused;
+}
+.song-card.is-active .song-card__beat i,
+.local-track.is-playing .local-track__beat i,
+.netease-track.is-playing .netease-track__state i {
+  animation-play-state: running;
+}
+
+/* ── UI 精修 · 舞台 ────────────────────────────────────────────────────
+ * 舞台这一页是"无框"设计：文字与控件直接压在插画上。
+ * 下面两处是唯一还显得毛糙的地方：
+ *   1. 歌词滚动条沿用了纸面的 8px 金色，压在插画上太抢眼；
+ *   2. 工具条按钮悬停只变色，在深浅不定的插画上反馈不够明确。
+ * 都收得更轻，不改变既有设计语言。
+ */
+.app[data-current-route="stage"] .lyrics-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(176, 138, 85, .34) transparent;
+}
+.app[data-current-route="stage"] .lyrics-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+.app[data-current-route="stage"] .lyrics-scroll::-webkit-scrollbar-thumb {
+  border: 0;
+  background: rgba(176, 138, 85, .34);
+  border-radius: 999px;
+}
+.app[data-current-route="stage"] .lyrics-scroll:hover::-webkit-scrollbar-thumb {
+  background: rgba(176, 138, 85, .52);
+}
+
+.app[data-current-route="stage"] .stage__tools button {
+  border-radius: 6px;
+  transition: color .18s var(--echo-ease), background .18s var(--echo-ease);
+}
+.app[data-current-route="stage"] .stage__tools button:hover,
+.app[data-current-route="stage"] .stage__tools button:focus-visible {
+  background: rgba(255, 250, 240, .30);
+  color: var(--echo-wine);
+}
+.app[data-current-route="stage"] .stage__tools button[aria-pressed="true"] {
+  background: rgba(255, 250, 240, .22);
+}

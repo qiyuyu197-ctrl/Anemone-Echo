@@ -1823,7 +1823,7 @@ export class Live2DActor {
     // 注意：不能要求 phase === 'idle'。角色平时播的是 HomeIdle 循环，
     // phase 一直是 'action'，那样降帧永远不生效，等于全速空转。
     // 只按"多久没有交互/一次性动作"来判断；回忆与独白需要满帧，排除掉。
-    const idle = now - (this.lastBusyAt || 0) > 8_000
+    const idle = now - (this.lastBusyAt || 0) > 4_000
       && !this.memoryMode
       && !this.monologueMode;
     // 被别的窗口盖住时（coverFps 有值）优先降到最低，用户反正看不见。
