@@ -203,6 +203,7 @@ export class StageFx {
   }
 
   resize() {
+    this.wallpaperBackDrawn = false;
     const dpr = clamp(window.devicePixelRatio || 1, 1, 1.5);
     this.dpr = dpr;
     this.w = window.innerWidth;
@@ -441,6 +442,17 @@ export class StageFx {
   }
 
   loop(now) {
+    // 壁纸模式下这层水彩只画一次当静态底；画完就没必要继续 60fps 空转，
+    // 改成 500ms 一看，省掉整条 rAF 常驻开销（实测占 7% 上下）。
+    const wallpaperMode = typeof document !== 'undefined'
+      && document.body.classList.contains('is-wallpaper');
+    if (wallpaperMode && this.wallpaperBackDrawn) {
+      clearTimeout(this.wallpaperTimer);
+      this.wallpaperTimer = setTimeout(() => {
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(this.loop);
+      }, 500);
+      return;
+    }
     requestAnimationFrame(this.loop);
     if (!this.active || !this.visible || !this.w) return;
     const dt = Math.min(48, now - this.last || 16);

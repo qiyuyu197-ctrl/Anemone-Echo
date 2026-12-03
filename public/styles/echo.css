@@ -2374,7 +2374,7 @@ body.is-wallpaper #stageFxFront,
 body.is-wallpaper .world__gold,
 body.is-wallpaper .world__mist { display: none; }
 
-/* 背景水彩仍需要一层柔光，但把它的动画停下来（静止的图不参与逐帧重绘）。 */
+/* 壁纸层每帧都要和桌面图标一起合成，静态装饰层也占一层纹理：\n   纸张纹理、水洗、光线在桌面上几乎看不出来，一起省掉。 */\nbody.is-wallpaper .world__paper,\nbody.is-wallpaper .world__wash,\nbody.is-wallpaper .world__rays { display: none; }\n\n/* 背景水彩仍需要一层柔光，但把它的动画停下来（静止的图不参与逐帧重绘）。 */
 body.is-wallpaper .world__rays,
 body.is-wallpaper .world__bloom,
 body.is-wallpaper .world__wash { animation: none; }
