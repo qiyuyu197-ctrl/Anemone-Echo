@@ -95,6 +95,7 @@ internal static class AnemoneWallpaperHelper
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+    private const uint GW_HWNDPREV = 3;
 
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -357,14 +358,53 @@ internal static class AnemoneWallpaperHelper
         }
     }
 
+    private static int _lastWidth = -1;
+    private static int _lastHeight = -1;
+
     private static void ResizeToParent()
     {
         RECT rect;
         if (!GetClientRect(_target, out rect)) return;
-        SetWindowPos(_window, IntPtr.Zero, 0, 0, Math.Max(1, rect.Right - rect.Left), Math.Max(1, rect.Bottom - rect.Top),
+        var width = Math.Max(1, rect.Right - rect.Left);
+        var height = Math.Max(1, rect.Bottom - rect.Top);
+        // 看门狗每 5 秒都会调这里：尺寸没变就别重设窗口 + 强制重绘
+        // （InvalidateRect/UpdateWindow 会让整个 1920x1080 重画一遍，还会闪）。
+        if (width == _lastWidth && height == _lastHeight) return;
+        _lastWidth = width;
+        _lastHeight = height;
+        SetWindowPos(_window, IntPtr.Zero, 0, 0, width, height,
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         InvalidateRect(_window, IntPtr.Zero, true);
         UpdateWindow(_window);
+    }
+
+    /// <summary>
+    /// 我们的窗口现在还在桌面图标视图下面吗？
+    /// z 序里从自己往上找，遇到 DefView 就说明在它下面（正确）。
+    /// explorer 重排 z 序后，壁纸窗口可能浮到图标层上面，把桌面图标整片盖住。
+    /// </summary>
+    private static bool IsBelowDefView(IntPtr defView)
+    {
+        var current = GetWindow(_window, GW_HWNDPREV);
+        var guard = 0;
+        while (current != IntPtr.Zero && guard < 64)
+        {
+            if (current == defView) return true;
+            current = GetWindow(current, GW_HWNDPREV);
+            guard += 1;
+        }
+        return false;
+    }
+
+    /// <summary>把窗口重新插回图标视图下面（幂等，已经在下面就不动）。</summary>
+    private static void KeepBelowDefView()
+    {
+        if (_mode != "raised" || _target == IntPtr.Zero || _window == IntPtr.Zero) return;
+        var defView = FindWindowEx(_target, IntPtr.Zero, "SHELLDLL_DefView", null);
+        if (defView == IntPtr.Zero) return;
+        if (IsBelowDefView(defView)) return;
+        SetWindowPos(_window, defView, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        Emit("z-order-restored");
     }
 
     private static void Detach()
@@ -405,6 +445,8 @@ internal static class AnemoneWallpaperHelper
             }
             return;
         }
+        // 父窗口没变，但 z 序可能被 explorer 重排过：壁纸浮到图标层上面就会盖住桌面图标。
+        KeepBelowDefView();
         ResizeToParent();
     }
 
