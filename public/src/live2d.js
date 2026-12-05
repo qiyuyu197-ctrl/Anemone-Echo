@@ -631,7 +631,14 @@ export class Live2DActor {
       const renderedHeight = rotatedHeight * scale;
       const rotatedOffsetX = (cos * (localCenterX - pivotX) - sin * (localCenterY - pivotY)) * scale;
       const rotatedOffsetY = (sin * (localCenterX - pivotX) + cos * (localCenterY - pivotY)) * scale;
-      const positionX = width * 0.5 + offsetX * height + this.focus.x * width;
+      // 横向对齐的是"她本人可见包围盒的中心"，不是模型原点。
+      // 模型原点和它的可见内容并不重合（实测包围盒中心比原点还偏左约 61px），
+      // 只把原点摆到 50% 会让整个人看起来偏左。这里先把原点反推一步：
+      //   centerX = positionX + rotatedOffsetX  →  positionX = 目标 - rotatedOffsetX
+      // frameAnchorX 默认 0.5，也就是正中对齐；用户拖动时再叠 focus.x。
+      const anchorX = this.frameAnchorX;
+      const positionX = width * anchorX - rotatedOffsetX + this.focus.x * width;
+      // 纵向保留原来的构图：她的身高（脚落在画面下缘附近）是这套相机的关键。
       let positionY = height * 0.46 - offsetY * height + this.focus.y * height;
       // The game happily crops the top of her hair on a tall phone screen. On a
       // landscape window that would hide her face behind the header, so only the
