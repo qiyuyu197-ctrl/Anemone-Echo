@@ -2551,8 +2551,8 @@ body.is-wallpaper.is-stage-adjust .stage::after {
 }
 
 /* ── 字幕模式 ─────────────────────────────────────────────────────────
- * 歌词以剧中字幕的样子出现：画面中下方、一次一句、带描边的浅色字，
- * 换句时淡出淡入。和右上角的角色台词分开摆，互不遮挡。
+ * 歌词以剧中字幕的样子出现：画面中下方、一次一句、主行 + 译文小字。
+ * 换句时旧句先淡出，新句从下方 12px 浮上来，两行一起走，节奏统一。
  */
 .cinema-caption {
   position: absolute;
@@ -2561,44 +2561,99 @@ body.is-wallpaper.is-stage-adjust .stage::after {
   translate: -50% 0;
   z-index: 62;
   width: min(74%, 880px);
-  padding: 0 8px;
+  padding: 0 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
   text-align: center;
+  pointer-events: none;
+}
+.cinema-caption[hidden] { display: none; }
+
+.cinema-caption__main,
+.cinema-caption__sub {
+  display: block;
+  max-width: 100%;
+  /* 多圈阴影当作描边：压在深浅不一的插画上都读得清。 */
+  text-shadow:
+    0 1px 2px rgba(24, 12, 14, .94),
+    0 2px 10px rgba(24, 12, 14, .80),
+    0 0 24px rgba(24, 12, 14, .55),
+    0 0 1px rgba(12, 6, 8, .92);
+}
+
+.cinema-caption__main {
   color: #fffdf6;
   font-family: var(--serif);
   font-size: calc(clamp(21px, 2.5vw, 34px) * var(--font-scale, 1));
-  line-height: 1.5;
+  line-height: 1.42;
   letter-spacing: .04em;
-  /* 多圈阴影当作描边：压在深浅不一的插画上都读得清。 */
-  text-shadow:
-    0 1px 2px rgba(24, 12, 14, .92),
-    0 2px 10px rgba(24, 12, 14, .78),
-    0 0 26px rgba(24, 12, 14, .5),
-    0 0 1px rgba(12, 6, 8, .9);
-  pointer-events: none;
-  opacity: 1;
-  transition: opacity .3s var(--echo-ease), translate .3s var(--echo-ease);
 }
-.cinema-caption[hidden] { display: none; }
-/* 换句：先淡出、换字、再淡入（由 JS 切 is-swapping）。 */
+
+.cinema-caption__sub {
+  color: rgba(255, 248, 234, .80);
+  font-family: var(--serif);
+  font-size: calc(clamp(11px, 1.05vw, 15px) * var(--font-scale, 1));
+  line-height: 1.55;
+  letter-spacing: .045em;
+  opacity: .9;
+}
+
+/* 首句/换句后的入场：从下方浮上来一点，透明度回到 1。 */
+.cinema-caption.is-entering .cinema-caption__main,
+.cinema-caption.is-entering .cinema-caption__sub {
+  animation: cinemaRise .5s cubic-bezier(.22, .7, .18, 1) both;
+}
+.cinema-caption.is-entering .cinema-caption__sub {
+  animation-delay: .06s;
+}
+
+/* 离场：整块淡出并轻微下沉，等换字完成再淡入。 */
 .cinema-caption.is-swapping {
   opacity: 0;
-  translate: -50% 6px;
+  translate: -50% 4px;
 }
-/* 有角色台词同时出现时，字幕往下让一点，避免两段文字挤在一起。 */
+.cinema-caption {
+  opacity: 1;
+  transition:
+    opacity .18s var(--echo-ease),
+    translate .18s var(--echo-ease);
+}
+
+@keyframes cinemaRise {
+  from {
+    opacity: 0;
+    translate: 0 12px;
+    filter: blur(1.5px);
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+    filter: blur(0);
+  }
+}
+
+/* 有角色台词同时出现时，字幕往下让一点。 */
 body.is-caption-busy .cinema-caption {
   bottom: 9%;
 }
 
-/* 字幕模式下不再显示右侧滚动歌词，两者只留一个。 */
+/* 字幕模式下不再显示右侧滚动歌词。 */
 body.is-lyrics-cinema .stage-lyrics { display: none; }
 
-/* 壁纸模式：字幕放在桌面下方居中，比普通模式更靠下一点。 */
+/* 壁纸模式：桌面下方居中，比普通模式更靠下。 */
 body.is-wallpaper .cinema-caption {
   position: fixed;
   bottom: 12%;
   width: min(72%, 900px);
   z-index: 90;
+}
+body.is-wallpaper .cinema-caption__main {
   font-size: calc(clamp(20px, 2.2vw, 30px) * var(--font-scale, 1));
+}
+body.is-wallpaper .cinema-caption__sub {
+  font-size: calc(clamp(11px, 1vw, 14px) * var(--font-scale, 1));
 }
 body.is-wallpaper.is-caption-busy .cinema-caption {
   bottom: 8%;
@@ -2607,4 +2662,14 @@ body.is-wallpaper.is-caption-busy .cinema-caption {
 @media (max-width: 720px) {
   .cinema-caption { bottom: 18%; width: 86%; }
   body.is-wallpaper .cinema-caption { bottom: 14%; width: 84%; }
+}
+
+/* 动效减弱时不做位移与模糊，只保留淡入淡出。 */
+@media (prefers-reduced-motion: reduce) {
+  .cinema-caption.is-entering .cinema-caption__main,
+  .cinema-caption.is-entering .cinema-caption__sub {
+    animation: none;
+  }
+  .cinema-caption { transition: opacity .12s linear; }
+  .cinema-caption.is-swapping { translate: -50% 0; }
 }

@@ -350,7 +350,7 @@ function updateActiveLyric(time) {
   // 字幕模式：把这一句送到画面中下方。
   if (lyricDisplayMode() === 'cinema') {
     const line = index >= 0 ? state.lines[index] : null;
-    renderCinemaCaption(line?.text || '');
+    renderCinemaCaption(line?.text || '', cinemaTranslationFor(line, index));
   }
 }
 
@@ -363,33 +363,99 @@ function lyricDisplayMode() {
   return Storage.read('lyricDisplay', 'side') === 'cinema' ? 'cinema' : 'side';
 }
 
+/**
+ * 这一行歌词的译文。
+ * 在线歌词（网易云/QQ）自带官方翻译（tlyric），直接用；
+ * 本地曲目没有译词，但同一首有 ja / en 两套词，用另一语种对齐同一个时间点，
+ * 至少能给一句可读的对照——没有就返回空，字幕只显示主行。
+ */
+function cinemaTranslationFor(line, index = -1) {
+  if (!line) return '';
+  const own = String(line.translation || '').trim();
+  if (own) return own;
+  const song = currentSong();
+  if (!song) return '';
+  const otherLang = state.language === 'en' ? 'ja' : 'en';
+  let others = [];
+  try {
+    others = lyricBook.lines(song.number, otherLang) || [];
+  } catch {
+    return '';
+  }
+  if (!others.length) return '';
+  const textOf = (candidate) => String(candidate?.text || '').trim();
+  const at = Number(line.time) || 0;
+  // 两套词的断行本来就不一样（这首 en 是 60 行、ja 只有 39 行），
+  // 所以不按"时间最近"找，而是取"唱到这里时正在唱的那一句"——
+  // 也就是时间 <= 当前行 的最后一行。语义上这才是这句的对照。
+  let pointer = -1;
+  for (let i = 0; i < others.length; i += 1) {
+    const t = Number(others[i].time) || 0;
+    if (t <= at + 0.2) pointer = i;
+    else break;
+  }
+  if (pointer < 0) return '';
+  const picked = textOf(others[pointer]);
+  if (!picked || picked === String(line.text || '').trim()) return '';
+  return picked;
+}
+
 function cinemaCaptionNode() {
   return $('#cinemaCaption');
 }
 
 /** 把当前歌词行写进字幕层（只在字幕模式下真正显示）。 */
-function renderCinemaCaption(text, { immediate = false } = {}) {
+function renderCinemaCaption(text, translation = '', { immediate = false } = {}) {
   const node = cinemaCaptionNode();
   if (!node) return;
   const cinema = lyricDisplayMode() === 'cinema';
   if (!cinema) {
     node.hidden = true;
-    node.textContent = '';
+    node.replaceChildren();
+    delete node.dataset.signature;
     return;
   }
-  const next = String(text || '').trim();
+  const main = String(text || '').trim();
+  const sub = String(translation || '').trim();
+  const signature = main + '\u0000' + sub;
   node.hidden = false;
-  if (node.textContent === next) return;
-  clearTimeout(node.__swapTimer);
-  if (immediate || !node.textContent) {
-    node.textContent = next;
+  if (node.dataset.signature === signature) return;
+
+  const paint = () => {
+    node.dataset.signature = signature;
+    node.replaceChildren();
+    const mainEl = document.createElement('span');
+    mainEl.className = 'cinema-caption__main';
+    mainEl.textContent = main;
+    node.append(mainEl);
+    if (sub) {
+      const subEl = document.createElement('span');
+      subEl.className = 'cinema-caption__sub';
+      subEl.textContent = sub;
+      node.append(subEl);
+    }
+  };
+
+  const enter = () => {
     node.classList.remove('is-swapping');
+    void node.offsetWidth;
+    node.classList.add('is-entering');
+    clearTimeout(node.__enterTimer);
+    node.__enterTimer = setTimeout(() => node.classList.remove('is-entering'), 520);
+  };
+
+  if (immediate || !node.dataset.signature) {
+    paint();
+    enter();
     return;
   }
+
+  // 旧句先淡出，再换字，新句从下方轻轻浮上来。
+  clearTimeout(node.__swapTimer);
   node.classList.add('is-swapping');
   node.__swapTimer = setTimeout(() => {
-    node.textContent = next;
-    node.classList.remove('is-swapping');
+    paint();
+    enter();
   }, CINEMA_SWAP_MS);
 }
 
@@ -411,7 +477,7 @@ function applyLyricDisplay() {
   // 切到字幕模式时立刻补上当前这句，不用等下一次时间更新。
   const index = state.activeLyric;
   const line = index >= 0 ? state.lines[index] : null;
-  renderCinemaCaption(line?.text || '', { immediate: true });
+  renderCinemaCaption(line?.text || '', cinemaTranslationFor(line, index), { immediate: true });
 }
 
 function renderLyricsIntoPanel({ scrollTop = false } = {}) {

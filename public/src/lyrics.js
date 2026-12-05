@@ -86,7 +86,11 @@ export class LyricBook {
     let lines;
     if (Array.isArray(override?.lines)) {
       lines = override.lines
-        .map((line) => ({ time: Number(line.time) || 0, text: String(line.text || '') }))
+        .map((line) => ({
+          time: Number(line.time) || 0,
+          text: String(line.text || ''),
+          translation: String(line.translation || ''),
+        }))
         .filter((line) => line.text.trim())
         .sort((a, b) => a.time - b.time)
         .map((line, index) => ({ ...line, custom: true, uid: `c-${index}` }));
