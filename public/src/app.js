@@ -4053,8 +4053,10 @@ function bindStageWheel() {
   });
   stage.addEventListener('pointerdown', (event) => {
     if (event.button !== 2 || !available(event.target)) return;
-    // 壁纸模式用右上角那条面板，右键轮盘在桌面上太容易误触。
-    if (document.body.classList.contains('is-wallpaper')) return;
+    // 壁纸模式下也要能开轮盘，但只认"点在她身上"：
+    // 桌面是一片开放的画布，右上角还有一排面板，如果整片都吃右键，
+    // 用户在桌面空白处想开系统右键菜单都会被拦下来。
+    if (document.body.classList.contains('is-wallpaper') && !tapHitsActor(event)) return;
     event.preventDefault();
     origin = { x: event.clientX, y: event.clientY };
     open(origin.x, origin.y);
@@ -4062,7 +4064,14 @@ function bindStageWheel() {
   menu.addEventListener('contextmenu', (event) => event.preventDefault());
   stage.addEventListener('contextmenu', (event) => {
     lastContextMenuAt = performance.now();
-    if (!menu.hidden || available(event.target)) event.preventDefault();
+    if (menu.hidden) {
+      // 壁纸模式：只有点在她身上才接管右键，桌面空白处放给系统。
+      const wallpaper = document.body.classList.contains('is-wallpaper');
+      if (wallpaper && !tapHitsActor(event)) return;
+      if (available(event.target)) event.preventDefault();
+      return;
+    }
+    event.preventDefault();
   });
   window.addEventListener('contextmenu', () => { lastContextMenuAt = performance.now(); }, true);
   window.addEventListener('pointermove', (event) => {
