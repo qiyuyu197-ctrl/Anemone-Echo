@@ -359,6 +359,9 @@ function updateActiveLyric(time) {
  * 换句时先淡出再换字，避免长句突然跳成短句时的突兀。 */
 const CINEMA_SWAP_MS = 160;
 
+// 本地曲目自动拉到的中文译词（按 毫秒 → 文本 存），换歌时清空。
+let pendingCinemaTranslation = null;
+
 function lyricDisplayMode() {
   return Storage.read('lyricDisplay', 'side') === 'cinema' ? 'cinema' : 'side';
 }
@@ -369,10 +372,110 @@ function lyricDisplayMode() {
  * 本地曲目没有译词，但同一首有 ja / en 两套词，用另一语种对齐同一个时间点，
  * 至少能给一句可读的对照——没有就返回空，字幕只显示主行。
  */
+/* ---- 本地曲目的中文译词 ---------------------------------------------
+ * MEMENTO MORI 的曲子自带 ja / en 两套词，没有中文。
+ * 字幕模式的译文优先走这条线：按歌名去网易云搜同曲，取官方中文翻译(tlyric)，
+ * 按时间戳对到本地歌词行上并缓存，换歌或重复播放都不再请求。
+ * 匹配不上就静默放弃，退回 ja/en 对照。
+ */
+const CINEMA_TRANS_CACHE = 'cinemaTrans';
+
+function cinemaTransCacheKey(song) {
+  return song ? 'c' + song.number : '';
+}
+
+function readCinemaTransCache(song) {
+  if (!song) return null;
+  try {
+    const all = Storage.read(CINEMA_TRANS_CACHE, {}) || {};
+    const entry = all[cinemaTransCacheKey(song)];
+    return entry && entry.map ? entry.map : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeCinemaTransCache(song, map) {
+  if (!song || !map) return;
+  try {
+    const all = Storage.read(CINEMA_TRANS_CACHE, {}) || {};
+    all[cinemaTransCacheKey(song)] = { map, at: Date.now() };
+    Storage.write(CINEMA_TRANS_CACHE, all);
+  } catch { /* 存不下就只在本轮用 */ }
+}
+
+/** 歌名匹配：本地 ja/en 标题与在线标题互相包含（忽略大小写和空白）。 */
+function titleMatches(localTitles, remoteTitle) {
+  const norm = (s) => String(s || '').toLowerCase().replace(/\s+/g, '').trim();
+  const remote = norm(remoteTitle);
+  if (!remote) return false;
+  return localTitles.some((title) => {
+    const local = norm(title);
+    if (!local) return false;
+    return local === remote || local.includes(remote) || remote.includes(local);
+  });
+}
+
+/** 把 tlyric 按到本地歌词行上：取"唱到这里时正在唱的那一句"的中文。 */
+function buildCinemaTransMap(lines, tlyricLines) {
+  if (!tlyricLines || !tlyricLines.length) return null;
+  const map = {};
+  for (const line of lines) {
+    const at = Number(line.time) || 0;
+    let picked = null;
+    for (const t of tlyricLines) {
+      if ((Number(t.time) || 0) <= at + 0.25) picked = t;
+      else break;
+    }
+    if (!picked) continue;
+    const text = String(picked.text || '').trim();
+    if (text) map[Math.round(at * 1000)] = text;
+  }
+  return Object.keys(map).length ? map : null;
+}
+
+async function loadCinemaTranslation(song) {
+  if (!song || !Netease || !Netease.search) return;
+  const cached = readCinemaTransCache(song);
+  if (cached) {
+    pendingCinemaTranslation = cached;
+    return;
+  }
+  const titles = [song.title && song.title.ja, song.title && song.title.en, song.name].filter(Boolean);
+  const artist = (song.artist && (song.artist.ja || song.artist.en)) || '';
+  const query = ((titles[0] || '') + ' ' + artist).trim();
+  if (!query) return;
+  try {
+    const found = await Netease.search(query, { limit: 10 });
+    const results = (found && found.result && found.result.songs) || (found && found.songs) || [];
+    const hit = results.find((item) => titleMatches(titles, item.name || item.title));
+    if (!hit || !hit.id) return;
+    const lyric = await Netease.lyric(hit.id);
+    const raw = (lyric && lyric.tlyric) || '';
+    if (!raw) return;
+    const rows = parseLrc(raw);
+    if (!rows.length) return;
+    const map = buildCinemaTransMap(state.lines, rows);
+    if (!map) return;
+    pendingCinemaTranslation = map;
+    writeCinemaTransCache(song, map);
+    if (lyricDisplayMode() === 'cinema' && state.activeLyric >= 0) {
+      const line = state.lines[state.activeLyric];
+      renderCinemaCaption(line ? line.text : '', cinemaTranslationFor(line, state.activeLyric));
+    }
+  } catch { /* 没网 / 没匹配上都静默放弃 */ }
+}
+
 function cinemaTranslationFor(line, index = -1) {
   if (!line) return '';
   const own = String(line.translation || '').trim();
   if (own) return own;
+  // 本地曲目自动拉到的中文译词优先——这才是"翻译"。
+  if (pendingCinemaTranslation) {
+    const key = Math.round((Number(line.time) || 0) * 1000);
+    const zh = pendingCinemaTranslation[key];
+    if (zh) return zh;
+  }
   const song = currentSong();
   if (!song) return '';
   const otherLang = state.language === 'en' ? 'ja' : 'en';
@@ -486,6 +589,14 @@ function renderLyricsIntoPanel({ scrollTop = false } = {}) {
   if (!list) return;
   state.lines = song ? lyricBook.lines(song.number, state.language) : [];
   state.activeLyric = -1;
+  // 换歌先把字幕清掉：新歌还没对上时间点，不能留着上一首的那句。
+  const captionNode = document.querySelector('#cinemaCaption');
+  if (captionNode) {
+    captionNode.replaceChildren();
+    delete captionNode.dataset.signature;
+  }
+  // 有缓存就同步套上，切歌瞬间译文也在（没缓存则等 loadCinemaTranslation）。
+  pendingCinemaTranslation = song ? readCinemaTransCache(song) : null;
   renderLyrics(list, state.lines, -1, (time) => {
     audio.seek(time);
     if (audio.song.paused) audio.playSong().catch(() => {});
@@ -1318,6 +1429,8 @@ function playSongEntry(song, { autoplay = true, queue, playlistId = '' } = {}) {
   const previousPlaying = audio?.songPlaying;
   applySong(song, { autoplay: autoplay || previousPlaying, force: true });
   state.route = 'songs' === state.route ? 'songs' : state.route;
+  // 本地曲目：后台把中文译词准备好（有缓存则立即生效）。
+  if (song) void loadCinemaTranslation(song);
   updateActiveSongCard();
   if (state.route === 'songs') renderPlaylistHead(currentPlaylist());
 }
@@ -1385,7 +1498,8 @@ function updateOnlinePlayerUi(track, sourceName) {
 
 function mergeOnlineLyric(lrc, tlyric) {
   // 网易云写「作词：」，QQ 音乐写「词：」，两种都要挡掉。
-  const credit = /^(作词|作曲|编曲|制作人|作詞|編曲|混音|母带|录音|和声|吉他|贝斯|鼓|弦乐|监制|出品|发行人|Lyrics|Composer|Arranger|Producer|Mixing|Mastering|词|曲|编)\s*[:：]/i;
+  // 「歌: 某某」这种是曲目元信息（常见于翻唱/字幕组歌词），不是歌词本身。
+  const credit = /^(歌|歌手|演唱|翻唱|原唱|作词|作曲|编曲|制作人|作詞|編曲|混音|母带|录音|和声|吉他|贝斯|鼓|弦乐|监制|出品|发行人|Lyrics|Singer|Vocals|Composer|Arranger|Producer|Mixing|Mastering|词|曲|编)\s*[:：]/i;
   const lines = parseLrc(lrc).filter((line) => !credit.test(line.text));
   const translations = new Map();
   for (const line of parseLrc(tlyric)) translations.set(Math.round(line.time * 1000), line.text);

@@ -2083,6 +2083,8 @@ body.is-wallpaper .stage__tools * {
 body.is-wallpaper .main { cursor: default; }
 body.is-wallpaper .stage-lyrics { pointer-events: none; }
 body.is-wallpaper.is-wallpaper-lyrics-off .stage-lyrics { opacity: 0; }
+/* 隐藏歌词时字幕模式也要一起收起来——右上角面板的「歌词」按钮是同一个开关。 */
+body.is-wallpaper.is-wallpaper-lyrics-off .cinema-caption { display: none !important; }
 
 /* 台词挪到右上，贴着工具面板下方；右对齐、限宽，像桌面角落的一张便签。 */
 body.is-wallpaper #theatreCaption {
