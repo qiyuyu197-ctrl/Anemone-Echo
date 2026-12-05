@@ -2549,3 +2549,62 @@ body.is-wallpaper.is-stage-adjust .stage::after {
   color: #f8dbaa;
   background: rgba(255, 244, 226, .16);
 }
+
+/* ── 字幕模式 ─────────────────────────────────────────────────────────
+ * 歌词以剧中字幕的样子出现：画面中下方、一次一句、带描边的浅色字，
+ * 换句时淡出淡入。和右上角的角色台词分开摆，互不遮挡。
+ */
+.cinema-caption {
+  position: absolute;
+  left: 50%;
+  bottom: 15%;
+  translate: -50% 0;
+  z-index: 62;
+  width: min(74%, 880px);
+  padding: 0 8px;
+  text-align: center;
+  color: #fffdf6;
+  font-family: var(--serif);
+  font-size: calc(clamp(21px, 2.5vw, 34px) * var(--font-scale, 1));
+  line-height: 1.5;
+  letter-spacing: .04em;
+  /* 多圈阴影当作描边：压在深浅不一的插画上都读得清。 */
+  text-shadow:
+    0 1px 2px rgba(24, 12, 14, .92),
+    0 2px 10px rgba(24, 12, 14, .78),
+    0 0 26px rgba(24, 12, 14, .5),
+    0 0 1px rgba(12, 6, 8, .9);
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity .3s var(--echo-ease), translate .3s var(--echo-ease);
+}
+.cinema-caption[hidden] { display: none; }
+/* 换句：先淡出、换字、再淡入（由 JS 切 is-swapping）。 */
+.cinema-caption.is-swapping {
+  opacity: 0;
+  translate: -50% 6px;
+}
+/* 有角色台词同时出现时，字幕往下让一点，避免两段文字挤在一起。 */
+body.is-caption-busy .cinema-caption {
+  bottom: 9%;
+}
+
+/* 字幕模式下不再显示右侧滚动歌词，两者只留一个。 */
+body.is-lyrics-cinema .stage-lyrics { display: none; }
+
+/* 壁纸模式：字幕放在桌面下方居中，比普通模式更靠下一点。 */
+body.is-wallpaper .cinema-caption {
+  position: fixed;
+  bottom: 12%;
+  width: min(72%, 900px);
+  z-index: 90;
+  font-size: calc(clamp(20px, 2.2vw, 30px) * var(--font-scale, 1));
+}
+body.is-wallpaper.is-caption-busy .cinema-caption {
+  bottom: 8%;
+}
+
+@media (max-width: 720px) {
+  .cinema-caption { bottom: 18%; width: 86%; }
+  body.is-wallpaper .cinema-caption { bottom: 14%; width: 84%; }
+}

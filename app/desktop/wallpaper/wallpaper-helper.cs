@@ -467,14 +467,43 @@ internal static class AnemoneWallpaperHelper
         if (pid == (uint)Process.GetCurrentProcess().Id) return true;
         // 只认 attach 的那个壁纸窗口本身（及其子窗口），其它宿主窗口一律不转发。
         if (_window != IntPtr.Zero && IsWindowOrChildOf(target, _window)) return true;
-        var shell = GetShellWindow();
-        if (shell == IntPtr.Zero) return false;
-        uint shellPid;
-        GetWindowThreadProcessId(shell, out shellPid);
-        if (pid == shellPid) return true;
+        // 关键：必须是桌面表面本身，而不是"explorer 的任意窗口"。
+        // 资源管理器文件夹窗口、任务栏都属于 explorer，但它们盖在桌面上，
+        // 点它们属于那个窗口，不该点亮桌面上的人物。
+        if (IsDesktopSurface(target)) return true;
         if (Environment.GetEnvironmentVariable("ANEMONE_WALLPAPER_TRACE") == "1")
         {
             Console.Error.WriteLine("drop pt=" + point.X + "," + point.Y + " pid=" + pid + " class=" + ClassOf(target));
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 这个窗口是不是"桌面表面"？
+    ///
+    /// 不能用「进程是 explorer」判断：资源管理器文件夹窗口、任务栏、开始菜单都属于 explorer。
+    /// 也不能按类名匹配 SHELLDLL_DefView —— 实测资源管理器窗口内部的父链里也有这个类：
+    ///   DirectUIHWND → SHELLDLL_DefView → CtrlNotifySink → … → CabinetWClass
+    /// 按类名匹配会把"点文件夹窗口"误判成"点桌面"。
+    ///
+    /// 唯一可靠的判据：沿父链向上，能不能走到 Progman。
+    /// 桌面图标层（SysListView32 / DirectUIHWND）挂在 Progman → SHELLDLL_DefView 下；
+    /// 资源管理器窗口是顶层窗口（父为 0），永远走不到 Progman。
+    /// </summary>
+    private static bool IsDesktopSurface(IntPtr h)
+    {
+        if (h == IntPtr.Zero) return false;
+        // 我们 attach 的宿主容器本身（Progman 或壁纸层 WorkerW）也算桌面表面。
+        if (_target != IntPtr.Zero && h == _target) return true;
+        var progman = FindWindow("Progman", null);
+        if (progman == IntPtr.Zero) return false;
+        var current = h;
+        var guard = 0;
+        while (current != IntPtr.Zero && guard < 32)
+        {
+            if (current == progman) return true;
+            current = GetParent(current);
+            guard += 1;
         }
         return false;
     }

@@ -166,6 +166,7 @@
             </div>
           </aside>
 
+          <div class="cinema-caption" id="cinemaCaption" aria-live="polite" hidden></div>
           <div class="stage__bottom-fade" aria-hidden="true"></div>
         </div>
 
@@ -600,6 +601,10 @@
       <div class="setting-row" id="settingAutoStartWallpaperRow">
         <div><strong>开机自启动桌面壁纸</strong><p>开机后自动启动并直接进入桌面壁纸模式，不弹普通窗口。仅桌面版；默认关闭。</p></div>
         <label class="switch"><input type="checkbox" id="settingAutoStartWallpaper"><span></span></label>
+      </div>
+      <div class="setting-row" id="settingLyricDisplayRow">
+        <div><strong>字幕模式</strong><p>歌词改成剧中字幕的样子，显示在画面中下方，一次一句；关掉则用右侧的滚动歌词。</p></div>
+        <div class="segmented segmented--small" id="settingLyricDisplay"><button type="button" data-value="side" class="is-active">滚动歌词</button><button type="button" data-value="cinema">字幕模式</button></div>
       </div>
       <div class="setting-row" id="settingWallpaperLyricsRow">
         <div><strong>壁纸模式隐藏歌词</strong><p>桌面上只留人物与台词；需要看歌词时点右上角面板里的「歌词」。</p></div>

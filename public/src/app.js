@@ -347,6 +347,71 @@ function updateActiveLyric(time) {
   state.activeLyric = index;
   const list = $('#lyricsList');
   if (list) highlightLyric(list, index);
+  // 字幕模式：把这一句送到画面中下方。
+  if (lyricDisplayMode() === 'cinema') {
+    const line = index >= 0 ? state.lines[index] : null;
+    renderCinemaCaption(line?.text || '');
+  }
+}
+
+/* ---- 字幕模式 ------------------------------------------------------------
+ * 和右侧滚动歌词是同一份数据，只是换一种呈现：画面中下方、一次一句。
+ * 换句时先淡出再换字，避免长句突然跳成短句时的突兀。 */
+const CINEMA_SWAP_MS = 160;
+
+function lyricDisplayMode() {
+  return Storage.read('lyricDisplay', 'side') === 'cinema' ? 'cinema' : 'side';
+}
+
+function cinemaCaptionNode() {
+  return $('#cinemaCaption');
+}
+
+/** 把当前歌词行写进字幕层（只在字幕模式下真正显示）。 */
+function renderCinemaCaption(text, { immediate = false } = {}) {
+  const node = cinemaCaptionNode();
+  if (!node) return;
+  const cinema = lyricDisplayMode() === 'cinema';
+  if (!cinema) {
+    node.hidden = true;
+    node.textContent = '';
+    return;
+  }
+  const next = String(text || '').trim();
+  node.hidden = false;
+  if (node.textContent === next) return;
+  clearTimeout(node.__swapTimer);
+  if (immediate || !node.textContent) {
+    node.textContent = next;
+    node.classList.remove('is-swapping');
+    return;
+  }
+  node.classList.add('is-swapping');
+  node.__swapTimer = setTimeout(() => {
+    node.textContent = next;
+    node.classList.remove('is-swapping');
+  }, CINEMA_SWAP_MS);
+}
+
+/** 应用显示方式：切换 body 上的类，并同步设置面板。 */
+function applyLyricDisplay() {
+  const cinema = lyricDisplayMode() === 'cinema';
+  document.body.classList.toggle('is-lyrics-cinema', cinema);
+  const group = $('#settingLyricDisplay');
+  if (group) {
+    group.querySelectorAll('button').forEach((button) => {
+      button.classList.toggle('is-active', button.dataset.value === (cinema ? 'cinema' : 'side'));
+    });
+  }
+  if (!cinema) {
+    const node = cinemaCaptionNode();
+    if (node) { node.hidden = true; node.textContent = ''; }
+    return;
+  }
+  // 切到字幕模式时立刻补上当前这句，不用等下一次时间更新。
+  const index = state.activeLyric;
+  const line = index >= 0 ? state.lines[index] : null;
+  renderCinemaCaption(line?.text || '', { immediate: true });
 }
 
 function renderLyricsIntoPanel({ scrollTop = false } = {}) {
@@ -622,13 +687,31 @@ const stageAnchorCache = { x: -1, y: -1, h: -1 };
 
 /* ---- 舞台拖动：放大之后还能把画面挪到想让她待的位置 ---- */
 const STAGE_PAN = { x: 0.25, y: 0.3 };
-function stagePanValue() {
-  const stored = Storage.read('stagePan', null);
+/**
+ * 读某个角色的站位。
+ * 每个人物各记一份（她在画面里的位置本来就跟构图有关），没单独调过的
+ * 角色回退到共享的 stagePan，再不行就是居中。
+ */
+function stagePanKey(characterId) {
+  const id = characterId || state.characterId || '';
+  return id ? `stagePan:${id}` : 'stagePan';
+}
+
+function stagePanValue(characterId) {
+  const own = Storage.read(stagePanKey(characterId), null);
+  const stored = (own && typeof own === 'object') ? own : Storage.read('stagePan', null);
   if (!stored || typeof stored !== 'object') return { x: 0, y: 0 };
   return {
     x: clamp(Number(stored.x) || 0, -STAGE_PAN.x, STAGE_PAN.x),
     y: clamp(Number(stored.y) || 0, -STAGE_PAN.y, STAGE_PAN.y),
   };
+}
+
+/** 把当前站位写给"这个角色"，同时更新共享值作为新角色的默认。 */
+function saveStagePan(pan, characterId) {
+  const id = characterId || state.characterId || '';
+  if (id) Storage.write(stagePanKey(id), pan);
+  Storage.write('stagePan', pan);
 }
 
 function applyStagePan() {
@@ -668,7 +751,7 @@ function finishStageAdjust(save = true) {
   stageAdjustTimer = 0;
   if (save) {
     const pan = stagePanValueFromActor();
-    Storage.write('stagePan', pan);
+    saveStagePan(pan);
     toast('位置已固定。', 2200);
   } else {
     applyStagePan();
@@ -757,7 +840,7 @@ function bindStagePan() {
     if (blocked(event.target)) return;
     // 壁纸模式锁定站位，双击不回中也不弹提示。
     if (document.body.classList.contains('is-wallpaper')) return;
-    Storage.write('stagePan', { x: 0, y: 0 });
+    saveStagePan({ x: 0, y: 0 });
     stageActor?.setFocus({ ...(stageActor.focus || {}), x: 0, y: 0 });
     toast('画面已回到中央。', 1600);
   });
@@ -3641,6 +3724,14 @@ function bindWallpaperControls() {
   $('#playlistDrawer')?.addEventListener('click', (event) => {
     // 点空白处收起（列表内部已处理）
     if (event.target === event.currentTarget) closePlaylistDrawer();
+  });
+  $('#settingLyricDisplay')?.addEventListener('click', (event) => {
+    const button = event.target.closest('button[data-value]');
+    if (!button) return;
+    const value = button.dataset.value === 'cinema' ? 'cinema' : 'side';
+    Storage.write('lyricDisplay', value);
+    applyLyricDisplay();
+    toast(value === 'cinema' ? '歌词改成剧中字幕：画面中下方，一次一句。' : '歌词回到右侧滚动显示。', 2600);
   });
   $('#settingAutoStartWallpaper')?.addEventListener('change', (event) => {
     void setAutoStartWallpaper(event.target.checked);
