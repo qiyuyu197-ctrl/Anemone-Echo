@@ -381,6 +381,8 @@ function lyricDisplayMode() {
 const CINEMA_TRANS_CACHE = 'cinemaTrans';
 
 function cinemaTransCacheKey(song) {
+  // 缓存里同时存 ja / en 两套时间轴（同一个 tlyric 对两种语言各对齐一次），
+  // 所以键上不用带语言，只要这首的编号。
   return song ? 'c' + song.number : '';
 }
 
@@ -455,10 +457,22 @@ async function loadCinemaTranslation(song) {
     if (!raw) return;
     const rows = parseLrc(raw);
     if (!rows.length) return;
-    const map = buildCinemaTransMap(state.lines, rows);
-    if (!map) return;
-    pendingCinemaTranslation = map;
-    writeCinemaTransCache(song, map);
+    // 一次请求，对 ja 与 en 两套歌词各对齐一次：用户切语言也能用到中文。
+    const packs = {};
+    for (const lang of ['ja', 'en']) {
+      let lines = null;
+      try {
+        lines = lang === state.language ? state.lines : lyricBook.lines(song.number, lang);
+      } catch {
+        lines = null;
+      }
+      if (!lines || !lines.length) continue;
+      const map = buildCinemaTransMap(lines, rows);
+      if (map) packs[lang] = map;
+    }
+    if (!Object.keys(packs).length) return;
+    pendingCinemaTranslation = packs;
+    writeCinemaTransCache(song, packs);
     if (lyricDisplayMode() === 'cinema' && state.activeLyric >= 0) {
       const line = state.lines[state.activeLyric];
       renderCinemaCaption(line ? line.text : '', cinemaTranslationFor(line, state.activeLyric));
@@ -473,7 +487,10 @@ function cinemaTranslationFor(line, index = -1) {
   // 本地曲目自动拉到的中文译词优先——这才是"翻译"。
   if (pendingCinemaTranslation) {
     const key = Math.round((Number(line.time) || 0) * 1000);
-    const zh = pendingCinemaTranslation[key];
+    const packs = pendingCinemaTranslation;
+    // 新缓存是 { ja: {...}, en: {...} }，旧缓存是单张表，两种都认。
+    const table = packs[state.language] || (packs.ja || packs.en ? null : packs);
+    const zh = table ? table[key] : null;
     if (zh) return zh;
   }
   const song = currentSong();
