@@ -12,10 +12,10 @@ import path from 'node:path';
 const token = process.env.GH_TOKEN || '';
 const owner = process.env.GH_OWNER || 'qiyuyu197-ctrl';
 const repo = process.env.GH_REPO || 'Anemone-Echo';
-const tag = process.env.GH_TAG || 'v2.7.2';
+const tag = process.env.GH_TAG || 'v2.8.1';
 const name = process.env.GH_NAME || `Anemone Echo ${tag.replace(/^v/, '')} · 银莲花回响`;
-const oldTags = (process.env.GH_OLD_TAGS || 'v2.5.4').split(',').map((s) => s.trim()).filter(Boolean);
-const dir = process.env.GH_DIR || path.join('dist', 'Anemone Echo 2.7.2 安装包');
+const oldTags = (process.env.GH_OLD_TAGS || 'v2.5.2,v2.5.4,v2.7.2,v2.7.5,v2.7.6,v2.7.7').split(',').map((s) => s.trim()).filter(Boolean);
+const dir = process.env.GH_DIR || path.join('dist', 'Anemone Echo 2.8.1 安装包');
 const API = 'https://api.github.com';
 
 if (!token) {
