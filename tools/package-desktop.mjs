@@ -80,7 +80,7 @@ async function build() {
       copyTree(path.join(root, 'app', 'netease'), path.join(resources, 'app', 'netease')),
       copyTree(path.join(root, 'app', 'qq'), path.join(resources, 'app', 'qq')),
       copyTree(path.join(root, 'app', 'import'), path.join(resources, 'app', 'import')),
-      copyTree(path.join(root, 'app', 'desktop', 'wallpaper'), path.join(desktop, 'wallpaper')),
+      copyTree(path.join(root, 'app', 'desktop'), desktop, ['/XD', 'node_modules']),
       // QQ 音乐本地 API 与它的依赖树：整个根 node_modules 只有这一个包和它的传递依赖。
       ...(existsSync(path.join(root, 'node_modules'))
         ? [copyTree(path.join(root, 'node_modules'), path.join(resources, 'node_modules'), ['/XD', '.bin', '.cache'])]
@@ -88,8 +88,6 @@ async function build() {
       copyFile(path.join(root, 'app', 'library.mjs'), path.join(resources, 'app', 'library.mjs')),
       copyFile(path.join(root, 'app', 'game-sync.mjs'), path.join(resources, 'app', 'game-sync.mjs')),
       copyFile(path.join(root, 'app', 'persona-store.mjs'), path.join(resources, 'app', 'persona-store.mjs')),
-      ...['main.cjs', 'migrate.cjs', 'preload.cjs', 'wallpaper.cjs', 'dock.cjs', 'icon.ico'].map((file) =>
-        copyFile(path.join(root, 'app', 'desktop', file), path.join(desktop, file))),
       writeFile(path.join(resources, 'package.json'), JSON.stringify({
         name: 'anemone-echo', productName, version, private: true, type: 'module', main: 'app/desktop/main.cjs',
       }, null, 2) + '\n'),
