@@ -77,6 +77,10 @@
 - **怎么挂上去的**：`app/desktop/wallpaper/wallpaper-helper.cs` 是个几十行的 C# helper（首次开启时用系统自带的 `csc.exe` 编译到 `%APPDATA%\Anemone Echo\data\tools\wallpaper\`，不额外下载东西）。它先给 `Progman` 发 `0x052C` 让 explorer 建出放壁纸的 `WorkerW`，再把主窗口 `SetParent` 进去：Win10 / 早期 Win11 挂到不含 `SHELLDLL_DefView` 的那个 `WorkerW`（classic），Win11 24H2+ 直接挂到 `Progman` 并**把窗口插到图标视图下面**（raised）——这台机器实测就是后者，`probe` 能看到 z 序是 `SHELLDLL_DefView → 我们的窗口 → WorkerW`，所以角色在图标之下，不挡桌面。
 - **交互没有丢**：窗口在图标层下面，真实光标的位置被图标层接走，Chromium 的 hover 会被反复重置。所以 helper 用低级鼠标钩子（`WH_MOUSE_LL`）把**物理像素**坐标读出来，主进程用 `screen.screenToDipPoint` 换算成 DIP 后 `webContents.sendInputEvent` 注入渲染进程——点她照样说话、拖画面照样平移、滚轮照样缩放。实测：鼠标移动 7 次全部转发、点击 3 次命中角色并浮出台词。不想交互时可以关掉「壁纸模式保留交互」，它就变成纯展示。
 - **铺满与看门狗**：attach 后按父窗口客户区铺满；helper 每 5 秒发心跳，主进程 15 秒收不到就重挂；explorer 重启或窗口被抢走时 helper 自己重新 `SetParent`（`--zguard`）；连续 3 次失败自动关掉壁纸模式，不会卡在一个回不去的状态。
+- **真的铺满：三处缝都补掉**（2026-12 修）：
+  - **窗口客户区**：`ResizeToParent`（`wallpaper-helper.cs`）原来直接按父客户区 `SetWindowPos`，可窗口身上还挂着非客户区（Electron / DWM 那圈看不见的边框），客户区就小一圈——1920×1080 的桌面上左右各露 7px、底下露 7px，屏幕四边一条深色缝。现在先放一次、量出非客户区厚度（`GetWindowRect - GetClientRect` + `ClientToScreen`），再把窗口往外撑并往左上挪，客户区实测 1920×1080 压满，边缘像素不再有底色。
+  - **场景画布**：「舞台缩放」是给窗口里看角色用的，缩到 86% 时模型那张 8000 单位画布只有 1673px，1920 的桌面上两侧各空 117px。`Live2DStage#setCoverViewport` + `fit()` 在 `is-wallpaper-fullbleed` 下补一个最小倍数，让画布至少盖满视口——用户的缩放偏好保留，只是不留缝。
+  - **撕纸边**：模型里烤的 MyPage 场景是撕纸边水彩，画布四边本来就透明，只靠模糊底色接边会留下灰白雾带。`.world__art` 的 bleed 改成 `scale(2)` + `blur(160px)`（放大后只剩大团色块，不再出现同一张画在两边重影），再给 `.stage__live2d::after` 压一层水彩纸色径向渐晕，把毛边溶进底色，接缝彻底看不见。
 - **界面自动收起来**：进入壁纸模式后顶栏、底部导航、播放器、工具都淡出，右下角那条也去掉了。
 - **右上角面板是一个独立置顶小窗**（`app/desktop/dock.cjs` + `public/dock.html`）：原来把面板画在壁纸窗口里，它就在桌面图标层下面——桌上有图标、或有浏览器/资源管理器盖住右上角时，那块区域收到的点击属于上层窗口，面板根本点不到。现在改成 268×300 的透明置顶窗，平时 `setIgnoreMouseEvents(true, { forward: true })` 完全穿透（下面任何窗口照常点），鼠标碰到屏幕最右上角 44×44 的热区才捕获鼠标并把面板浮出来。
 - **不会一碰就跑**：面板与热区合并成一个命中区域，鼠标从热区滑到面板上不会触发收起；离开后由主进程的光标看门狗（120ms 轮询）开始 900ms 倒计时，到点恢复穿透并收起。之前用 CSS `:hover` 一离开就收，等于点不到里面的按钮。
@@ -89,7 +93,16 @@
 - **歌词可以藏起来**：壁纸模式默认不显示歌词（`body.is-wallpaper-lyrics-off`，同时 `pointer-events: none`，避免误点跳转）。右上角面板里的「歌词」随手开关，设置里也有「壁纸模式隐藏歌词」一行，偏好存 `anemone.wallpaperHideLyrics`。
 - **退出与恢复**：点「退出壁纸」立刻回到普通窗口；壁纸模式记在 `wallpaper-state.json`，下次启动会自动挂回去（页面按壁纸外观渲染，不会先闪一下完整界面）。壁纸模式下再点桌面快捷方式，会先把窗口从壁纸层摘出来再显示。
 - 浏览器预览里没有这两行设置（没有桌面壁纸层），网页版一切照旧。
-- **界面字号（设置 → 外观 → 「界面字号」85% — 150%）**：调的是**所有页面的文字**，不只是桌宠气泡。样式表里每个 `font-size` 都写成 `calc(<n>px * var(--font-scale, 1))`（`clamp()` 形式的标题也一样），字号 token `--echo-label / --echo-lead` 同步缩放，回忆剧场字幕的 `--mt-size` 走 `--mt-unit` 也乘了同一个变量，所以舞台、歌曲、歌单、回忆、档案、核对页、抽屉、设置页与桌宠窗口一起变。偏好写进 `localStorage` 的 `anemone.fontScale`，两个窗口靠 `storage` 事件互通；`tools/check.mjs` 里有一条断言保证没有漏网的固定 px 字号。
+- **界面缩放（设置 → 「界面缩放」/「缩放比例」）**：调的是**整个界面**——布局、按钮、间距、字号、Live2D 画布一起变，等于按显示器重新排版一次。默认「跟随显示器」：主进程拿当前屏幕的物理分辨率跟 1920×1080 设计基准折算（5% 一档，下限 100%，上限 250%），1080p 笔记本保持 100%，2560×1440 得 135%，3840×2160 得 200%，换屏幕 / 改系统缩放会自动重算；点「手动」再用 60% — 250% 的滑块自己定。桌面版走 Chromium 的页面缩放（`webContents.setZoomFactor`），`devicePixelRatio` 跟着乘上去，所以放大后是重新栅格化的，字和模型都不糊；桌宠窗口、壁纸右上角面板、独立设置窗、播放条与歌单窗都是固定尺寸窗，外框会按同一倍率放大（超过工作区则按工作区封顶）。偏好存 `localStorage` 的 `anemone.uiScaleMode / anemone.uiScale`，同时落一份 `userData/ui-scale.json`，窗口创建时就已经是目标倍率（`webPreferences.zoomFactor`），不会先按 100% 画一帧。壁纸模式的鼠标转发也跟着倍率换算，放大后点她依然是准的。浏览器预览没有这层能力，那一行会提示用浏览器自己的 Ctrl + 滚轮。
+- **设置面板是一份共享 DOM（`public/src/settings-panel.js`）**：主窗口的「回声设置」嵌它，壁纸模式的独立设置窗（`settings.html`）也嵌同一份，分「通用 / 播放 / 壁纸 / 桌宠 / 全局」五页。任一处改动写 `localStorage`，其余窗口靠 `storage` 事件即时跟上，不再有三套各自维护的设置界面。
+- **壁纸模式状态机**：所有入口（托盘、主窗口设置、右上角面板、快捷键）只表达"意图"，由主进程一条队列串行执行 `off → attaching → on → detaching → off`，退出必须等 helper 回 `detached` 再恢复窗口；过渡期托盘勾选禁用、面板只在 `on / attaching / detaching` 存在。helper 崩了或 explorer 重启会自动重挂，连续失败降级成 `degraded` 而不是卡死。
+- **壁纸模式的三个独立窗口**：右上角面板（dock，按视图 300×386 / 380×660 / 440×660 三档尺寸）、底部播放条（`player-window`，1020×112 居中贴底）、歌单窗口（`playlist-window`，720×540 4:3 可拖动）。三者都是置顶无边框窗，通过主进程 relay 跟主窗口交换状态，壁纸关掉时一起销毁。
+- **鼠标转发只认桌面表面**：helper 先按根窗口类名排掉任务栏 / 缩略图 / Alt+Tab / 资源管理器（`IsDeniedUiClass`），再要求根窗口是 `Progman`、壁纸 `WorkerW` 或能沿父链走到 `Progman` 的桌面图标层（`IsDesktopRoot`）；按键走 `mousedown` 记状态、`mouseup` 清的配对逻辑，不会产生"从别的应用按下、在桌面松开"的幽灵点击。
+- **全局快捷键**：`Ctrl+Alt+P` 播放/暂停、`Ctrl+Alt+↑↓` 音量、`Ctrl+Alt+←→` 上/下一首；被别的软件占用时设置页「全局」一页会显示"快捷键不可用"并可重试。
+- **播放队列统一**：角色曲、本地导入曲目、在线曲目共用 `play-queue.js`，模式为 `list / shuffle / single`；随机是稳定排列，上一首沿排列回走，切队列时保留当前曲。**播放/暂停带 180ms 淡入淡出**（`fadeGain` 节点，不影响音量与 duck，切歌不淡出），设置里可关。
+- **歌曲风格标签**：给曲目打上情绪/节奏/编曲标签，随机播放按"标签匹配 + 与当前曲相似度"加权抽样；「下一首播放」可以把任意曲插到当前曲之后。
+- **启动提速**：语音引擎检测从启动时的 `spawnSync` 改成异步按需（原来主进程会因此阻塞最多 15 秒）；首屏只渲染当前路由，Live2D 只在真的进舞台时加载，换人抽屉的缩略图延迟到打开时再建。
+- **界面字号（设置 → 「界面字号」85% — 150%）**：在界面缩放之上再单独放大文字，调的是**所有页面的文字**，不只是桌宠气泡。样式表里每个 `font-size` 都写成 `calc(<n>px * var(--font-scale, 1))`（`clamp()` 形式的标题也一样），字号 token `--echo-label / --echo-lead` 同步缩放，回忆剧场字幕的 `--mt-size` 走 `--mt-unit` 也乘了同一个变量，所以舞台、歌曲、歌单、回忆、档案、核对页、抽屉、设置页与桌宠窗口一起变。偏好写进 `localStorage` 的 `anemone.fontScale`，两个窗口靠 `storage` 事件互通；`tools/check.mjs` 里有一条断言保证没有漏网的固定 px 字号，另一条检查界面缩放的模块 / 设置项 / 主进程接线是否齐全，还有一条检查字幕模式的 DOM / 渲染函数 / 样式 / 设置项。
 - **角色操作轮盘**去掉了六块米白按钮底板，只保留悬停时的暖金晕光；其中的「桌宠」改为「对话」，点开后在首页左侧展开纸页对话栏，与桌宠窗口共用 AI、离线台词与聊天记录，接口配置也互通（是否播放语音由各页面独立开关）。
 - 右侧歌词是一列直接浮在水彩上的双语歌词，没有纸卷或卡片边框；当前行酒红放大、点击跳转，改词入口是播放器右侧的笔形按钮。动作菜单的「抒情诗」或右上方的 ♪ 独白徽记会打开角色 Lament 诗页，有 `Monologue_Loop` 素材的角色会切到专属独白姿态。
 - 拥有 `Monologue_Loop` 的 71 位角色，会在她的右上方浮出游戏里的 ♪ 独白徽记（带一圈金线呼吸光，`H` 无界面模式下自动隐藏）；点开即 Poem 诗页 + 专属独白姿态，关掉诗页会淡回待机。没有独白动作的角色不显示这枚徽记。
@@ -470,20 +483,33 @@ Anemone-Echo/
 ├─ public/
 │  ├─ index.html              主界面
 │  ├─ pet.html                透明桌宠窗口
+│  ├─ settings.html           壁纸模式的独立设置窗（复用同一份设置面板）
+│  ├─ player-window.html      壁纸模式的底部播放条
+│  ├─ playlist-window.html    壁纸模式的 4:3 歌单窗口
+│  ├─ dock.html               壁纸右上角置顶面板
 │  ├─ styles/app.css          主视觉
 │  ├─ styles/pet.css          桌宠视觉
+│  ├─ styles/settings-panel.css / settings-window.css / player-window.css / playlist-window.css
 │  ├─ src/app.js              主状态机、页面路由、播放器
 │  ├─ src/bootintro.js        开场（片段 → 标题画面 → 纸页）
 │  ├─ src/live2d.js           Live2D Actor（动作、口型、表情、构图）
 │  ├─ src/memory.js           回忆剧场（v3 场景时间轴 / 文本布局）
 │  ├─ src/memory-fx.js        回忆 BGM 总线、游戏粒子、情绪光效
 │  ├─ src/lyrics.js           LRC 解析 / 渲染 / 编辑器
-│  ├─ src/audio.js            歌曲 + 语音双元素 WebAudio 分析
+│  ├─ src/audio.js            歌曲 + 语音双元素 WebAudio 分析（含淡入淡出）
+│  ├─ src/play-queue.js       三角色曲 / 本地 / 在线的统一播放队列（list / shuffle / single）
+│  ├─ src/presentation.js     展示中保持当前曲的注册表
+│  ├─ src/settings-panel.js   共享设置面板（内嵌设置页与独立设置窗共用）
+│  ├─ src/settings-window.js  独立设置窗入口
+│  ├─ src/player-window.js    播放条窗口
+│  ├─ src/playlist-window.js  歌单窗口
+│  ├─ src/dock.js             壁纸右上角面板页面逻辑
 │  ├─ src/pet.js              桌宠页面
 │  ├─ src/pet-dialogue.js     桌宠 AI / 离线对话
 │  ├─ src/netease.js          网易云歌单页、扫码登录与播放接入
 │  ├─ src/qq.js               QQ 音乐歌单页、扫码登录与播放接入
 │  ├─ src/font-scale.js       全站界面字号倍率（--font-scale）
+│  ├─ src/ui-scale.js         界面整体缩放（跟随显示器 / 手动，桌面版走主进程）
 │  └─ assets/                 素材链接 + memory 数据 + 图标 + SE
 ├─ app/
 │  ├─ game-sync.mjs           游戏本体扫描 / 补齐任务的本地接口
@@ -504,6 +530,10 @@ Anemone-Echo/
 │  ├─ snapshot_memory_manifest.py 快速清单 / 审计刷新
 │  └─ check.mjs               自检
 └─ app/desktop/               Electron 主进程、preload、桌宠窗口
+   ├─ main.cjs                窗口、托盘、IPC、界面缩放、壁纸状态机
+   ├─ preload.cjs             contextBridge（display / wallpaper / settings / shortcuts / playerWindow / playlistWindow）
+   ├─ dock.cjs                壁纸右上角面板窗口（三档视图尺寸）
+   ├─ shortcuts.cjs           全局快捷键注册与冲突回报
    ├─ wallpaper.cjs           桌面壁纸模式的启停、心跳与鼠标注入
    ├─ wallpaper/
    │  └─ wallpaper-helper.cs  把窗口挂进 WorkerW / Progman 的 C# helper

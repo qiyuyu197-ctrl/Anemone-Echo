@@ -432,7 +432,9 @@
   border-bottom-color: rgba(176, 138, 85, .2);
   border-radius: 12px 12px 4px 4px;
   background: linear-gradient(180deg, rgba(253, 250, 244, .98), rgba(243, 233, 218, .98));
-  box-shadow: 0 18px 42px rgba(18, 11, 8, .34), inset 0 1px 0 rgba(255, 255, 255, .7);
+  /* 不要外投影：这条播放栏是"纸页"贴在画面上的，底下拖一圈黑影很脏。
+     只留顶部那道内高光，边界交给描边。 */
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .7);
   opacity: 0;
   visibility: hidden;
   translate: -50% 14px;
@@ -447,18 +449,6 @@
   inset: 0;
   border-radius: inherit;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, .5);
-  pointer-events: none;
-}
-.playerbar::after {
-  content: "";
-  position: absolute;
-  left: 50%;
-  bottom: -14px;
-  width: 180px;
-  height: 14px;
-  translate: -50% 0;
-  border-radius: 0 0 50% 50%;
-  background: linear-gradient(180deg, rgba(243, 233, 218, .95), rgba(243, 233, 218, 0));
   pointer-events: none;
 }
 .playerbar__meta strong { font-size: calc(14px * var(--font-scale, 1)); letter-spacing: .02em; color: var(--echo-ink); }
@@ -1519,6 +1509,113 @@
   gap: 12px;
   padding-top: 12px;
 }
+
+/* ── 收藏的专辑 ──────────────────────────────────────────────────────
+ * 比歌单卡片更"方"一点：封面大、信息在下面，跟专辑的实际观感更接近。
+ */
+.netease-album-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(148px, 1fr));
+  gap: 14px;
+  padding-top: 12px;
+}
+
+.netease-album {
+  display: flex;
+  flex-direction: column;
+  /* button 的 UA 样式把 align-items 设成 flex-start，于是 .netease-album__main 会按
+     内容自身宽度（max-content）撑开——文字框比卡片还宽，直接画到卡片外面去。
+     必须显式 stretch，让子项宽度跟随卡片内宽。 */
+  align-items: stretch;
+  gap: 9px;
+  min-width: 0;
+  padding: 10px 10px 12px;
+  text-align: left;
+  border: 1px solid var(--echo-gold-line-soft);
+  border-radius: 10px;
+  background: linear-gradient(155deg, rgba(255, 253, 248, .82), rgba(246, 236, 222, .72));
+  box-shadow: 0 6px 16px rgba(52, 30, 20, .04);
+  overflow: hidden;
+  transition: transform .2s var(--echo-ease), box-shadow .2s, border-color .2s;
+}
+
+.netease-album:hover {
+  transform: translateY(-2px);
+  border-color: var(--echo-gold-line);
+  box-shadow: var(--echo-shadow-lift);
+}
+
+.netease-album__cover {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border: 1px solid var(--echo-gold-line);
+  border-radius: 7px;
+  background: #e7d8c6;
+}
+
+.netease-album__cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.netease-album__fallback {
+  font-family: var(--display);
+  font-size: calc(30px * var(--font-scale, 1));
+  color: var(--echo-brass);
+}
+
+.netease-album__main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  /* 宽度跟卡片内宽走，绝不让内容反过来撑开容器。 */
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.netease-album__main strong {
+  /* 两行封顶。新版 Chromium 会把 display:-webkit-box 算成 flow-root，
+     -webkit-line-clamp 于是不生效（实测能到 3 行）。所以再加一道 max-height
+     兜底，字体缩放调大时也锁死在两行。 */
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  max-height: calc(1.35em * 2);
+  width: 100%;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  font-size: calc(12px * var(--font-scale, 1));
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--echo-ink);
+}
+
+.netease-album__main em {
+  /* em 默认是 inline：inline 元素上的 overflow / text-overflow 不生效，
+     长歌手串就会直接溢出卡片。必须转成块级并锁宽。 */
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  width: 100%;
+  max-width: 100%;
+  font-size: calc(10px * var(--font-scale, 1));
+  font-style: normal;
+  color: var(--echo-muted);
+}
+
+@media (max-width: 720px) {
+  .netease-album-grid { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
+}
 .netease-playlist {
   position: relative;
   display: flex;
@@ -1531,6 +1628,8 @@
   border-radius: 10px;
   background: linear-gradient(155deg, rgba(255, 253, 248, .82), rgba(246, 236, 222, .72));
   box-shadow: 0 6px 16px rgba(52, 30, 20, .04);
+  /* 长歌名 / 多语种歌手串一律裁在卡片里，不越界。 */
+  overflow: hidden;
   transition: transform .2s var(--echo-ease), box-shadow .2s, border-color .2s;
 }
 .netease-playlist:hover {
@@ -1551,9 +1650,11 @@
 }
 .netease-playlist__cover img { width: 100%; height: 100%; object-fit: cover; }
 .netease-playlist__fallback { font-family: var(--display); font-size: calc(26px * var(--font-scale, 1)); color: var(--echo-brass); }
-.netease-playlist__main { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.netease-playlist__main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 auto; width: 100%; max-width: 100%; overflow: hidden; }
 .netease-playlist__main strong {
+  display: block;
   overflow: hidden;
+  max-width: 100%;
   font-size: calc(13.5px * var(--font-scale, 1));
   font-weight: 500;
   line-height: 1.4;
@@ -1562,12 +1663,16 @@
   white-space: nowrap;
 }
 .netease-playlist__main em {
+  /* em 默认 inline —— inline 元素吃不到 overflow / text-overflow，
+     多语种歌手串会直接顶出卡片。转块级才会被省略号裁掉。 */
+  display: block;
   overflow: hidden;
   font-style: normal;
   font-size: calc(10px * var(--font-scale, 1));
   color: var(--echo-muted);
   text-overflow: ellipsis;
   white-space: nowrap;
+  max-width: 100%;
 }
 .netease-playlist__tag {
   position: absolute;
@@ -2049,6 +2154,52 @@
 
 /* ── 桌面壁纸模式 ─────────────────────────────────────────────────────── */
 
+/* 壁纸满幅（默认开启）
+ *
+ * 模型自带的 MyPage 场景是固定 16:9 的一块画布，直接贴在桌面上四周会露出底色。
+ * 这里用「同源插画做重度模糊填充」把四边接上——这也是视频/壁纸常用的 bleed 做法：
+ *   1) 场景（模型 backdrop）保持显示，人物在里面；
+ *   2) .world__art 放大到 100% 覆盖，但模糊到 220px，只留色块不留人形，
+ *      所以既能补齐四边，又不会出现"背景里还有一个人"；
+ *   3) 隐藏掉插画上可辨认的细节（低对比 + 提亮），边界看不出来。
+ * 想保留"画挂在墙上"的原始构图，把「壁纸满幅」关掉即可。
+ */
+body.is-wallpaper.is-wallpaper-fullbleed .world__artwrap {
+  display: block !important;
+  inset: 0 !important;
+  overflow: hidden;
+}
+
+body.is-wallpaper.is-wallpaper-fullbleed .world__art {
+  display: block !important;
+  inset: 0 !important;
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover;
+  object-position: center 45%;
+  /* 放大到 2 倍再糊：模糊后只剩大团色块，不会再出现"同一张画在两边重影" */
+  transform: scale(2);
+  transform-origin: center 45%;
+  filter: blur(160px) saturate(1.05) brightness(.99);
+  opacity: 1;
+}
+
+/* 壁纸满幅：模型里烤的场景是「撕纸边」的水彩，画布四边本来就是透明的。
+ * 只靠那层模糊底色接边，两侧会留下一条灰白的雾带，看着就是没铺满。
+ * 这里在舞台画布上压一层水彩纸色的径向渐晕，把毛边溶进底色，
+ * 场景就从中间一路漫到屏幕边缘；挂 .stage__live2d 的伪元素上，
+ * 所以它在画布之上、字幕/工具条之下。 */
+body.is-wallpaper.is-wallpaper-fullbleed .stage__live2d::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(125% 105% at 50% 45%,
+    rgba(246, 240, 230, 0) 44%,
+    rgba(246, 240, 230, .5) 74%,
+    rgba(246, 240, 230, .9) 100%);
+}
+
 /* 壁纸模式下只留舞台：顶栏、底部导航、播放器与右侧歌词都退场。
  *
  * 注意 visibility: hidden —— 只写 pointer-events: none 是挡不住的：
@@ -2083,8 +2234,9 @@ body.is-wallpaper .stage__tools * {
 body.is-wallpaper .main { cursor: default; }
 body.is-wallpaper .stage-lyrics { pointer-events: none; }
 body.is-wallpaper.is-wallpaper-lyrics-off .stage-lyrics { opacity: 0; }
-/* 隐藏歌词时字幕模式也要一起收起来——右上角面板的「歌词」按钮是同一个开关。 */
-body.is-wallpaper.is-wallpaper-lyrics-off .cinema-caption { display: none !important; }
+/* 注意：这里的「隐藏歌词」只收右侧那列滚动歌词。
+ * 字幕模式（cinema-caption）走的是同一份歌词的另一种呈现，属于"画面的一部分"，
+ * 不该跟着一起消失——之前它被一起 display:none，于是切到壁纸模式就看不到字幕了。 */
 
 /* 台词挪到右上，贴着工具面板下方；右对齐、限宽，像桌面角落的一张便签。 */
 body.is-wallpaper #theatreCaption {
@@ -2674,4 +2826,195 @@ body.is-wallpaper.is-caption-busy .cinema-caption {
   }
   .cinema-caption { transition: opacity .12s linear; }
   .cinema-caption.is-swapping { translate: -50% 0; }
+}
+
+/* ---- 风格标签与随机偏好 ------------------------------------------------ */
+.style-sheet {
+  width: min(760px, calc(100vw - 48px));
+  max-height: min(86vh, 820px);
+}
+.style-sheet__body {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+.style-section {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+.style-section + .style-section {
+  padding-top: 20px;
+  border-top: 1px solid var(--echo-line);
+}
+.style-section__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+.style-section__head h3 {
+  margin: 0;
+  font-size: var(--echo-lead);
+  font-weight: 500;
+  color: var(--echo-ink);
+}
+.style-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.style-chip {
+  padding: 6px 13px;
+  border: 1px solid var(--echo-line-strong);
+  border-radius: 999px;
+  background: rgba(255, 253, 248, .62);
+  font-size: var(--echo-label);
+  color: var(--echo-ink-soft);
+  letter-spacing: .02em;
+  transition: background .16s ease, border-color .16s ease, color .16s ease;
+}
+.style-chip:hover {
+  border-color: var(--echo-gold-line);
+  color: var(--echo-ink);
+}
+.style-chip.is-active {
+  border-color: rgba(118, 43, 57, .55);
+  background: rgba(118, 43, 57, .1);
+  color: var(--echo-wine);
+  box-shadow: inset 0 0 0 1px rgba(118, 43, 57, .12);
+}
+.style-hint {
+  margin: 0;
+  font-size: var(--echo-label);
+  line-height: 1.6;
+  color: var(--echo-muted);
+}
+.style-stat {
+  font-size: var(--echo-label);
+  color: var(--echo-muted);
+  white-space: nowrap;
+}
+.style-songbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.style-songbar select {
+  flex: 1;
+  min-width: 0;
+  height: var(--echo-ctl);
+  padding: 0 10px;
+  border: 1px solid var(--echo-line-strong);
+  border-radius: var(--echo-radius-sm);
+  background: rgba(255, 253, 248, .9);
+  color: var(--echo-ink);
+  font: inherit;
+  font-size: var(--echo-label);
+}
+@media (max-width: 720px) {
+  .style-songbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+/* ---- 歌单拖拽 / 选中 / 右键菜单 ---------------------------------------- */
+.song-card.is-selected {
+  border-color: rgba(118, 43, 57, .48);
+  background: rgba(118, 43, 57, .055);
+  box-shadow: inset 0 0 0 1px rgba(118, 43, 57, .12);
+}
+.song-card.is-dragging {
+  opacity: .32;
+}
+.song-card.is-drop-before {
+  outline: 2px solid var(--echo-wine);
+  outline-offset: -3px;
+}
+.song-card.is-drop-after {
+  box-shadow: inset 0 -3px 0 var(--echo-wine);
+}
+body.is-song-dragging,
+body.is-song-dragging * {
+  cursor: grabbing !important;
+  user-select: none;
+}
+.song-drag-ghost {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  opacity: .92;
+  transform: rotate(1.2deg);
+  border-radius: var(--echo-radius);
+  background: var(--echo-panel);
+  box-shadow: 0 18px 40px rgba(52, 30, 20, .24), inset 0 1px 0 rgba(255, 255, 255, .9);
+}
+.context-menu {
+  position: fixed;
+  z-index: 10000;
+  min-width: 174px;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border: 1px solid var(--echo-line-strong);
+  border-radius: var(--echo-radius);
+  background: var(--echo-panel);
+  box-shadow: var(--echo-shadow-lift);
+}
+.context-menu[hidden] {
+  display: none;
+}
+.context-menu__item {
+  width: 100%;
+  padding: 8px 11px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  font-size: var(--echo-label);
+  color: var(--echo-ink-soft);
+}
+.context-menu__item:hover {
+  background: rgba(176, 138, 85, .14);
+  color: var(--echo-ink);
+}
+.context-menu__item--danger {
+  color: var(--echo-wine);
+}
+
+/* ---- settings panel theme (embedded surface) ---------------------------- */
+#settingsSheet {
+  --settings-ink: var(--echo-ink);
+  --settings-ink-dim: var(--echo-muted);
+  --settings-line: var(--echo-line);
+  --settings-line-soft: rgba(58, 38, 25, .1);
+  --settings-line-strong: rgba(118, 43, 57, .32);
+  --settings-accent: var(--echo-wine);
+  --settings-accent-ink: var(--echo-wine);
+  --settings-hover: rgba(122, 46, 52, .06);
+  --settings-tab-active: rgba(255, 253, 248, .82);
+  --settings-button: #fffdf8;
+  --settings-danger: #a83a46;
+  --settings-danger-line: rgba(168, 58, 70, .32);
+}
+
+#settingsSheet .sheet__body {
+  padding: 16px 26px 18px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+#settingsSheet .settings-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+#settingsSheet .settings-panel__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
 }

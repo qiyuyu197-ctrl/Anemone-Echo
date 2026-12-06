@@ -49,6 +49,12 @@ export const Netease = {
   async playlists() {
     return api('/playlists');
   },
+  async albums({ limit = 60, offset = 0 } = {}) {
+    return api(`/albums?limit=${limit}&offset=${offset}`);
+  },
+  async album(id) {
+    return api(`/album?id=${encodeURIComponent(id)}`);
+  },
   async playlist(id) {
     return api(`/playlist?id=${encodeURIComponent(id)}&limit=500`);
   },
@@ -107,6 +113,7 @@ export function createNeteasePage({ openSheet, closeSheets, toast, onPlay }) {
   const page = {
     status: null,
     playlists: [],
+    albums: [],
     loading: false,
     loaded: false,
     error: '',
@@ -214,13 +221,30 @@ export function createNeteasePage({ openSheet, closeSheets, toast, onPlay }) {
       return `<button type="button" class="netease-playlist" data-playlist="${esc(String(item.id))}" data-playlist-name="${esc(item.name || '')}" data-playlist-cover="${esc(item.cover || '')}">
         <span class="netease-playlist__cover">${cover}</span>
         <span class="netease-playlist__main">
-          <strong>${esc(item.name || '未命名歌单')}</strong>
+          <strong title="${esc(item.name || '未命名歌单')}">${esc(item.name || '未命名歌单')}</strong>
           <em>${esc(item.creator || '网易云音乐')} · ${count} 首</em>
         </span>
         ${tag}
       </button>`;
     }).join('');
-    els.page.innerHTML = `<div class="netease-playlists-head"><span>${page.playlists.length} 张歌单</span><em>点击打开，整张播放</em></div><div class="netease-playlist-grid">${items}</div>`;
+    const albums = Array.isArray(page.albums) ? page.albums : [];
+    const albumBlock = albums.length
+      ? `<div class="netease-playlists-head"><span>${albums.length} 张收藏专辑</span><em>收藏的专辑</em></div>
+         <div class="netease-album-grid">${albums.map((album) => {
+           const cover = album.cover
+             ? `<img src="${esc(album.cover)}" alt="" loading="lazy">`
+             : '<span class="netease-album__fallback">◎</span>';
+           const meta = [album.artist || '未知歌手', Number(album.trackCount) ? `${Number(album.trackCount)} 首` : ''].filter(Boolean).join(' · ');
+           return `<button type="button" class="netease-album" data-album="${esc(String(album.id))}" data-album-name="${esc(album.name || '')}" data-album-cover="${esc(album.cover || '')}">
+             <span class="netease-album__cover">${cover}</span>
+             <span class="netease-album__main">
+               <strong>${esc(album.name || '未命名专辑')}</strong>
+               <em>${esc(meta)}</em>
+             </span>
+           </button>`;
+         }).join('')}</div>`
+      : '';
+    els.page.innerHTML = `<div class="netease-playlists-head"><span>${page.playlists.length} 张歌单</span><em>点击打开，整张播放</em></div><div class="netease-playlist-grid">${items}</div>${albumBlock}`;
   }
 
   async function load(force = false) {
@@ -248,9 +272,14 @@ export function createNeteasePage({ openSheet, closeSheets, toast, onPlay }) {
           const data = await Netease.playlists();
           page.playlists = Array.isArray(data.playlists) ? data.playlists : [];
           if (data.me) page.status.me = data.me;
+          // 收藏的专辑单独一路：失败不影响歌单显示。
+          page.albums = await Netease.albums()
+            .then((res) => (Array.isArray(res.albums) ? res.albums : []))
+            .catch(() => []);
         }
       } else {
         page.playlists = [];
+        page.albums = [];
       }
       page.loaded = true;
     } catch (error) {
@@ -434,10 +463,43 @@ export function createNeteasePage({ openSheet, closeSheets, toast, onPlay }) {
     });
   }
 
+  /**
+   * 收藏的专辑详情。复用歌单那套详情面板：把曲目挂到 collection.tracks 上，
+   * renderDetail / playDetail 就能原样工作。
+   */
+  function openAlbum(id, name = '', cover = '') {
+    detail.id = String(id);
+    detail.collection = null;
+    detail.loading = true;
+    detail.error = '';
+    openSheet('neteasePlaylistSheet');
+    els.plTitle.textContent = name || '正在读取专辑…';
+    els.plMeta.textContent = '网易云专辑';
+    showDetailCover(cover);
+    els.plPlayAll.disabled = true;
+    els.trackList.innerHTML = '<div class="archive-detail-loading"><span></span><p>正在展开专辑…</p></div>';
+    const token = ++detail.token;
+    void Netease.album(id).then((data) => {
+      if (token !== detail.token) return;
+      const collection = data.collection || {};
+      detail.collection = {
+        ...collection,
+        kind: 'album',
+        tracks: Array.isArray(data.tracks) ? data.tracks : [],
+      };
+      detail.loading = false;
+      renderDetail();
+    }).catch((error) => {
+      if (token !== detail.token) return;
+      detail.loading = false;
+      detail.error = error.message || '读取专辑失败。';
+      els.trackList.innerHTML = `<div class="netease-error"><p>${esc(detail.error)}</p></div>`;
+    });
+  }
+
   function renderDetail() {
     const collection = detail.collection;
-    if (!collection) return;
-    els.plTitle.textContent = collection.title || '未命名歌单';
+    if (!collection) return;    els.plTitle.textContent = collection.title || '未命名歌单';
     els.plMeta.textContent = `${collection.creator || '网易云音乐'} · ${collection.tracks?.length || 0} 首`;
     showDetailCover(collection.cover);
     els.plPlayAll.disabled = !collection.tracks?.length;
@@ -616,6 +678,11 @@ export function createNeteasePage({ openSheet, closeSheets, toast, onPlay }) {
       const playlist = event.target.closest('[data-playlist]');
       if (playlist) {
         openPlaylist(playlist.dataset.playlist, playlist.dataset.playlistName, playlist.dataset.playlistCover);
+        return;
+      }
+      const album = event.target.closest('[data-album]');
+      if (album) {
+        openAlbum(album.dataset.album, album.dataset.albumName, album.dataset.albumCover);
       }
     });
     els.trackList?.addEventListener('click', (event) => {

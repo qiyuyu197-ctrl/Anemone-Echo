@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Anemone Echo Playlist</title>
+  <link rel="stylesheet" href="/styles/app.css">
+  <link rel="stylesheet" href="/styles/echo.css">
+  <link rel="stylesheet" href="/styles/playlist-window.css">
+</head>
+<body class="playlist-window-page">
+  <header class="playlist-window__titlebar">
+    <div class="playlist-window__mark">
+      <span>ANEMONE ECHO</span>
+      <strong>歌单</strong>
+    </div>
+    <button type="button" class="playlist-window__close" id="btnPlaylistClose" aria-label="关闭">×</button>
+  </header>
+
+  <main class="playlist-window__body">
+    <aside class="playlist-window__rail">
+      <div class="playlist-window__rail-head">
+        <span>LIBRARY</span>
+        <em id="playlistCount">0</em>
+      </div>
+      <div class="playlist-window__rail-list" id="playlistRail" role="list"></div>
+    </aside>
+
+    <section class="playlist-window__songs">
+      <header class="playlist-window__songs-head">
+        <div class="playlist-window__songs-copy">
+          <span id="playlistEyebrow">ALL TRACKS</span>
+          <h1 id="playlistTitle">全部角色曲</h1>
+          <p id="playlistMeta">— 首</p>
+        </div>
+        <button type="button" class="playlist-window__play-all" id="btnPlayAll" aria-label="播放全部">▶ 播放全部</button>
+      </header>
+      <div class="playlist-window__song-list" id="playlistSongs" role="list"></div>
+    </section>
+  </main>
+
+  <div class="playlist-window__menu" id="playlistMenu" role="menu" hidden></div>
+
+  <script type="module" src="/src/playlist-window.js"></script>
+</body>
+</html>

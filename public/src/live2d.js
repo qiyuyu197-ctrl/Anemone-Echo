@@ -38,6 +38,19 @@ const FADE = Object.freeze({
 // shrink the character in the fit.
 const EFFECT_DRAWABLE = /^(?:ef(?:[_\d]|$)|effect(?:[_\d]|$)|skill(?:[_\d]|$)|ring(?:[_\d]|$)|light(?:[_\d]|$)|bg(?:[_\d]|$)|background(?:[_\d]|$)|backdrop(?:[_\d]|$)|flower(?:[_\d]|$)|kumo|moya|stage(?:[_\d]|$)|ground(?:[_\d]|$))/i;
 
+/**
+ * 主页立绘的视觉重心修正（占画宽的比例，负值 = 往左）。
+ *
+ * 为什么需要它：构图用的包围盒是"几何"范围，而人的眼睛看的是"她本人"的重心。
+ * 很多角色带长头发、翅膀、拖尾裙摆，包围盒被这些往一侧拉得很宽，几何中心就
+ * 落在人物躯干之外——实测某个角色截图中人物像素重心在 68%，而画布中心是 50%，
+ * 看起来就是"偏右"。这里按视觉重心把整体往左带回来。
+ *
+ * 取 0.055 是实测值：排除背景后重心仍偏右约 5~6% 画宽，收掉之后站姿基本居中；
+ * 不同角色发型差别很大，用户仍可在设置里用「Live2D 大小 / 拖动」再微调。
+ */
+const STAGE_VISUAL_NUDGE = 0.055;
+
 // Head/face drawables used as the "person column" for memory caption layout.
 // Models name the eyes/face very differently ("face", "kao", "eyewhite_L",
 // "eye_white_L", "eyeball_L"...), so accept all of those; hair and head
@@ -176,6 +189,8 @@ export class Live2DActor {
     this.displayScale = 1;
     this.displayScaleTarget = 1;
     this.scaleAnim = null;
+    // 壁纸模式：把整张场景画布顶到视口大小（见 setCoverViewport）。
+    this.coverViewport = false;
     this.focus = { zoom: 1, x: 0, y: 0 };
     this.focusFrame = 0;
     this.layoutMode = 'myPage';
@@ -232,6 +247,22 @@ export class Live2DActor {
     this.lastBusyAt = performance.now();
     this.idleFps = 50;
     this.coverFps = 0;
+    /**
+     * 静止冻结：桌面壁纸层每帧都要和图标层重新合成，1920×1080 的透明画面
+     * 一秒合成几十次，是整台机器上最不值的那份开销。所以长时间没人碰她时
+     * 干脆把 ticker 停掉，屏幕停在最后一帧——桌面不需要再重绘任何东西。
+     * 0 = 不冻结（普通窗口模式默认如此）。
+     */
+    this.freezeAfterMs = 0;
+    this.frozenNow = false;
+    this.freezeWatchdog = 0;
+    /**
+     * 外部状态探针：把"现在是不是在放歌"这类 live2d 自己看不到的信息接进来。
+     * 放歌时口型要跟着动，绝不能因为"没人碰鼠标"就冻结。
+     */
+    this.playingProbe = null;
+    /** 实测刷新率（Hz）：所有帧率都按它的整数分频来配，出帧才均匀。 */
+    this.refreshHz = 0;
     this.appearAt = 0;
     this.presentedModel = null;
     this.frozenSince = 0;
@@ -318,7 +349,19 @@ export class Live2DActor {
       return null;
     }
     if (!this.active) app.ticker.stop();
-    app.ticker.maxFPS = this.maxFPS;
+    /**
+     * 帧率控制交给 Pixi 的 ticker，但**帧率必须取刷新率的整数分频**。
+     *
+     * 为什么不用自建 rAF 循环：绕过合成器的节拍后，透明全屏窗口在桌面层上
+     * 拿不到正常的 present 节奏，反而会阻塞在交换链上（实测绘制掉到 20fps、
+     * CPU 反升到 7%）。ticker 走的是 Chromium 自己的 vsync 节奏，稳得多。
+     *
+     * 为什么必须分频：Ticker 的 maxFPS 用 `currentTime - (delta % minElapsedMS)`
+     * 做取模补偿，144Hz 屏上设 60 会算成 20.7/13.8ms 交替（平均 47fps、抖动 8ms），
+     * 肉眼看就是一顿一顿。取 144.9 的整数分之一（72.45 / 48.3 / 29.0 …）才均匀。
+     */
+    app.ticker.maxFPS = this.paceFps(this.maxFPS);
+    this.renderEveryN = 1;
     app.canvas.className = 'anemone-live2d-canvas';
     app.canvas.setAttribute('aria-hidden', 'true');
     this.host.append(app.canvas);
@@ -330,6 +373,8 @@ export class Live2DActor {
     this.host.addEventListener('pointerleave', this._pointerLeave, { passive: true });
     this.host.addEventListener('click', this._hostClick);
     app.ticker.add(() => this.frameTick(performance.now()));
+    // 先量刷新率，后面的帧率分频才有依据（异步，量完会自己纠正）。
+    this.measureRefreshRate();
     this.fit();
     return app;
   }
@@ -355,9 +400,13 @@ export class Live2DActor {
     this.active = Boolean(active);
     if (!this.app?.ticker) return;
     if (this.active) {
+      // 从冻结里醒来：先解冻再启动，避免循环被重复启动。
+      if (this.frozenNow) this.thaw();
       this.app.ticker.start();
       if (this.layersReady && !this.layerTimer) this.scheduleLayerRotation();
     } else {
+      this.stopFreezeWatchdog();
+      this.frozenNow = false;
       this.app.ticker.stop();
       clearTimeout(this.layerTimer);
       this.layerTimer = 0;
@@ -384,6 +433,18 @@ export class Live2DActor {
       this.resizeFrame = 0;
       this.fit();
     });
+  }
+
+  /**
+   * 壁纸模式专用：让整张场景画布（模型里烤着的 MyPage 背景）至少盖满视口。
+   * 「舞台缩放」是给窗口里看角色调的，缩到 86% 时画布只有 1673px 宽，
+   * 1920 的桌面上两侧各空 117px —— 那就是「壁纸没铺满」的直接来源。
+   */
+  setCoverViewport(on) {
+    const next = Boolean(on);
+    if (this.coverViewport === next) return;
+    this.coverViewport = next;
+    this.fit();
   }
 
   setDisplayScale(value, { animate = true } = {}) {
@@ -484,8 +545,66 @@ export class Live2DActor {
     this.fit();
   }
 
-  visibleDrawableBounds(model = this.model, { bodyOnly = false, only = null } = {}) {
-    const internal = model?.internalModel;
+  /**
+   * 主页构图用的"她本人"范围。
+   *
+   * `bodyOnly` 只按名字排除 EF_/bg 这类图层，但很多角色把背景烤成了普通命名的
+   * 部件（artmesh 之类），名字上看不出来。这种情况下 `bodyOnly` 的包围盒仍然
+   * 包含背景，中心被带偏，人物看着就偏右。
+   *
+   * 这里优先用 hideBackdropDrawables() 已经认出来的 backdropIndices 精确剔除，
+   * 只有在没有任何 backdrop 索引时才退回 bodyOnly——两边都不改变实际渲染，
+   * 只影响构图用的包围盒。
+   */
+  bodyBoundsForFrame() {
+    const core = this.model?.internalModel?.coreModel;
+    if (!core?.getDrawableCount) return null;
+    const skip = this.backdropIndices;
+    if (!Array.isArray(skip) || !skip.length) return null;
+    const skipSet = new Set(skip.map(Number));
+    const total = Number(core.getDrawableCount()) || 0;
+    if (!total) return null;
+    const internal = this.model.internalModel;
+    const pixelsPerUnit = Number(internal.pixelsPerUnit) || 1;
+    const originX = Number(internal.originalWidth) / 2 || 0;
+    const originY = Number(internal.originalHeight) / 2 || 0;
+    const transform = internal.localTransform || { a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0 };
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let counted = 0;
+    for (let index = 0; index < total; index += 1) {
+      if (skipSet.has(index)) continue;
+      try {
+        if (typeof core.getDrawableDynamicFlagIsVisible === 'function' && !core.getDrawableDynamicFlagIsVisible(index)) continue;
+        const opacity = typeof core.getDrawableOpacity === 'function' ? Number(core.getDrawableOpacity(index)) : 1;
+        if (Number.isFinite(opacity) && opacity <= 0.001) continue;
+        const raw = core.getDrawableId(index);
+        const id = String(raw?.getString?.()?.s || raw?._id?.s || raw || '');
+        if (EFFECT_DRAWABLE.test(id)) continue;
+        const vertices = core.getDrawableVertices(index);
+        if (!vertices?.length) continue;
+        for (let cursor = 0; cursor + 1 < vertices.length; cursor += 2) {
+          const localX = Number(vertices[cursor]) * pixelsPerUnit + originX;
+          const localY = -Number(vertices[cursor + 1]) * pixelsPerUnit + originY;
+          if (!Number.isFinite(localX) || !Number.isFinite(localY)) continue;
+          const x = transform.a * localX + transform.c * localY + transform.tx;
+          const y = transform.b * localX + transform.d * localY + transform.ty;
+          if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+          minX = Math.min(minX, x);
+          minY = Math.min(minY, y);
+          maxX = Math.max(maxX, x);
+          maxY = Math.max(maxY, y);
+          counted += 1;
+        }
+      } catch { /* drawable may change */ }
+    }
+    if (!counted || !(maxX > minX) || !(maxY > minY)) return null;
+    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY, backdropExcluded: skipSet.size };
+  }
+
+  visibleDrawableBounds(model = this.model, { bodyOnly = false, only = null } = {}) {    const internal = model?.internalModel;
     const core = internal?.coreModel;
     const fallback = model?.getLocalBounds?.() || model?.bounds || null;
     if (!internal || !core || typeof core.getDrawableVertices !== 'function' || typeof core.getDrawableCount !== 'function') {
@@ -553,7 +672,13 @@ export class Live2DActor {
     const rotation = Number.isFinite(Number(base.rotation)) ? Number(base.rotation) : 0;
     const framing = memory ? this.memoryFraming : null;
     const wide = memory && this.memoryWide;
-    const bounds = framing?.body || this.visibleDrawableBounds(this.model, { bodyOnly: !memory || wide });
+    // 主页立绘要对齐的是"她本人"的可见范围，不是整张画面。
+    // 模型里烤着的 MyPage 背景（EF_bg_* / 整块部件）通常比人宽、而且偏一侧，
+    // 一旦算进包围盒，中心就被带偏（实测差 373 单位 = 明显偏右）。
+    // 所以主页优先用排除背景层之后的 body 包围盒；拿不到再退回 bodyOnly。
+    const bounds = framing?.body
+      || this.bodyBoundsForFrame()
+      || this.visibleDrawableBounds(this.model, { bodyOnly: !memory || wide });
     if (!bounds || !(bounds.width > 0) || !(bounds.height > 0)) return;
     const radians = -(rotation + (this.focus.rotation || 0)) * Math.PI / 180;
     const cos = Math.cos(radians);
@@ -627,17 +752,33 @@ export class Live2DActor {
       const baseScale = height / characterAreaHeight;
       autoFitScale = baseScale;
       scale = baseScale * layoutScale * this.displayScale * this.focus.zoom;
+      // 壁纸满幅：桌面上不许有空边。舞台缩放（86% 之类）会把画布缩到视口里侧，
+      // 这里按"画布至少盖满视口"补一个最小倍数，构图不变、只是不留缝。
+      // 直接看 body 上的类，不依赖主进程什么时候把开关送进来（首帧就要是对的）。
+      const coverWallpaper = this.coverViewport
+        || (typeof document !== 'undefined'
+          && document.body?.classList?.contains('is-wallpaper-fullbleed'));
+      if (coverWallpaper) {
+        const unitsW = Number(internal?.originalWidth) || 8000;
+        const unitsH = Number(internal?.originalHeight) || 8000;
+        const cover = Math.max(width / (unitsW * scale), height / (unitsH * scale), 1);
+        if (cover > 1.0005) {
+          scale *= cover;
+          autoFitScale *= cover;
+        }
+      }
       const renderedWidth = rotatedWidth * scale;
       const renderedHeight = rotatedHeight * scale;
       const rotatedOffsetX = (cos * (localCenterX - pivotX) - sin * (localCenterY - pivotY)) * scale;
       const rotatedOffsetY = (sin * (localCenterX - pivotX) + cos * (localCenterY - pivotY)) * scale;
-      // 横向对齐的是"她本人可见包围盒的中心"，不是模型原点。
-      // 模型原点和它的可见内容并不重合（实测包围盒中心比原点还偏左约 61px），
-      // 只把原点摆到 50% 会让整个人看起来偏左。这里先把原点反推一步：
+      // 横向对齐的是"她本人"的可见范围中心，不是模型原点，也不是整张画面。
       //   centerX = positionX + rotatedOffsetX  →  positionX = 目标 - rotatedOffsetX
-      // frameAnchorX 默认 0.5，也就是正中对齐；用户拖动时再叠 focus.x。
+      // frameAnchorX 默认 0.5；但几何中心 ≠ 视觉重心（头发/裙摆/翅膀常把包围盒
+      // 往一侧拉，实测人物实际重心比几何中心偏右约 18% 画宽），所以主页默认
+      // 再往左收一点，让"她"看起来站在正中。用户拖动时再叠 focus.x。
       const anchorX = this.frameAnchorX;
-      const positionX = width * anchorX - rotatedOffsetX + this.focus.x * width;
+      const visualNudge = this.frameMode === 'game' ? -STAGE_VISUAL_NUDGE : 0;
+      const positionX = width * (anchorX + visualNudge) - rotatedOffsetX + this.focus.x * width;
       // 纵向保留原来的构图：她的身高（脚落在画面下缘附近）是这套相机的关键。
       let positionY = height * 0.46 - offsetY * height + this.focus.y * height;
       // The game happily crops the top of her hair on a tall phone screen. On a
@@ -763,6 +904,8 @@ export class Live2DActor {
       this.scheduleLayerRotation();
       this.scheduleFit();
       this.ready = true;
+      // 加载期间主线程忙，第一次量的刷新率可能被漏帧影响；这里空闲了再校准一次。
+      this.measureRefreshRate();
       this.emit('ready', character.name);
       return true;
     } catch (error) {
@@ -1107,6 +1250,9 @@ export class Live2DActor {
   }
 
   async playMotion(group, { loop = false, priority = 3, index = 0, fade = null } = {}) {
+    // 单次动作（点她、切换、表情）必须满帧跑完，否则动作本身被降帧切碎，
+    // 看起来就是"卡"。循环动作（HomeIdle 呼吸）不刷新，降帧照旧生效。
+    if (!loop) this.markBusy();
     return this.startMotion(group, index, { loop, priority, fade });
   }
 
@@ -1665,8 +1811,10 @@ export class Live2DActor {
     const core = this.model?.internalModel?.coreModel;
     const data = core?._model?.drawables;
     if (!core?.getDrawableCount || !data?.opacities) return;
-    // 用户选择「显示背景」时什么都不做（模型自己的动画会恢复部件透明度）。
-    if (this.showBackdrop) return;
+    // 用户选择「显示背景」时不隐藏，但**仍然要把背景索引算出来**：
+    // 主页构图需要排除背景层来量"她本人"的包围盒（否则中心被带偏，人物看着偏右）。
+    // 只是不把它们写进 opacities 而已。
+    const keepVisible = Boolean(this.showBackdrop);
     // 很多角色的模型里烤了一整张“背景/相框”图层（EF_bg_*、EF_background_*、带错字的
     // EF_ackground_* …）。游戏里只在技能演出时露出来，摆到桌面上就是一整块矩形底。
     const BACKDROP = /^(?:ef[_-])?(?:bg|ackground|background|backdrop|ground|grass|sky|cloud|kumo|moya|stage|frame|window|tree|shadow|back$)/i;
@@ -1709,11 +1857,12 @@ export class Live2DActor {
       for (const index of hiddenPartIndices) parts.add(index);
       this.backdropParts = [...parts].filter((index) => Number.isInteger(index) && index >= 0);
       // 背景层被藏掉之后可见范围会变小，重新适配一次，别让她缩在角落里。
-      if (this.backdropIndices.length) {
+      if (!keepVisible && this.backdropIndices.length) {
         const refit = () => { try { this.fit(); } catch { /* not ready */ } };
         if (typeof requestAnimationFrame === 'function') requestAnimationFrame(refit);
       }
     }
+    if (keepVisible) return;
     for (const index of this.backdropIndices) {
       // These are the painted rectangular "back" layers baked into a few newer
       // character models. The game only reveals them during skill effects; on
@@ -1818,6 +1967,104 @@ export class Live2DActor {
   /** 标记"有动静"，紧接着的几秒保持满帧。 */
   markBusy() {
     this.lastBusyAt = performance.now();
+    // 冻结状态下任何交互都要立刻解冻，不能等 watchdog。
+    if (this.frozenNow) this.thaw();
+  }
+
+  /** 让外部把"是否正在放歌"告诉 live2d；返回 true 时禁止冻结。 */
+  setPlayingProbe(probe) {
+    this.playingProbe = typeof probe === 'function' ? probe : null;
+  }
+
+  /**
+   * 数一下屏幕刷新率。
+   *
+   * 这一步是"卡顿"的关键：Pixi 的 ticker.maxFPS 是用取模补偿来跳帧的，
+   * 只有 maxFPS 能整除刷新率时才出帧均匀。144Hz 屏上设 60fps 会得到
+   * 20.7ms / 13.8ms 交替（实测平均 47fps、标准差 8ms），看起来就是一顿一顿。
+   * 所以所有帧率都要换算成"刷新率 ÷ 整数"。
+   */
+  measureRefreshRate(frames = 40) {
+    if (typeof requestAnimationFrame !== 'function') return;
+    const times = [];
+    const tick = (t) => {
+      times.push(t);
+      if (times.length < frames) { requestAnimationFrame(tick); return; }
+      const gaps = [];
+      for (let i = 1; i < times.length; i += 1) gaps.push(times[i] - times[i - 1]);
+      gaps.sort((a, b) => a - b);
+      // 直接取最小/中位数都不可靠：
+      //   最小值会被时间戳抖动骗到（量出 156Hz 其实是 144Hz）；
+      //   中位数会被启动期漏帧拉低（量出 71Hz 其实是 145Hz）。
+      // 做法：以最小间隔为基准，先去掉明显漏帧（>1.6 倍）的样本，再取中位数。
+      const base = gaps[0] || 0;
+      if (!base) return;
+      const clean = gaps.filter((gap) => gap <= base * 1.6);
+      const median = clean[Math.floor(clean.length / 2)] || base;
+      if (median > 0) this.refreshHz = Math.round((1000 / median) * 10) / 10;
+    };
+    requestAnimationFrame(tick);
+  }
+
+  /** 把目标帧率吸附到刷新率的整数分频上，出帧才均匀。 */
+  paceFps(target) {
+    const want = Number(target) || 0;
+    if (want <= 0) return 0;
+    const hz = this.refreshHz;
+    if (!hz || hz < 20) return want;
+    const divisor = Math.max(1, Math.round(hz / want));
+    return Math.round((hz / divisor) * 100) / 100;
+  }
+
+  /** 现在该不该冻结：只在"真的没人看"的时候成立。 */
+  shouldFreeze(now = performance.now()) {
+    if (!this.active || !this.app) return false;
+    if (!this.freezeAfterMs) return false;
+    if (this.frozenNow) return true;
+    if (this.coverFps) return false;          // 已被遮挡降帧接管，别再叠一层
+    if (this.audioActive) return false;       // 正在出声：口型要跟着动
+    if (this.playingProbe?.()) return false;  // 正在放歌：同样要动
+    if (this.memoryMode || this.monologueMode) return false;
+    // 回忆 / 独白 / 预览 / 换人过场都要保持流畅。
+    if (['memory', 'memory-end', 'monologue', 'preview', 'expression', 'in', 'loop', 'out', 'exit'].includes(this.phase)) {
+      return false;
+    }
+    return now - (this.lastBusyAt || 0) > this.freezeAfterMs;
+  }
+
+  freeze() {
+    if (this.frozenNow || !this.app) return;
+    this.frozenNow = true;
+    try { this.app.ticker.stop(); } catch { /* not ready */ }
+    this.startFreezeWatchdog();
+  }
+
+  thaw() {
+    if (!this.frozenNow) return;
+    this.frozenNow = false;
+    this.stopFreezeWatchdog();
+    try { if (this.active && this.app) this.app.ticker.start(); } catch { /* not ready */ }
+  }
+
+  /**
+   * ticker 停掉之后 frameTick 不再运行，没人能判断"该不该解冻"。
+   * 用一个 1s 的轻量定时器看着：条件不再成立就 thaw，代价可以忽略。
+   */
+  startFreezeWatchdog() {
+    if (this.freezeWatchdog) return;
+    this.freezeWatchdog = setInterval(() => {
+      if (!this.frozenNow) return;
+      if (this.shouldFreeze(performance.now())) return;
+      this.lastBusyAt = performance.now();
+      this.thaw();
+    }, 1000);
+    this.freezeWatchdog.unref?.();
+  }
+
+  stopFreezeWatchdog() {
+    if (!this.freezeWatchdog) return;
+    clearInterval(this.freezeWatchdog);
+    this.freezeWatchdog = 0;
   }
 
   /**
@@ -1827,6 +2074,12 @@ export class Live2DActor {
   applyIdleFps(now) {
     const ticker = this.app?.ticker;
     if (!ticker) return;
+    // 先看要不要直接冻结——比"降到几帧"更省，静止的壁纸完全不重绘。
+    if (this.shouldFreeze(now)) {
+      this.freeze();
+      return;
+    }
+    if (this.frozenNow) this.thaw();
     // 注意：不能要求 phase === 'idle'。角色平时播的是 HomeIdle 循环，
     // phase 一直是 'action'，那样降帧永远不生效，等于全速空转。
     // 只按"多久没有交互/一次性动作"来判断；回忆与独白需要满帧，排除掉。
@@ -1834,8 +2087,27 @@ export class Live2DActor {
       && !this.memoryMode
       && !this.monologueMode;
     // 被别的窗口盖住时（coverFps 有值）优先降到最低，用户反正看不见。
-    const target = this.coverFps || (idle ? this.idleFps : this.maxFPS);
+    // 帧率吸附到刷新率的整数分频，出帧才均匀（见 initRenderer 里的说明）。
+    const target = this.paceFps(this.coverFps || (idle ? this.idleFps : this.maxFPS));
     if (ticker.maxFPS !== target) ticker.maxFPS = target;
+  }
+
+  /** 目标帧率 → 最接近"刷新率 ÷ 整数"的帧率（Pixi 的节流器只有整除时才均匀）。 */
+  renderDivisor(target) {
+    const want = Number(target) || 0;
+    if (want <= 0) return 1;
+    const hz = this.refreshHz;
+    if (!hz || hz < 20) return 1;
+    return Math.max(1, Math.round(hz / want));
+  }
+
+  /** 见 renderDivisor：返回吸附后的帧率绝对值。 */
+  paceFps(target) {
+    const want = Number(target) || 0;
+    if (want <= 0) return 0;
+    const hz = this.refreshHz;
+    if (!hz || hz < 20) return want;
+    return Math.round((hz / this.renderDivisor(want)) * 100) / 100;
   }
 
   frameTick(now = performance.now()) {
@@ -1913,6 +2185,9 @@ export class Live2DActor {
     this.ready = false;
     this.active = false;
     this.loadToken += 1;
+    this.stopFreezeWatchdog();
+    try { this.app?.ticker?.stop(); } catch { /* not ready */ }
+    this.frozenNow = false;
     this.clearMotionTimer();
     clearTimeout(this.layerTimer);
     this.layerTimer = 0;

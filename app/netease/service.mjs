@@ -31,6 +31,8 @@ import {
   fetchProfile,
   fetchPlaylistWithLogin,
   identityFor,
+  fetchAlbumWithLogin,
+  listMyAlbums,
   listMyPlaylists,
   neteaseLoginConfig,
   publicBinding,
@@ -405,6 +407,50 @@ export function createNeteaseService({ dataDir }) {
     });
   }
 
+  /** 收藏的专辑（和歌单一样走登录态，封面同样过代理）。 */
+  async function handleAlbums(url) {
+    const doc = await requireBinding();
+    const identity = await identityForBinding(doc);
+    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 60));
+    const offset = Math.max(0, Number(url.searchParams.get('offset')) || 0);
+    const albums = await listMyAlbums(identity, doc.uid, { limit, offset });
+    return json(200, {
+      ok: true,
+      albums: albums.map((item) => ({ ...item, cover: coverProxy(item.cover) })),
+      total: albums.length,
+    });
+  }
+
+  /** 专辑详情：曲目列表。login.mjs 里的 fetchAlbumWithLogin 只给 trackIds，
+   *  这里再补一轮曲目元数据，返回形状与歌单详情一致，前端可以共用同一套渲染。 */
+  async function handleAlbum(url) {
+    const id = String(url.searchParams.get('id') || '').trim();
+    if (!/^\d+$/.test(id)) return json(400, { ok: false, error: '缺少合法的专辑 id。' });
+    const doc = await requireBinding();
+    const identity = await identityForBinding(doc);
+    const album = await fetchAlbumWithLogin(identity, id);
+    const ids = Array.isArray(album.trackIds) ? album.trackIds : [];
+    const details = ids.length ? await fetchSongDetails(ids) : [];
+    const byId = new Map(details.map((song) => [String(song.id), song]));
+    const tracks = ids
+      .map((trackId) => byId.get(String(trackId)))
+      .filter(Boolean)
+      .map(shapeTrack);
+    return json(200, {
+      ok: true,
+      collection: {
+        id: String(album.id || id),
+        kind: 'album',
+        title: album.name || '网易云专辑',
+        cover: coverProxy(album.cover || ''),
+        creator: album.artist || '网易云音乐',
+        description: album.description || '',
+        trackCount: Number(album.trackCount) || tracks.length,
+      },
+      tracks: tracks.map((track) => ({ ...track, cover: coverProxy(track.cover) })),
+    });
+  }
+
   async function handlePlaylist(url) {
     const id = String(url.searchParams.get('id') || '').trim();
     if (!/^\d+$/.test(id)) return json(400, { ok: false, error: '缺少合法的歌单 id。' });
@@ -555,6 +601,8 @@ export function createNeteaseService({ dataDir }) {
       if (action === '/logout' && request.method === 'POST') return await handleLogout();
       if (action === '/refresh' && request.method === 'GET') return await handleRefresh();
       if (action === '/playlists' && request.method === 'GET') return await handlePlaylists();
+    if (action === '/albums' && request.method === 'GET') return await handleAlbums(url);
+    if (action === '/album' && request.method === 'GET') return await handleAlbum(url);
       if (action === '/playlist' && request.method === 'GET') return await handlePlaylist(url);
       if (action === '/search' && request.method === 'GET') return await handleSearch(url);
       if (action === '/lyric' && request.method === 'GET') return await handleLyric(url);

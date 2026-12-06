@@ -11,9 +11,11 @@
  *   attached / heartbeat / mousemove / mousedown / mouseup / mousewheel
  *   explorer-restarted / reasserted / detached / error
  *
- * 为什么鼠标要转发：窗口挂到壁纸层之后位于桌面图标下面，真实光标的位置由图标层接收，
- * Chromium 自己的 hover 状态会被不断重置，所以由 helper 用低级鼠标钩子读出物理像素坐标，
- * 主进程换算成 DIP 后用 webContents.sendInputEvent 注入——交互（点她说话、拖动画面）因此保留。
+ * 状态机：
+ *   off → attaching → on → detaching → off（失败时 degraded）
+ * `desired` 表示用户意图，`attached` 表示 helper 已经真正挂上。
+ * 所有入口只调用 setEnabled()，由同一条队列串行执行；退出必须等 helper 的 detached，
+ * 不能在 SetParent 还没恢复时就把窗口 show/maximize——那正是"主窗口和壁纸都不出现"的根因。
  */
 
 const { spawn, spawnSync } = require('node:child_process');
@@ -28,7 +30,9 @@ const CSC_CANDIDATES = [
 const HEARTBEAT_TIMEOUT_MS = 15_000;
 const ATTACH_RETRY_DELAY_MS = 2500;
 const CRASH_LOOP_THRESHOLD = 3;
-const DETACH_GRACE_MS = 4000;
+const ATTACH_TIMEOUT_MS = 6000;
+const DETACH_TIMEOUT_MS = 1600;
+const TRANSITION_TIMEOUT_MS = 9000;
 
 function createWallpaperController({
   app,
@@ -36,10 +40,15 @@ function createWallpaperController({
   getWindow,          // () => BrowserWindow | null
   getStore,           // () => { get(key, fallback), set(key, value) }
   helperDir,          // 编译产物与日志的目录（app.getPath('userData')/tools/wallpaper）
+  getUiScale = () => 100, // () => 界面缩放百分比（页面缩放 = 倍率 / 100）
   log = console,
 } = {}) {
   let helper = null;
+  let helperToken = 0;
   let attached = false;
+  let parented = false;
+  let phase = 'off';
+  let desired = false;
   let mode = '';
   let lastError = '';
   let heartbeatTimer = null;
@@ -48,10 +57,17 @@ function createWallpaperController({
   let degraded = false;
   let reattachTimer = null;
   let helperPath = '';
+  let intent = null;
+  let pumping = false;
   /** 等 helper 回 hit 的回调队列（FIFO，和 ssh 的 stdin 顺序一致）。 */
   const hitQueue = [];
   /** 等 helper 回 cover 的回调队列。 */
   const coverQueue = [];
+  /** 等 helper 回 foreground 的回调队列。 */
+  const foregroundQueue = [];
+  const attachWaiters = new Set();
+  const detachWaiters = new Set();
+  const transitionWaiters = new Set();
 
   const store = () => (typeof getStore === 'function' ? getStore() : { get: () => undefined, set: () => {} });
 
@@ -62,6 +78,8 @@ function createWallpaperController({
   function forwardMouse() {
     return store().get('wallpaper_forward_mouse', true) !== false;
   }
+
+  desired = enabled();
 
   /** 用系统自带的 csc 编译 helper（只编译一次，产物留在数据目录）。 */
   function ensureHelper() {
@@ -88,7 +106,9 @@ function createWallpaperController({
 
   function report() {
     return {
-      enabled: enabled(),
+      desired,
+      enabled: desired,
+      phase,
       attached,
       mode,
       forwardMouse: forwardMouse(),
@@ -150,6 +170,34 @@ function createWallpaperController({
     });
   }
 
+  /**
+   * Ask the helper what window is currently in the foreground. The presentation
+   * guard uses `covering` to tell whether the wallpaper is actually being looked at.
+   * Returns null when the helper is not attached (caller treats it as "unknown").
+   */
+  function probeForeground(timeout = 1200) {
+    return new Promise((resolve) => {
+      if (!helper || !attached) { resolve(null); return; }
+      const done = (event) => resolve(event && typeof event.covering === 'boolean' ? event : null);
+      foregroundQueue.push(done);
+      try {
+        helper.stdin.write('foreground\n');
+      } catch {
+        const index = foregroundQueue.indexOf(done);
+        if (index >= 0) foregroundQueue.splice(index, 1);
+        resolve(null);
+        return;
+      }
+      setTimeout(() => {
+        const index = foregroundQueue.indexOf(done);
+        if (index >= 0) {
+          foregroundQueue.splice(index, 1);
+          resolve(null);
+        }
+      }, timeout).unref?.();
+    });
+  }
+
   function hwndOf(window) {
     if (!window || window.isDestroyed()) return 0;
     // Electron 的 getNativeWindowHandle() 返回小端序句柄缓冲。
@@ -166,11 +214,65 @@ function createWallpaperController({
     app.emit('wallpaper:state', report());
   }
 
+  function settleTransitionWaiters() {
+    for (const waiter of [...transitionWaiters]) {
+      const done = phase === 'degraded'
+        || (waiter.target === true && phase === 'on')
+        || (waiter.target === false && phase === 'off');
+      if (!done) continue;
+      transitionWaiters.delete(waiter);
+      clearTimeout(waiter.timer);
+      waiter.resolve(report());
+    }
+  }
+
+  function settleAttachWaiters(ok) {
+    for (const waiter of [...attachWaiters]) {
+      attachWaiters.delete(waiter);
+      clearTimeout(waiter.timer);
+      waiter.resolve(ok);
+    }
+  }
+
+  function settleDetachWaiters(ok) {
+    for (const waiter of [...detachWaiters]) {
+      detachWaiters.delete(waiter);
+      clearTimeout(waiter.timer);
+      waiter.resolve(ok);
+    }
+  }
+
+  function waitAttached(timeout) {
+    return new Promise((resolve) => {
+      const waiter = { resolve, timer: 0 };
+      waiter.timer = setTimeout(() => {
+        attachWaiters.delete(waiter);
+        resolve(false);
+      }, timeout);
+      attachWaiters.add(waiter);
+    });
+  }
+
+  function waitDetached(timeout) {
+    return new Promise((resolve) => {
+      const waiter = { resolve, timer: 0 };
+      waiter.timer = setTimeout(() => {
+        detachWaiters.delete(waiter);
+        resolve(false);
+      }, timeout);
+      detachWaiters.add(waiter);
+    });
+  }
+
   /**
    * 物理像素 → 页面坐标。
    *
    * 主进程用 `force-device-scale-factor=1` 启动 Chromium，所以页面 CSS 像素 = 屏幕物理像素；
    * 不能再用 `screen.screenToDipPoint`（它按系统 125% 再除一次，落点会缩到屏幕中部）。
+   *
+   * 界面缩放（设置里的「界面缩放」）会改 Chromium 的页面缩放，此时页面的 CSS 视口
+   * 比窗口小：sendInputEvent 的 x/y 是**页面坐标**，所以要再除一次倍率，
+   * 否则放大后点击会落在偏右下、越界的地方（实测 150% 时 (200,150) 会变成 (133,100)）。
    */
   function injectMouse(event) {
     const window = getWindow();
@@ -182,13 +284,18 @@ function createWallpaperController({
       const display = screen.getDisplayMatching(window.getBounds());
       scale = display?.scaleFactor || 1;
     } catch { scale = 1; }
+    let zoom = 1;
+    try {
+      const percent = Number(typeof getUiScale === 'function' ? getUiScale() : getUiScale);
+      if (Number.isFinite(percent) && percent > 0) zoom = Math.min(2.5, Math.max(0.6, percent / 100));
+    } catch { zoom = 1; }
     const bounds = window.getContentBounds();
     const originX = Math.round(bounds.x * scale);
     const originY = Math.round(bounds.y * scale);
-    const width = Math.round(bounds.width * scale);
-    const height = Math.round(bounds.height * scale);
-    const x = Math.round(event.x - originX);
-    const y = Math.round(event.y - originY);
+    const width = Math.round((bounds.width * scale) / zoom);
+    const height = Math.round((bounds.height * scale) / zoom);
+    const x = Math.round((event.x - originX) / zoom);
+    const y = Math.round((event.y - originY) / zoom);
     if (x < 0 || y < 0 || x > width || y > height) return;
     const type = event.event === 'mousedown' ? 'mouseDown'
       : event.event === 'mouseup' ? 'mouseUp'
@@ -221,26 +328,35 @@ function createWallpaperController({
       if (Date.now() - lastEventAt > HEARTBEAT_TIMEOUT_MS) {
         log.warn('[wallpaper] helper 心跳超时，重启');
         killHelper();
-        scheduleReattach();
+        if (desired) {
+          if (!noteFailure()) scheduleReattach();
+        } else {
+          phase = 'off';
+          broadcast('wallpaper:state', report());
+        }
       }
     }, 5000);
     heartbeatTimer.unref?.();
   }
 
   function killHelper() {
-    if (!helper) return;
+    helperToken += 1;
     const child = helper;
     helper = null;
     attached = false;
     stopHeartbeat();
-    try { child.kill(); } catch { /* 已经退出 */ }
+    if (child) {
+      try { child.kill(); } catch { /* 已经退出 */ }
+    }
   }
 
   function scheduleReattach() {
-    if (degraded || reattachTimer || !enabled()) return;
+    if (degraded || reattachTimer || !desired) return;
     reattachTimer = setTimeout(() => {
       reattachTimer = null;
-      attach();
+      if (!desired || degraded || phase === 'detaching' || phase === 'off') return;
+      intent = true;
+      void pump();
     }, ATTACH_RETRY_DELAY_MS);
     reattachTimer.unref?.();
   }
@@ -250,8 +366,11 @@ function createWallpaperController({
     if (failures >= CRASH_LOOP_THRESHOLD) {
       degraded = true;
       lastError = '壁纸模式连续失败，已自动关闭';
+      desired = false;
       store().set('wallpaper_mode', false);
+      phase = 'degraded';
       broadcast('wallpaper:state', report());
+      settleTransitionWaiters();
       log.error('[wallpaper] 连续失败，关闭壁纸模式');
       return true;
     }
@@ -266,17 +385,22 @@ function createWallpaperController({
     switch (event.event) {
       case 'attached':
         attached = true;
+        parented = true;
         mode = event.mode || 'classic';
         lastError = '';
         failures = 0;
+        settleAttachWaiters(true);
         broadcast('wallpaper:state', report());
         break;
       case 'reasserted':
         attached = true;
+        parented = true;
         broadcast('wallpaper:state', report());
         break;
       case 'detached':
         attached = false;
+        parented = false;
+        settleDetachWaiters(true);
         broadcast('wallpaper:state', report());
         break;
       case 'explorer-restarted':
@@ -291,6 +415,11 @@ function createWallpaperController({
         if (pending) pending(event);
         break;
       }
+      case 'foreground': {
+        const pending = foregroundQueue.shift();
+        if (pending) pending(event);
+        break;
+      }
       case 'mousemove':
       case 'mousedown':
       case 'mouseup':
@@ -301,10 +430,13 @@ function createWallpaperController({
         lastError = event.message || 'helper 报错';
         if (event.message === 'window-destroyed') {
           killHelper();
-          attached = false;
+          phase = 'off';
+          settleAttachWaiters(false);
+          settleDetachWaiters(false);
         } else if (!attached) {
           killHelper();
-          if (!noteFailure()) scheduleReattach();
+          settleAttachWaiters(false);
+          if (desired && !noteFailure()) scheduleReattach();
         }
         broadcast('wallpaper:state', report());
         break;
@@ -313,34 +445,32 @@ function createWallpaperController({
     }
   }
 
-  function attach() {
-    if (!enabled()) return { ok: false, error: '壁纸模式没有打开' };
-    if (helper) return { ok: true, already: true, ...report() };
+  function spawnHelper(exe) {
     const window = getWindow();
-    if (!window || window.isDestroyed()) return { ok: false, error: '主窗口还没准备好' };
-    let exe;
-    try {
-      exe = ensureHelper();
-    } catch (error) {
-      lastError = String(error.message || error);
-      degraded = true;
-      store().set('wallpaper_mode', false);
-      broadcast('wallpaper:state', report());
-      return { ok: false, error: lastError };
+    if (!window || window.isDestroyed()) {
+      lastError = '主窗口还没准备好';
+      return false;
     }
     const hwnd = hwndOf(window);
-    if (!hwnd) return { ok: false, error: '拿不到窗口句柄' };
+    if (!hwnd) {
+      lastError = '拿不到窗口句柄';
+      return false;
+    }
     const args = ['attach', '--hwnd', String(hwnd), '--zguard'];
     if (forwardMouse()) args.push('--forward-mouse');
-    lastEventAt = Date.now();
+    let child;
     try {
-      helper = spawn(exe, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+      child = spawn(exe, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     } catch (error) {
       lastError = String(error.message || error);
-      return { ok: false, error: lastError };
+      return false;
     }
+    helper = child;
+    const token = ++helperToken;
+    lastEventAt = Date.now();
     let buffered = '';
-    helper.stdout.on('data', (chunk) => {
+    child.stdout.on('data', (chunk) => {
+      if (token !== helperToken) return;
       buffered += chunk.toString();
       let index = buffered.indexOf('\n');
       while (index !== -1) {
@@ -350,65 +480,172 @@ function createWallpaperController({
         index = buffered.indexOf('\n');
       }
     });
-    helper.stderr.on('data', (chunk) => log.warn('[wallpaper] helper stderr:', chunk.toString().trim()));
-    helper.on('error', (error) => {
+    child.stderr.on('data', (chunk) => log.warn('[wallpaper] helper stderr:', chunk.toString().trim()));
+    child.on('error', (error) => {
+      if (token !== helperToken) return;
       lastError = String(error.message || error);
       helper = null;
       attached = false;
+      settleAttachWaiters(false);
+      settleDetachWaiters(false);
       broadcast('wallpaper:state', report());
+      if (desired && phase !== 'detaching' && !noteFailure()) scheduleReattach();
     });
-    helper.on('exit', (code) => {
+    child.on('exit', (code) => {
+      if (token !== helperToken) return;
       helper = null;
       attached = false;
       stopHeartbeat();
+      settleAttachWaiters(false);
+      settleDetachWaiters(false);
       broadcast('wallpaper:state', report());
-      if (!enabled() || degraded) return;
+      if (!desired || degraded || phase === 'detaching' || phase === 'off') return;
       log.warn(`[wallpaper] helper 退出（code ${code}）`);
       if (!noteFailure()) scheduleReattach();
     });
     startHeartbeat();
-    return { ok: true, starting: true, ...report() };
+    return true;
   }
 
-  function detach() {
-    const child = helper;
-    helper = null;
-    attached = false;
-    stopHeartbeat();
-    if (reattachTimer) {
-      clearTimeout(reattachTimer);
-      reattachTimer = null;
+  async function runDetachHelper(hwnd, timeout) {
+    if (!hwnd) return false;
+    let exe;
+    try { exe = ensureHelper(); } catch { return false; }
+    return new Promise((resolve) => {
+      let child;
+      try {
+        child = spawn(exe, ['detach', '--hwnd', String(hwnd)], { stdio: 'ignore', windowsHide: true });
+      } catch {
+        resolve(false);
+        return;
+      }
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch { /* 已经退出 */ }
+        resolve(false);
+      }, timeout);
+      child.on('error', () => { clearTimeout(timer); resolve(false); });
+      child.on('exit', (code) => { clearTimeout(timer); resolve(code === 0); });
+    });
+  }
+
+  async function transitionOn() {
+    if (helper && attached) {
+      phase = 'on';
+      broadcast('wallpaper:state', report());
+      return;
     }
-    if (child) {
-      try { child.stdin.write('detach\n'); } catch { /* 管道已关 */ }
-      setTimeout(() => { try { child.kill(); } catch { /* 已退出 */ } }, DETACH_GRACE_MS).unref?.();
-    }
+    if (helper) killHelper();
+    phase = 'attaching';
     broadcast('wallpaper:state', report());
-    return { ok: true, ...report() };
+    let exe;
+    try {
+      exe = ensureHelper();
+    } catch (error) {
+      lastError = String(error.message || error);
+      if (!noteFailure()) scheduleReattach();
+      broadcast('wallpaper:state', report());
+      return;
+    }
+    if (!spawnHelper(exe)) {
+      if (!noteFailure()) scheduleReattach();
+      broadcast('wallpaper:state', report());
+      return;
+    }
+    const ok = await waitAttached(ATTACH_TIMEOUT_MS);
+    if (!ok) {
+      killHelper();
+      lastError = lastError || '壁纸 helper 没有响应';
+      if (!noteFailure()) scheduleReattach();
+      broadcast('wallpaper:state', report());
+      return;
+    }
+    failures = 0;
+    lastError = '';
+    phase = 'on';
+    broadcast('wallpaper:state', report());
   }
 
-  /** 用户开关：写偏好并立即生效（attach/detach 是运行时操作，不用重启）。 */
-  function setEnabled(value, options = {}) {
+  async function transitionOff() {
+    if (!helper && !parented) {
+      phase = 'off';
+      broadcast('wallpaper:state', report());
+      return;
+    }
+    phase = 'detaching';
+    broadcast('wallpaper:state', report());
+    const hwnd = hwndOf(getWindow());
+    let ok = false;
+    if (helper) {
+      const pending = waitDetached(DETACH_TIMEOUT_MS);
+      try { helper.stdin.write('detach\n'); } catch { /* 管道已关 */ }
+      ok = await pending;
+    }
+    if (!ok) {
+      killHelper();
+      lastError = '壁纸 helper 没有确认退出，尝试直接恢复窗口';
+      ok = await runDetachHelper(hwnd, 3000);
+    }
+    if (ok) {
+      parented = false;
+      lastError = '';
+    } else if (!lastError) {
+      lastError = '窗口没能从壁纸层退出';
+    }
+    attached = false;
+    phase = 'off';
+    broadcast('wallpaper:state', report());
+  }
+
+  async function pump() {
+    if (pumping) return;
+    pumping = true;
+    try {
+      while (intent !== null) {
+        const target = intent;
+        intent = null;
+        if (target) await transitionOn();
+        else await transitionOff();
+        settleTransitionWaiters();
+      }
+    } finally {
+      pumping = false;
+      settleTransitionWaiters();
+    }
+  }
+
+  /**
+   * 用户开关：写偏好并串行执行状态过渡。
+   * 返回的 Promise 在到达目标终态（或 degraded / 超时）后 resolve。
+   */
+  function setEnabled(value) {
     const next = Boolean(value);
+    desired = next;
     store().set('wallpaper_mode', next);
     if (next) {
       degraded = false;
       failures = 0;
-      if (options.forwardMouse !== undefined) store().set('wallpaper_forward_mouse', Boolean(options.forwardMouse));
-      const result = attach();
-      broadcast('wallpaper:state', report());
-      return result;
+      lastError = '';
     }
-    const result = detach();
-    return result;
+    intent = next;
+    broadcast('wallpaper:state', report());
+    const promise = new Promise((resolve) => {
+      const waiter = { target: next, resolve, timer: 0 };
+      waiter.timer = setTimeout(() => {
+        if (!transitionWaiters.has(waiter)) return;
+        transitionWaiters.delete(waiter);
+        resolve({ ...report(), error: lastError || '切换超时' });
+      }, TRANSITION_TIMEOUT_MS);
+      transitionWaiters.add(waiter);
+    });
+    void pump();
+    return promise;
   }
 
   function setForwardMouse(value) {
     store().set('wallpaper_forward_mouse', Boolean(value));
+    // helper 常驻钩子，切换时只改标志位，不必重挂窗口。
     if (helper) {
-      // helper 的参数只在启动时读，所以要重挂一次。
-      detach();
-      setTimeout(() => { if (enabled()) attach(); }, 600).unref?.();
+      try { helper.stdin.write(`forward ${value ? 1 : 0}\n`); } catch { /* 管道已关 */ }
     }
     broadcast('wallpaper:state', report());
     return report();
@@ -420,20 +657,26 @@ function createWallpaperController({
       clearTimeout(reattachTimer);
       reattachTimer = null;
     }
+    intent = null;
     killHelper();
+    settleAttachWaiters(false);
+    settleDetachWaiters(false);
   }
 
   return {
     report,
-    attach,
-    detach,
+    attach: () => setEnabled(true),
+    detach: () => setEnabled(false),
     setEnabled,
     setForwardMouse,
     dispose,
     probeCursor,
     probeCover,
+    probeForeground,
     isAttached: () => attached,
     isEnabled: enabled,
+    phase: () => phase,
+    desired: () => desired,
   };
 }
 

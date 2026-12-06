@@ -247,7 +247,7 @@ export function createLibrary({ publicDir, dataDir, version }) {
         case 'POST test': return json(200, await petDialogue.testConnection(character, { signal }));
         case 'GET voice-status':
           await petVoice.probe();
-          return json(200, petVoice.status(characterId));
+          return json(200, await petVoice.status(characterId));
         case 'GET prompt':
           return json(200, {
             prompt: petDialogue.systemPromptFor(characterId, character.name || ''),

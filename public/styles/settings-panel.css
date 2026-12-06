@@ -1,0 +1,468 @@
+/* Shared settings panel structure. Both hosts theme it through CSS variables:
+ * the main window maps them to the paper UI, the standalone window to its
+ * dark glass window. Keep layout here so the two surfaces cannot drift. */
+
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  color: var(--settings-ink, var(--echo-ink, #2c2018));
+  font-family: inherit;
+}
+
+.settings-panel__tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 0 0 10px;
+  border-bottom: 1px solid var(--settings-line, var(--echo-line, rgba(58, 38, 25, .16)));
+}
+
+.settings-panel__tab {
+  position: relative;
+  padding: 7px 13px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  color: var(--settings-ink-dim, var(--echo-muted, #7b6a58));
+  font-size: calc(12px * var(--font-scale, 1));
+  letter-spacing: .08em;
+  transition: color .15s ease, background .15s ease, border-color .15s ease;
+}
+
+.settings-panel__tab:hover {
+  color: var(--settings-ink, var(--echo-ink, #2c2018));
+  background: var(--settings-hover, rgba(122, 46, 52, .07));
+}
+
+.settings-panel__tab.is-active {
+  color: var(--settings-accent-ink, var(--echo-wine, #7a2e34));
+  border-color: var(--settings-line-strong, var(--echo-line, rgba(58, 38, 25, .24)));
+  background: var(--settings-tab-active, rgba(255, 253, 248, .72));
+}
+
+.settings-panel__body {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.settings-panel__pane[hidden] {
+  display: none;
+}
+
+.settings-panel__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 13px 4px;
+  border-bottom: 1px solid var(--settings-line-soft, rgba(58, 38, 25, .1));
+}
+
+.settings-panel__pane > .settings-panel__row:last-of-type {
+  border-bottom: 0;
+}
+
+.settings-panel__copy {
+  min-width: 0;
+}
+
+.settings-panel__copy strong {
+  display: block;
+  font-size: calc(13px * var(--font-scale, 1));
+  font-weight: 600;
+  letter-spacing: .02em;
+}
+
+.settings-panel__copy p {
+  margin: 3px 0 0;
+  font-size: calc(11px * var(--font-scale, 1));
+  line-height: 1.5;
+  color: var(--settings-ink-dim, var(--echo-muted, #7b6a58));
+}
+
+.settings-panel__range {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: 0 0 auto;
+  min-width: 168px;
+}
+
+.settings-panel__range input[type="range"] {
+  flex: 1 1 auto;
+  min-width: 96px;
+  accent-color: var(--settings-accent, var(--echo-wine, #7a2e34));
+}
+
+.settings-panel__range output {
+  min-width: 42px;
+  text-align: right;
+  font-size: calc(11px * var(--font-scale, 1));
+  color: var(--settings-ink-dim, var(--echo-muted, #7b6a58));
+}
+
+.settings-panel__action {
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 0 13px;
+  border: 1px solid var(--settings-line-strong, var(--echo-line, rgba(58, 38, 25, .24)));
+  border-radius: 8px;
+  background: var(--settings-button, rgba(255, 253, 248, .7));
+  color: var(--settings-ink, var(--echo-ink, #2c2018));
+  font-size: calc(11.5px * var(--font-scale, 1));
+  transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+
+.settings-panel__action:hover {
+  border-color: var(--settings-accent, var(--echo-wine, #7a2e34));
+  color: var(--settings-accent-ink, var(--echo-wine, #7a2e34));
+}
+
+.settings-panel__action:disabled {
+  opacity: .42;
+  cursor: default;
+}
+
+.settings-panel__action--danger {
+  color: var(--settings-danger, #a83a46);
+  border-color: var(--settings-danger-line, rgba(168, 58, 70, .35));
+}
+
+.settings-panel__note {
+  margin: 0;
+  padding: 10px 4px;
+  font-size: calc(11px * var(--font-scale, 1));
+  color: var(--settings-ink-dim, var(--echo-muted, #7b6a58));
+}
+
+.settings-panel__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 4px 2px;
+  border-top: 1px solid var(--settings-line, var(--echo-line, rgba(58, 38, 25, .16)));
+}
+
+.settings-panel__version {
+  font-size: calc(10px * var(--font-scale, 1));
+  letter-spacing: .08em;
+  color: var(--settings-ink-dim, var(--echo-muted, #7b6a58));
+}
+
+.settings-shortcuts {
+  margin: 0;
+  padding: 4px 4px 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-shortcuts li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 10px;
+  border: 1px solid var(--settings-line-soft, rgba(58, 38, 25, .1));
+  border-radius: 8px;
+  font-size: calc(11px * var(--font-scale, 1));
+}
+
+.settings-shortcuts li.is-blocked {
+  border-color: var(--settings-danger-line, rgba(168, 58, 70, .35));
+  color: var(--settings-danger, #a83a46);
+}
+
+.settings-shortcuts kbd {
+  padding: 2px 6px;
+  border: 1px solid var(--settings-line-strong, var(--echo-line, rgba(58, 38, 25, .24)));
+  border-radius: 5px;
+  background: var(--settings-button, rgba(255, 253, 248, .7));
+  font-family: inherit;
+  font-size: calc(10px * var(--font-scale, 1));
+}
+
+@media (max-width: 720px) {
+  .settings-panel__row {
+    align-items: flex-start;
+    gap: 10px;
+  }
+  .settings-panel__range {
+    min-width: 132px;
+  }
+}
+
+/* ── 高保真音频页 ──────────────────────────────────────────────────── */
+
+.settings-panel__select {
+  flex: none;
+  min-width: 168px;
+  max-width: 260px;
+  padding: 7px 10px;
+  border: 1px solid var(--settings-line-strong, var(--echo-line, rgba(58, 38, 25, .24)));
+  border-radius: 8px;
+  background: var(--settings-button, rgba(255, 253, 248, .7));
+  color: var(--echo-ink, #3a2619);
+  font-family: inherit;
+  font-size: calc(11px * var(--font-scale, 1));
+}
+
+.settings-panel__select option:disabled {
+  color: var(--echo-muted, rgba(58, 38, 25, .45));
+}
+
+/* 引擎自报的音频分析结果：等宽，方便对着数字看。 */
+.settings-audio-report {
+  margin: 10px 0 0;
+  padding: 12px 14px;
+  overflow-x: auto;
+  border: 1px solid var(--settings-line, var(--echo-line, rgba(58, 38, 25, .16)));
+  border-radius: 10px;
+  background: rgba(58, 38, 25, .05);
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: calc(10.5px * var(--font-scale, 1));
+  line-height: 1.65;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--echo-ink-soft, #5a4232);
+}
+
+/* ── 均衡器 / 耳机补偿 ─────────────────────────────────────────────── */
+
+.settings-audio-inline {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-audio-number {
+  width: 68px;
+  padding: 6px 8px;
+  border: 1px solid var(--settings-line-strong, var(--echo-line, rgba(58, 38, 25, .24)));
+  border-radius: 7px;
+  background: var(--settings-button, rgba(255, 253, 248, .7));
+  color: var(--echo-ink, #3a2619);
+  font-family: inherit;
+  font-size: calc(11px * var(--font-scale, 1));
+}
+
+.settings-audio-unit {
+  font-size: calc(10px * var(--font-scale, 1));
+  color: var(--echo-muted, rgba(58, 38, 25, .55));
+}
+
+.settings-audio-search {
+  flex: 1 1 auto;
+  min-width: 140px;
+  padding: 7px 10px;
+  border: 1px solid var(--settings-line-strong, var(--echo-line, rgba(58, 38, 25, .24)));
+  border-radius: 8px;
+  background: var(--settings-button, rgba(255, 253, 248, .7));
+  color: var(--echo-ink, #3a2619);
+  font-family: inherit;
+  font-size: calc(11px * var(--font-scale, 1));
+}
+
+.settings-audio-eq {
+  margin: 12px 0 0;
+  padding: 12px 14px;
+  border: 1px solid var(--settings-line, var(--echo-line, rgba(58, 38, 25, .16)));
+  border-radius: 12px;
+  background: rgba(255, 253, 248, .46);
+}
+
+.settings-audio-eq__head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+  font-size: calc(11px * var(--font-scale, 1));
+  color: var(--echo-ink, #3a2619);
+}
+
+.settings-audio-eq__head span { font-weight: 600; }
+
+.settings-audio-eq__head em {
+  flex: 1 1 auto;
+  font-style: normal;
+  font-size: calc(10px * var(--font-scale, 1));
+  color: var(--echo-muted, rgba(58, 38, 25, .55));
+}
+
+/* 10 段推子：竖排，每个格子上面数值、下面频点。 */
+.settings-audio-graphic {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(46px, 1fr));
+  gap: 6px;
+  align-items: end;
+}
+
+.settings-audio-band {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.settings-audio-band__value {
+  font-size: calc(9px * var(--font-scale, 1));
+  font-variant-numeric: tabular-nums;
+  color: var(--echo-ink-soft, #5a4232);
+}
+
+.settings-audio-band input[type="range"] {
+  width: 100%;
+  height: 120px;
+  margin: 0;
+  writing-mode: vertical-lr;
+  direction: rtl;
+  accent-color: var(--echo-wine, #762b39);
+}
+
+.settings-audio-band__fill { display: none; }
+
+.settings-audio-band__label {
+  font-size: calc(9px * var(--font-scale, 1));
+  color: var(--echo-muted, rgba(58, 38, 25, .55));
+}
+
+/* 参量段表格 */
+.settings-audio-param {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-audio-paramrow {
+  display: grid;
+  grid-template-columns: 96px repeat(3, minmax(64px, 1fr)) 28px;
+  gap: 6px;
+  align-items: end;
+}
+
+.settings-audio-paramrow label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: calc(9px * var(--font-scale, 1));
+  color: var(--echo-muted, rgba(58, 38, 25, .55));
+}
+
+.settings-audio-paramrow select,
+.settings-audio-paramrow input {
+  width: 100%;
+  padding: 5px 7px;
+  border: 1px solid var(--settings-line-strong, var(--echo-line, rgba(58, 38, 25, .24)));
+  border-radius: 6px;
+  background: var(--settings-button, rgba(255, 253, 248, .7));
+  color: var(--echo-ink, #3a2619);
+  font-family: inherit;
+  font-size: calc(10.5px * var(--font-scale, 1));
+}
+
+.settings-audio-paramrow__del {
+  width: 28px;
+  height: 28px;
+  border: 1px solid var(--settings-line-strong, rgba(118, 43, 57, .3));
+  border-radius: 6px;
+  color: var(--echo-wine, #762b39);
+  font-size: calc(14px * var(--font-scale, 1));
+  line-height: 1;
+}
+
+.settings-audio-paramrow__del:hover {
+  background: rgba(118, 43, 57, .1);
+}
+
+.settings-audio-empty {
+  margin: 0;
+  padding: 10px 2px;
+  font-size: calc(10px * var(--font-scale, 1));
+  color: var(--echo-muted, rgba(58, 38, 25, .55));
+}
+
+/* OPRA 结果列表 */
+.settings-audio-opra-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 260px;
+  margin-top: 10px;
+  overflow-y: auto;
+}
+
+.settings-audio-opraitem {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  text-align: left;
+  border: 1px solid var(--settings-line, var(--echo-line, rgba(58, 38, 25, .16)));
+  border-radius: 8px;
+  background: rgba(255, 253, 248, .6);
+}
+
+.settings-audio-opraitem:hover {
+  border-color: var(--echo-gold-line, rgba(176, 138, 85, .5));
+  background: rgba(255, 253, 248, .92);
+}
+
+.settings-audio-opraitem strong {
+  font-size: calc(11.5px * var(--font-scale, 1));
+  font-weight: 600;
+  color: var(--echo-ink, #3a2619);
+}
+
+.settings-audio-opraitem small,
+.settings-audio-opraitem em {
+  font-size: calc(9.5px * var(--font-scale, 1));
+  font-style: normal;
+  color: var(--echo-muted, rgba(58, 38, 25, .55));
+}
+
+.settings-audio-opraitem em { color: var(--echo-wine, #762b39); }
+
+.settings-audio-opraitem.is-disabled {
+  opacity: .55;
+  cursor: default;
+}
+
+/* 外部数据导入 */
+.settings-audio-import {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-audio-import__box {
+  width: 100%;
+  min-height: 92px;
+  padding: 9px 11px;
+  border: 1px solid var(--settings-line-strong, var(--echo-line, rgba(58, 38, 25, .24)));
+  border-radius: 8px;
+  background: rgba(255, 253, 248, .78);
+  color: var(--echo-ink, #3a2619);
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: calc(10.5px * var(--font-scale, 1));
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.settings-audio-import__box::placeholder {
+  color: var(--echo-muted, rgba(58, 38, 25, .45));
+}
+
+.settings-audio-import__hint {
+  flex: 1 1 auto;
+  font-size: calc(10px * var(--font-scale, 1));
+  color: var(--echo-muted, rgba(58, 38, 25, .55));
+}
+
+@media (max-width: 720px) {
+  .settings-audio-paramrow { grid-template-columns: 1fr 1fr; }
+}

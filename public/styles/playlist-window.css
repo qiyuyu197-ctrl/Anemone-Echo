@@ -1,0 +1,436 @@
+/* Standalone wallpaper playlist window: a paper sheet with a rail of
+ * playlists and a scrollable song list. */
+
+html,
+body.playlist-window-page {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+body.playlist-window-page {
+  display: flex;
+  flex-direction: column;
+  background:
+    radial-gradient(120% 90% at 0% 0%, rgba(255, 253, 248, .98), transparent 58%),
+    var(--echo-paper);
+  color: var(--echo-ink);
+  font-family: var(--serif);
+  user-select: none;
+}
+
+.playlist-window__titlebar {
+  -webkit-app-region: drag;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 13px 14px 12px 20px;
+  border-bottom: 1px solid var(--echo-line);
+  background: linear-gradient(180deg, rgba(255, 253, 248, .94), rgba(246, 236, 221, .72));
+}
+
+.playlist-window__mark {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.playlist-window__mark span {
+  font-family: var(--display);
+  font-size: calc(9px * var(--font-scale, 1));
+  letter-spacing: .24em;
+  color: var(--echo-brass);
+}
+
+.playlist-window__mark strong {
+  font-size: calc(17px * var(--font-scale, 1));
+  font-weight: 500;
+  letter-spacing: .08em;
+  color: var(--echo-ink);
+}
+
+.playlist-window__close {
+  -webkit-app-region: no-drag;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  font-size: 19px;
+  line-height: 1;
+  color: var(--echo-muted);
+  transition: background .18s var(--echo-ease), color .18s var(--echo-ease);
+}
+
+.playlist-window__close:hover,
+.playlist-window__close:focus-visible {
+  background: rgba(118, 43, 57, .1);
+  color: var(--echo-wine);
+}
+
+.playlist-window__body {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 208px minmax(0, 1fr);
+}
+
+/* ---- rail ---------------------------------------------------------------- */
+
+.playlist-window__rail {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--echo-line);
+  background: linear-gradient(180deg, rgba(244, 232, 214, .55), rgba(247, 239, 226, .2));
+}
+
+.playlist-window__rail-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 16px 10px 20px;
+  font-family: var(--display);
+  font-size: calc(9.5px * var(--font-scale, 1));
+  letter-spacing: .2em;
+  color: var(--echo-brass);
+}
+
+.playlist-window__rail-head em {
+  font-style: normal;
+  letter-spacing: .08em;
+  color: var(--echo-muted);
+}
+
+.playlist-window__rail-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 10px 14px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(176, 138, 85, .45) transparent;
+}
+
+.playlist-window__rail-list::-webkit-scrollbar,
+.playlist-window__song-list::-webkit-scrollbar {
+  width: 8px;
+}
+
+.playlist-window__rail-list::-webkit-scrollbar-thumb,
+.playlist-window__song-list::-webkit-scrollbar-thumb {
+  border-radius: 99px;
+  background: rgba(176, 138, 85, .4);
+}
+
+.rail-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 9px 10px;
+  border-radius: var(--echo-radius);
+  text-align: left;
+  color: var(--echo-ink-soft);
+  transition: background .16s var(--echo-ease), color .16s var(--echo-ease);
+}
+
+.rail-row:hover {
+  background: rgba(255, 253, 248, .78);
+}
+
+/* 来源分组标题：本机曲库 / 网易云 / QQ 音乐。 */
+.rail-group {
+  margin: 10px 0 2px;
+  padding: 0 10px;
+  font-family: var(--display);
+  font-size: calc(8.5px * var(--font-scale, 1));
+  letter-spacing: .22em;
+  color: var(--echo-brass);
+  text-transform: uppercase;
+}
+
+.rail-group:first-child {
+  margin-top: 0;
+}
+
+/* 分组里的空状态 / 错误提示。 */
+.rail-empty {
+  margin: 0;
+  padding: 6px 10px 8px;
+  font-size: calc(9.5px * var(--font-scale, 1));
+  line-height: 1.5;
+  color: var(--echo-muted);
+}
+
+.rail-row.is-active {
+  background: linear-gradient(120deg, rgba(118, 43, 57, .12), rgba(176, 138, 85, .12));
+  color: var(--echo-wine);
+}
+
+.rail-row__note {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--echo-gold-line);
+  border-radius: 50%;
+  font-size: calc(10px * var(--font-scale, 1));
+  color: var(--echo-brass);
+}
+
+/* 封面缩略图：网易云 / QQ 歌单与专辑都走这里。
+   没有封面时退回一个小圆形符号（.rail-row__glyph），排版位置一致不跳动。 */
+.rail-row__cover {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border: 1px solid var(--echo-gold-line);
+  border-radius: 6px;
+  background: #e9dccb;
+}
+
+.rail-row__cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.rail-row__glyph {
+  font-size: calc(13px * var(--font-scale, 1));
+  line-height: 1;
+  color: var(--echo-brass);
+}
+
+/* 有封面的行会稍微高一点，文字行距也跟着松一点。 */
+.rail-row:has(.rail-row__cover img) {
+  padding-top: 7px;
+  padding-bottom: 7px;
+}
+
+.rail-row__copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.rail-row__copy strong {
+  overflow: hidden;
+  font-size: calc(12.5px * var(--font-scale, 1));
+  font-weight: 400;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.rail-row__copy small {
+  font-size: calc(9.5px * var(--font-scale, 1));
+  letter-spacing: .06em;
+  color: var(--echo-muted);
+}
+
+/* ---- songs --------------------------------------------------------------- */
+
+.playlist-window__songs {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.playlist-window__songs-head {
+  flex: none;
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 20px;
+  padding: 22px 26px 16px;
+  border-bottom: 1px solid var(--echo-line);
+}
+
+.playlist-window__songs-copy span {
+  display: block;
+  font-family: var(--display);
+  font-size: calc(9.5px * var(--font-scale, 1));
+  letter-spacing: .22em;
+  color: var(--echo-brass);
+}
+
+.playlist-window__songs-copy h1 {
+  margin: 4px 0 2px;
+  font-size: calc(23px * var(--font-scale, 1));
+  font-weight: 500;
+  letter-spacing: .04em;
+  color: var(--echo-ink);
+}
+
+.playlist-window__songs-copy p {
+  font-size: calc(10.5px * var(--font-scale, 1));
+  letter-spacing: .05em;
+  color: var(--echo-muted);
+}
+
+.playlist-window__play-all {
+  flex: none;
+  padding: 8px 16px;
+  border: 1px solid var(--echo-gold-line);
+  border-radius: 99px;
+  font-size: calc(11px * var(--font-scale, 1));
+  letter-spacing: .1em;
+  color: var(--echo-wine);
+  background: rgba(255, 253, 248, .7);
+  transition: background .18s var(--echo-ease), border-color .18s var(--echo-ease), opacity .18s;
+}
+
+.playlist-window__play-all:hover:not(:disabled) {
+  border-color: rgba(118, 43, 57, .4);
+  background: rgba(255, 253, 248, .98);
+}
+
+.playlist-window__play-all:disabled {
+  opacity: .4;
+  cursor: default;
+}
+
+.playlist-window__song-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px 14px 18px 18px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(176, 138, 85, .45) transparent;
+}
+
+.track-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 30px 38px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px 8px 6px;
+  border-radius: var(--echo-radius);
+  text-align: left;
+  color: var(--echo-ink-soft);
+  transition: background .16s var(--echo-ease);
+}
+
+.track-row:hover {
+  background: rgba(255, 253, 248, .82);
+}
+
+.track-row.is-active {
+  background: linear-gradient(120deg, rgba(118, 43, 57, .1), rgba(176, 138, 85, .1));
+}
+
+.track-row__index {
+  font-family: var(--display);
+  font-size: calc(10.5px * var(--font-scale, 1));
+  letter-spacing: .08em;
+  text-align: right;
+  color: rgba(163, 126, 74, .85);
+}
+
+.track-row.is-active .track-row__index {
+  color: var(--echo-wine);
+}
+
+.track-row__cover {
+  width: 38px;
+  height: 38px;
+  overflow: hidden;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, .9), 0 3px 10px rgba(41, 25, 18, .13);
+}
+
+.track-row__cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: saturate(.86);
+}
+
+.track-row__cover span {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  font-size: calc(14px * var(--font-scale, 1));
+  color: var(--echo-brass);
+  background: var(--echo-paper-lo);
+}
+
+.track-row__copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.track-row__copy strong {
+  overflow: hidden;
+  font-size: calc(12.5px * var(--font-scale, 1));
+  font-weight: 400;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.track-row.is-active .track-row__copy strong {
+  color: var(--echo-wine);
+}
+
+.track-row__copy small {
+  overflow: hidden;
+  font-size: calc(9.5px * var(--font-scale, 1));
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--echo-muted);
+}
+
+.track-row__time {
+  font-family: var(--display);
+  font-size: calc(10px * var(--font-scale, 1));
+  letter-spacing: .04em;
+  color: var(--echo-muted);
+}
+
+.playlist-window__empty {
+  padding: 48px 20px;
+  text-align: center;
+  font-size: calc(12px * var(--font-scale, 1));
+  color: var(--echo-muted);
+}
+
+/* ---- context menu -------------------------------------------------------- */
+
+.playlist-window__menu {
+  position: fixed;
+  z-index: 40;
+  min-width: 148px;
+  padding: 5px;
+  border: 1px solid var(--echo-gold-line);
+  border-radius: 10px;
+  background: var(--echo-panel);
+  box-shadow: var(--echo-shadow-lift);
+}
+
+.playlist-window__menu button {
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: 6px;
+  text-align: left;
+  font-size: calc(12px * var(--font-scale, 1));
+  color: var(--echo-ink-soft);
+}
+
+.playlist-window__menu button:hover,
+.playlist-window__menu button:focus-visible {
+  background: rgba(118, 43, 57, .09);
+  color: var(--echo-wine);
+}

@@ -9,35 +9,96 @@
  * 又因为 setIgnoreMouseEvents 在"透明 + 置顶 + 无焦点"这套组合下切换不稳，
  * 这里换个更直接的办法：窗口始终可点击，但**平时完全隐藏**（hide），
  * 由主进程轮询光标位置决定什么时候 show 出来——不依赖窗口自己收鼠标事件。
+ *
+ * 界面缩放：面板是固定尺寸窗口，外框、热区、页面缩放都要跟着主进程的倍率走，
+ * 否则大屏上要么内容被裁、要么右上角一大片都是热区。
  */
 
 const { BrowserWindow } = require('electron');
 const path = require('node:path');
 
-const DOCK_WIDTH = 268;
-const DOCK_HEIGHT = 300;
+/** 每个子视图各自的窗口尺寸（逻辑像素，未乘界面缩放）。 */
+const VIEW_SIZES = Object.freeze({
+  home: { width: 300, height: 386 },
+  cast: { width: 380, height: 660 },
+  playlist: { width: 440, height: 660 },
+});
 /** 右上角热区（屏幕坐标，从窗口右上角往内量）。 */
 const HOT_SIZE = 56;
 const HIDE_DELAY_MS = 1200;
 const POLL_MS = 100;
 /** 面板没显示时不必 100ms 一次：光标扫过右上角再快也够用。 */
 const POLL_IDLE_MS = 280;
+/** 显式关闭后的冷却：光标一直赖在热区里时，最多这么久之后允许再次弹出。 */
+const DISMISS_COOLDOWN_MS = 1800;
 
-function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = console }) {
+function createDockWindow({
+  app, screen, url, onAction, isDesktopCursor, getUiScale = () => 100, log = console,
+}) {
   let win = null;
   let shown = false;
   let hideTimer = null;
   let pollTimer = null;
   let probing = false;
+  let view = 'home';
+  // An explicit close must not be undone by the hot-zone poll while the cursor
+  // is still sitting in the corner. Re-arm only after the cursor leaves it.
+  let dismissed = false;
+  /** 显式关闭后的冷却计时：到点强制解除 dismissed，避免光标卡在热区里导致面板再也出不来。 */
+  let dismissedResetTimer = null;
 
-  function bounds() {
-    const area = screen.getPrimaryDisplay().workArea;
+  /** 界面缩放（主进程给的百分比）。固定尺寸的窗口要连外框一起放大。 */
+  function scaleFactor() {
+    const percent = Number(typeof getUiScale === 'function' ? getUiScale() : getUiScale);
+    if (!Number.isFinite(percent) || percent <= 0) return 1;
+    return Math.min(2.5, Math.max(0.6, percent / 100));
+  }
+
+  function sizeFor(name) {
+    const base = VIEW_SIZES[name] || VIEW_SIZES.home;
+    const factor = scaleFactor();
     return {
-      x: Math.round(area.x + area.width - DOCK_WIDTH),
-      y: Math.round(area.y),
-      width: DOCK_WIDTH,
-      height: DOCK_HEIGHT,
+      width: Math.round(base.width * factor),
+      height: Math.round(base.height * factor),
     };
+  }
+
+  function bounds(name = view) {
+    const area = screen.getPrimaryDisplay().workArea;
+    const size = sizeFor(name);
+    const height = Math.min(size.height, Math.max(320, area.height - 24));
+    return {
+      x: Math.round(area.x + area.width - size.width),
+      y: Math.round(area.y),
+      width: size.width,
+      height,
+    };
+  }
+
+  /** 热区跟着界面缩放一起变大，否则大屏上要拿鼠标去戳很窄的一条。 */
+  function hotSize() {
+    return Math.round(HOT_SIZE * scaleFactor());
+  }
+
+  function applyZoom(target = win) {
+    if (!target || target.isDestroyed()) return;
+    try { target.webContents.setZoomFactor(scaleFactor()); } catch { /* 页面还没加载 */ }
+  }
+
+  /** 主进程改了界面缩放：重算外框，顺手把页面缩放刷一遍。 */
+  function applyScale() {
+    if (!win || win.isDestroyed()) return;
+    applyZoom(win);
+    win.setBounds(bounds(view));
+  }
+
+  function setView(next) {
+    const name = VIEW_SIZES[next] ? next : 'home';
+    if (name === view) return view;
+    view = name;
+    cancelHide();
+    if (win && !win.isDestroyed()) win.setBounds(bounds(view));
+    return view;
   }
 
   async function cursorOnDesktop() {
@@ -69,6 +130,8 @@ function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = c
       backgroundColor: '#00000000',
       title: 'Anemone Dock',
       webPreferences: {
+        // 和主界面用同一个页面缩放（同源共享，写在这里保证第一帧就对）。
+        zoomFactor: scaleFactor(),
         preload: path.join(__dirname, 'preload.cjs'),
         contextIsolation: true,
         nodeIntegration: false,
@@ -79,9 +142,12 @@ function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = c
     });
     win.setAlwaysOnTop(true, 'screen-saver');
     win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    applyZoom(win);
     win.loadURL(url).catch((error) => log.warn('[dock] load failed', error));
-    // 页面晚于第一次显示加载完时，把当前可见状态补发一次。
-    win.webContents.on('did-finish-load', () => { if (shown) notifyVisible(true); });
+    win.webContents.on('did-finish-load', () => {
+      applyZoom(win);
+      if (shown) notifyVisible(true);
+    });
     win.on('closed', () => {
       win = null;
       shown = false;
@@ -97,6 +163,7 @@ function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = c
   function showPanel() {
     const created = create();
     if (!created || created.isDestroyed()) return;
+    cancelHide();
     if (!created.isVisible()) created.showInactive();
     if (!shown) {
       shown = true;
@@ -107,8 +174,12 @@ function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = c
   function hidePanel() {
     if (!shown && (!win || !win.isVisible())) return;
     shown = false;
+    view = 'home';
     notifyVisible(false);
-    if (win && !win.isDestroyed()) win.hide();
+    if (win && !win.isDestroyed()) {
+      win.setBounds(bounds('home'));
+      win.hide();
+    }
   }
 
   function scheduleHide() {
@@ -136,12 +207,42 @@ function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = c
       let point;
       try { point = screen.getCursorScreenPoint(); } catch { return; }
       const box = win.getBounds();
-      const inHot = point.x >= box.x + box.width - HOT_SIZE && point.x <= box.x + box.width
-        && point.y >= box.y && point.y <= box.y + HOT_SIZE;
+      const hot = hotSize();
+      const inHot = point.x >= box.x + box.width - hot && point.x <= box.x + box.width
+        && point.y >= box.y && point.y <= box.y + hot;
       const inWindow = point.x >= box.x && point.x <= box.x + box.width
         && point.y >= box.y && point.y <= box.y + box.height;
 
+      if (!inHot && !inWindow) dismissed = false;
+      // While the panel is open, the cursor being anywhere inside it must win
+      // over the hot-zone probe: the panel itself covers the corner and would
+      // otherwise report "not the desktop" and hide itself.
+      if (shown && inWindow) {
+        cancelHide();
+        return;
+      }
       if (inHot) {
+        // `dismissed` 只用来挡住"刚被显式关掉、光标还赖在热区里"这一种情况。
+        // 面板收起后鼠标常常就停在原处（也在热区里），如果这里直接 return，
+        // 面板就再也弹不出来——表现为"菜单点开了却选不了、再点也没反应"。
+        // 所以这里仍然继续探测：只有在光标确实没离开过、且刚被关掉的那一下才跳过。
+        if (dismissed) {
+          probing = true;
+          const stillThere = await cursorOnDesktop();
+          probing = false;
+          if (!win || win.isDestroyed()) return;
+          // 光标已经离开热区时 dismissed 会被清掉，下一轮自然显示；
+          // 还停在里面就先尊重这次关闭，但不再无限期卡死（见下方 setTimeout）。
+          if (!stillThere) { dismissed = false; return; }
+          if (!dismissResetTimer) {
+            dismissedResetTimer = setTimeout(() => {
+              dismissedResetTimer = null;
+              dismissed = false;
+            }, DISMISS_COOLDOWN_MS);
+            dismissedResetTimer.unref?.();
+          }
+          return;
+        }
         probing = true;
         const onDesktop = await cursorOnDesktop();
         probing = false;
@@ -152,10 +253,6 @@ function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = c
         } else {
           scheduleHide();
         }
-        return;
-      }
-      if (inWindow && shown) {
-        cancelHide();
         return;
       }
       if (shown) scheduleHide();
@@ -171,6 +268,7 @@ function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = c
   }
 
   function show() {
+    dismissed = false;
     create();
     startPoll();
   }
@@ -178,9 +276,14 @@ function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = c
   function destroy() {
     cancelHide();
     stopPoll();
+    if (dismissedResetTimer) {
+      clearTimeout(dismissedResetTimer);
+      dismissedResetTimer = null;
+    }
     if (win && !win.isDestroyed()) win.destroy();
     win = null;
     shown = false;
+    dismissed = false;
   }
 
   function reportHover(inside) {
@@ -200,15 +303,18 @@ function createDockWindow({ app, screen, url, onAction, isDesktopCursor, log = c
   return {
     create,
     show,
-    hide: hidePanel,
+    hide: () => { dismissed = true; hidePanel(); },
     destroy,
     reportHover,
     dispatch,
+    applyScale,
     isVisible: () => shown,
     getWindow: () => win,
-    hotSize: HOT_SIZE,
-    size: { width: DOCK_WIDTH, height: DOCK_HEIGHT },
+    setView,
+    getView: () => view,
+    hotSize,
+    size: sizeFor(view),
   };
 }
 
-module.exports = { createDockWindow, DOCK_WIDTH, DOCK_HEIGHT, HOT_SIZE, HIDE_DELAY_MS };
+module.exports = { createDockWindow, VIEW_SIZES, HOT_SIZE, HIDE_DELAY_MS };

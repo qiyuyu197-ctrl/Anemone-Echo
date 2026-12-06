@@ -21,7 +21,13 @@ export class AudioBus {
     this.voiceAnalyser = null;
     this.songGain = null;
     this.voiceGain = null;
+    this.fadeGain = null;
     this.volume = 0.78;
+    this.fadeEnabled = true;
+    this.fadeMs = 180;
+    this.fadeLevel = 1;
+    this.fadeToken = 0;
+    this.playbackToken = 0;
     this.analyserReady = false;
     this.voicePlayback = null;
     this.voiceRequest = 0;
@@ -67,9 +73,12 @@ export class AudioBus {
       this.songAnalyser.smoothingTimeConstant = 0.72;
       this.songGain = context.createGain();
       this.songGain.gain.value = this.volume;
+      this.fadeGain = context.createGain();
+      this.fadeGain.gain.value = this.fadeLevel;
       this.songSource.connect(this.songAnalyser);
       this.songAnalyser.connect(this.songGain);
-      this.songGain.connect(context.destination);
+      this.songGain.connect(this.fadeGain);
+      this.fadeGain.connect(context.destination);
 
       this.voiceSource = context.createMediaElementSource(this.voice);
       this.voiceAnalyser = context.createAnalyser();
@@ -97,7 +106,7 @@ export class AudioBus {
     this.volume = Math.min(1, Math.max(0, Number(value) || 0));
     if (this.songGain) this.duckSong(Boolean(this.voicePlayback?.duck));
     if (this.voiceGain) this.voiceGain.gain.value = Math.min(1, this.volume + 0.08);
-    this.song.volume = this.analyserReady ? 1 : this.volume;
+    this.song.volume = this.analyserReady ? 1 : this.volume * this.fadeLevel;
     this.voice.volume = this.analyserReady ? 1 : this.volume;
   }
 
@@ -113,6 +122,8 @@ export class AudioBus {
 
   setSong(url, { autoplay = false } = {}) {
     this.ensureContext();
+    this.playbackToken += 1;
+    this.fadeToken += 1;
     this.song.pause();
     if (url) this.song.src = url;
     else this.song.removeAttribute('src');
@@ -120,26 +131,91 @@ export class AudioBus {
     if (autoplay) this.playSong().catch(() => {});
   }
 
-  async playSong() {
+  setFadeEnabled(enabled) {
+    this.fadeEnabled = Boolean(enabled);
+    this.fadeToken += 1;
+    this.fadeLevel = 1;
+    if (this.fadeGain && this.context) {
+      const now = this.context.currentTime;
+      this.fadeGain.gain.cancelScheduledValues(now);
+      this.fadeGain.gain.setValueAtTime(1, now);
+    }
+    this.song.volume = this.analyserReady ? 1 : this.volume;
+  }
+
+  /** Ramp the song-only gain so pause/play never clicks. */
+  fadeTo(target) {
+    const token = ++this.fadeToken;
+    const ms = this.fadeMs;
+    if (!this.fadeEnabled) {
+      this.fadeLevel = 1;
+      if (this.fadeGain && this.context) {
+        const now = this.context.currentTime;
+        this.fadeGain.gain.cancelScheduledValues(now);
+        this.fadeGain.gain.setValueAtTime(1, now);
+      }
+      this.song.volume = this.analyserReady ? 1 : this.volume;
+      return Promise.resolve();
+    }
+    if (this.fadeGain && this.context) {
+      this.fadeLevel = target;
+      const now = this.context.currentTime;
+      const gain = this.fadeGain.gain;
+      gain.cancelScheduledValues(now);
+      gain.setValueAtTime(gain.value, now);
+      gain.linearRampToValueAtTime(target, now + ms / 1000);
+    } else {
+      const from = this.volume ? Number(this.song.volume) / this.volume : 0;
+      const start = performance.now();
+      const tick = (now) => {
+        if (token !== this.fadeToken) return;
+        const progress = Math.min(1, (now - start) / ms);
+        this.fadeLevel = from + (target - from) * progress;
+        this.song.volume = Math.max(0, Math.min(1, this.volume * this.fadeLevel));
+        if (progress < 1) requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    }
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async playSong({ fade = true } = {}) {
     this.ensureContext();
+    const token = ++this.playbackToken;
+    const fadeOn = this.fadeEnabled && fade;
+    if (this.fadeGain && this.context) {
+      const now = this.context.currentTime;
+      const gain = this.fadeGain.gain;
+      gain.cancelScheduledValues(now);
+      gain.setValueAtTime(fadeOn ? 0 : 1, now);
+    }
+    this.fadeLevel = fadeOn ? 0 : 1;
+    if (!this.analyserReady) this.song.volume = fadeOn ? 0 : this.volume;
     try {
       await this.song.play();
-      return true;
     } catch (error) {
       // A pause or a source change can abort a pending play request.
       if (error.name !== 'AbortError') this.onError(error);
       return false;
     }
+    if (token !== this.playbackToken) return false;
+    if (fadeOn) await this.fadeTo(1);
+    return token === this.playbackToken;
   }
 
-  pauseSong() {
+  async pauseSong({ fade = true } = {}) {
+    if (this.song.paused) return;
+    const token = ++this.playbackToken;
+    if (this.fadeEnabled && fade) {
+      await this.fadeTo(0);
+      if (token !== this.playbackToken) return;
+    }
     this.song.pause();
   }
 
   toggleSong() {
     if (this.song.paused) return this.playSong();
-    this.pauseSong();
-    return Promise.resolve(false);
+    return this.pauseSong().then(() => false);
   }
 
   seek(seconds) {

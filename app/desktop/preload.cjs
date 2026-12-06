@@ -56,9 +56,38 @@ contextBridge.exposeInMainWorld('anemone', {
       if (typeof fn === 'function') ipcRenderer.on('window:state', (_event, state) => fn(state));
     },
   },
+  // 界面缩放：整个界面（布局 + 字号 + 画布）按显示器一起放大，主进程执行。
+  display: {
+    scale: () => invoke('ui:scale'),
+    setScale: (pref) => invoke('ui:scale:set', {
+      mode: pref?.mode === 'manual' ? 'manual' : 'auto',
+      percent: Number(pref?.percent),
+    }),
+    onScale: (fn) => {
+      if (typeof fn !== 'function') return;
+      ipcRenderer.on('ui:scale', (_event, report) => {
+        try { fn(report); } catch { /* 调用方还没准备好 */ }
+      });
+    },
+  },
+  // 高保真音频引擎：WASAPI 共享/独占、ASIO、DSD/DoP、DSP 与音频分析。
+  // 原生模块只在主进程里，这里按白名单转发，渲染层拿到的已经是解析好的对象。
+  twilight: {
+    overview: () => invoke('twilight:overview'),
+    analysis: () => invoke('twilight:analysis'),
+    call: (method, ...args) => invoke('twilight:call', { method: String(method), args }),
+  },
+  // OPRA 耳机补偿目录：主进程下载并缓存，渲染层只发搜索/取详情。
+  opra: {
+    search: (query, limit) => invoke('opra:search', { query: String(query || ''), limit: Number(limit) || 40 }),
+    get: (id) => invoke('opra:get', String(id || '')),
+    refresh: () => invoke('opra:refresh'),
+    status: () => invoke('opra:status'),
+  },
   // 桌面壁纸模式：把窗口挂进 WorkerW，只保留舞台，鼠标由 helper 转发进来。
   wallpaper: {
     state: () => invoke('wallpaper:get'),
+    probeCursor: () => invoke('wallpaper:probe-cursor'),
     set: (enabled) => invoke('wallpaper:set', Boolean(enabled)),
     setForwardMouse: (enabled) => invoke('wallpaper:forward-mouse', Boolean(enabled)),
     autoStart: (enabled) => invoke('wallpaper:auto-start', enabled === undefined ? undefined : Boolean(enabled)),
@@ -71,12 +100,42 @@ contextBridge.exposeInMainWorld('anemone', {
       });
     },
   },
+  presentation: {
+    foreground: () => invoke('presentation:foreground'),
+    covered: () => invoke('presentation:covered'),
+  },
   // 壁纸是否真的可见（被别的窗口盖住时页面会降帧）。
   stage: {
     onVisible: (fn) => {
       if (typeof fn !== 'function') return;
       ipcRenderer.on('stage:visible', (_event, value) => {
         try { fn(Boolean(value)); } catch { /* window gone */ }
+      });
+    },
+  },
+  app: {
+    version: () => invoke('app:version'),
+  },
+  settings: {
+    open: () => ipcRenderer.send('settings:open'),
+    close: () => ipcRenderer.send('settings:close'),
+    action: (name) => ipcRenderer.send('settings:action', String(name)),
+    onAction: (fn) => {
+      if (typeof fn !== 'function') return;
+      ipcRenderer.on('settings:action', (_event, action) => {
+        try { fn(String(action)); } catch { /* window gone */ }
+      });
+    },
+  },
+  shortcuts: {
+    status: () => invoke('shortcuts:get'),
+    retry: () => invoke('shortcuts:retry'),
+  },
+  player: {
+    onCommand: (fn) => {
+      if (typeof fn !== 'function') return;
+      ipcRenderer.on('player:command', (_event, command) => {
+        try { fn(String(command)); } catch { /* window gone */ }
       });
     },
   },
@@ -92,8 +151,19 @@ contextBridge.exposeInMainWorld('anemone', {
   // 壁纸模式的右上角面板（独立置顶窗口）。
   dock: {
     setInteractive: (value) => ipcRenderer.send('dock:set-interactive', Boolean(value)),
+    hide: () => ipcRenderer.send('dock:hide'),
     action: (name) => ipcRenderer.send('dock:action', String(name)),
     pushState: (state) => ipcRenderer.send('dock:state', state),
+    setView: (view) => ipcRenderer.send('dock:view', String(view)),
+    request: (type, payload = null) => invoke('dock:request', { type: String(type), payload }),
+    onQuery: (fn) => {
+      if (typeof fn !== 'function') return;
+      ipcRenderer.on('dock:query', async (_event, message = {}) => {
+        let data = null;
+        try { data = await fn(message); } catch { data = null; }
+        ipcRenderer.send('dock:query-result', { id: message.id, data });
+      });
+    },
     onInteractive: (fn) => {
       if (typeof fn !== 'function') return;
       ipcRenderer.on('dock:interactive', (_event, value) => {
@@ -116,6 +186,54 @@ contextBridge.exposeInMainWorld('anemone', {
       if (typeof fn !== 'function') return;
       ipcRenderer.on('anemone:dock-action', (_event, action) => {
         try { fn(String(action)); } catch { /* window gone */ }
+      });
+    },
+  },
+  // 壁纸模式底部的独立播放条窗口。
+  playerWindow: {
+    pushState: (state) => ipcRenderer.send('player-window:state', state),
+    command: (name, value) => ipcRenderer.send('player-window:command', { name: String(name), value }),
+    close: () => ipcRenderer.send('player-window:close'),
+    onState: (fn) => {
+      if (typeof fn !== 'function') return;
+      ipcRenderer.on('player-window:state', (_event, state) => {
+        try { fn(state); } catch { /* window gone */ }
+      });
+    },
+    onVisibility: (fn) => {
+      if (typeof fn !== 'function') return;
+      ipcRenderer.on('player-window:visibility', (_event, visible) => {
+        try { fn(Boolean(visible)); } catch { /* window gone */ }
+      });
+    },
+    onCommand: (fn) => {
+      if (typeof fn !== 'function') return;
+      ipcRenderer.on('player-window:command', (_event, message = {}) => {
+        try { fn(message); } catch { /* window gone */ }
+      });
+    },
+  },
+  // 壁纸模式的独立歌单窗口。
+  playlistWindow: {
+    pushState: (state) => ipcRenderer.send('playlist-window:state', state),
+    command: (message) => ipcRenderer.send('playlist-window:command', message),
+    close: () => ipcRenderer.send('playlist-window:close'),
+    onState: (fn) => {
+      if (typeof fn !== 'function') return;
+      ipcRenderer.on('playlist-window:state', (_event, state) => {
+        try { fn(state); } catch { /* window gone */ }
+      });
+    },
+    onVisibility: (fn) => {
+      if (typeof fn !== 'function') return;
+      ipcRenderer.on('playlist-window:visibility', (_event, visible) => {
+        try { fn(Boolean(visible)); } catch { /* window gone */ }
+      });
+    },
+    onCommand: (fn) => {
+      if (typeof fn !== 'function') return;
+      ipcRenderer.on('playlist-window:command', (_event, message = {}) => {
+        try { fn(message); } catch { /* window gone */ }
       });
     },
   },

@@ -11,20 +11,32 @@
   <div class="dock-hot" id="dockHot" aria-hidden="true"></div>
   <div class="wp-dock dock-floating" id="wallpaperDock" data-visible="false">
     <div class="wp-dock__panel" id="wallpaperDockPanel">
-      <span class="wp-dock__head"><span class="wp-dock__glyph" aria-hidden="true">✦</span>角色</span>
-      <button type="button" class="wp-dock__item" data-dock="memory"><img src="/assets/gameui/icon_memory.png" alt=""><span>回忆</span></button>
-      <button type="button" class="wp-dock__item" data-dock="playlist"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M4 12h10M4 17h6"/><circle cx="17.5" cy="16" r="2.4"/><path d="M19.9 16V7.4l2.1-.7"/></svg><span>歌单</span></button>
-      <button type="button" class="wp-dock__item" data-dock="voice"><img src="/assets/gameui/icon_sound_on.png" alt=""><span>听她说</span></button>
-      <button type="button" class="wp-dock__item" data-dock="chat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="M7 9h10M7 13h6"/></svg><span>对话</span></button>
-      <button type="button" class="wp-dock__item" data-dock="cast"><img src="/assets/gameui/icon_switch.png" alt=""><span>换人</span></button>
-      <button type="button" class="wp-dock__item" data-dock="motion"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5-11-6.5Z"/></svg><span>动作</span></button>
-      <div class="wp-dock__sep" aria-hidden="true"></div>
-      <button type="button" class="wp-dock__item wp-dock__item--tool" data-dock="pause" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5v14M15 5v14"/></svg><span>暂停</span></button>
-      <button type="button" class="wp-dock__item wp-dock__item--tool" data-dock="lyrics" aria-pressed="true"><img src="/assets/gameui/icon_edit.png" alt=""><span>歌词</span></button>
-      <button type="button" class="wp-dock__item wp-dock__item--tool" data-dock="position" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v4M12 17v4M3 12h4M17 12h4"/><circle cx="12" cy="12" r="3.2"/></svg><span>位置</span></button>
-      <button type="button" class="wp-dock__item wp-dock__item--tool" data-dock="settings"><img src="/assets/gameui/icon_gear.png" alt=""><span>设置</span></button>
-      <button type="button" class="wp-dock__item wp-dock__item--tool" data-dock="home"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11.2 12 4l8 7.2"/><path d="M6.5 10v9h11v-9"/></svg><span>返回</span></button>
-      <button type="button" class="wp-dock__item wp-dock__item--tool wp-dock__item--exit" data-dock="exit"><img src="/assets/gameui/icon_close.png" alt=""><span>退出壁纸</span></button>
+      <div class="wp-dock__view" data-dock-view="home">
+        <span class="wp-dock__head"><span class="wp-dock__glyph" aria-hidden="true">✦</span>角色</span>
+        <button type="button" class="wp-dock__item" data-dock="memory"><img src="/assets/gameui/icon_memory.png" alt=""><span>回忆</span></button>
+        <button type="button" class="wp-dock__item" data-dock="playlist"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M4 12h10M4 17h6"/><circle cx="17.5" cy="16" r="2.4"/><path d="M19.9 16V7.4l2.1-.7"/></svg><span>歌单</span></button>
+        <button type="button" class="wp-dock__item" data-dock="voice"><img src="/assets/gameui/icon_sound_on.png" alt=""><span>听她说</span></button>
+        <button type="button" class="wp-dock__item" data-dock="chat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 3v-3H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z"/><path d="M7 9h10M7 13h6"/></svg><span>对话</span></button>
+        <button type="button" class="wp-dock__item" data-dock-open="cast"><img src="/assets/gameui/icon_switch.png" alt=""><span>换人</span></button>
+        <button type="button" class="wp-dock__item" data-dock="motion"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5-11-6.5Z"/></svg><span>动作</span></button>
+        <div class="wp-dock__sep" aria-hidden="true"></div>
+        <button type="button" class="wp-dock__item wp-dock__item--tool" data-dock="player"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5-11-6.5Z"/></svg><span>播放</span></button>
+        <button type="button" class="wp-dock__item wp-dock__item--tool" data-dock="lyrics" aria-pressed="true"><img src="/assets/gameui/icon_edit.png" alt=""><span>歌词</span></button>
+        <button type="button" class="wp-dock__item wp-dock__item--tool" data-dock="position" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v4M12 17v4M3 12h4M17 12h4"/><circle cx="12" cy="12" r="3.2"/></svg><span>位置</span></button>
+        <button type="button" class="wp-dock__item wp-dock__item--tool" data-dock="settings"><img src="/assets/gameui/icon_gear.png" alt=""><span>设置</span></button>
+        <button type="button" class="wp-dock__item wp-dock__item--tool" data-dock="home"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11.2 12 4l8 7.2"/><path d="M6.5 10v9h11v-9"/></svg><span>主界面</span></button>
+        <button type="button" class="wp-dock__item wp-dock__item--tool wp-dock__item--exit" data-dock="exit"><img src="/assets/gameui/icon_close.png" alt=""><span>退出壁纸</span></button>
+      </div>
+
+      <div class="wp-dock__view" data-dock-view="cast" hidden>
+        <header class="wp-dock__view-head">
+          <button type="button" class="wp-dock__back" data-dock-back aria-label="返回">←</button>
+          <strong>换人</strong>
+          <button type="button" class="wp-dock__close" data-dock-close aria-label="关闭">×</button>
+        </header>
+        <label class="wp-dock__search"><input type="search" id="dockCastSearch" placeholder="角色名 / 编号" aria-label="搜索角色"></label>
+        <div class="wp-dock__list" id="dockCastList" role="list"></div>
+      </div>
     </div>
   </div>
   <script type="module" src="/src/dock.js"></script>

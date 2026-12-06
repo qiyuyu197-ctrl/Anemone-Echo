@@ -1,0 +1,357 @@
+:root {
+  --ink: #f8eedb;
+  --ink-dim: #b9a888;
+  --ink-strong: #fffdf7;
+  --line: rgba(255, 246, 232, .14);
+  --panel: #211e19;
+  --panel-soft: #1a1713;
+  --accent: #d8a85a;
+  --danger: #c76b6b;
+  --serif: "Memento Serif", "Songti SC", "Yu Mincho", "Noto Serif CJK SC", serif;
+}
+
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #171512;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+  color: var(--ink);
+  font-family: var(--serif);
+  user-select: none;
+}
+
+button {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+button:focus-visible,
+input:focus-visible + span {
+  outline: 1px solid rgba(255, 236, 200, .8);
+  outline-offset: 2px;
+}
+
+.settings-titlebar {
+  -webkit-app-region: drag;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px 12px 20px;
+  border-bottom: 1px solid var(--line);
+  background: linear-gradient(180deg, #242019, #1b1814);
+}
+
+.settings-titlebar__mark {
+  display: block;
+  font-size: 9px;
+  letter-spacing: .22em;
+  color: var(--ink-dim);
+}
+
+.settings-titlebar h1 {
+  margin: 3px 0 0;
+  font-size: 18px;
+  font-weight: 500;
+  letter-spacing: .06em;
+  color: var(--ink-strong);
+}
+
+.settings-close {
+  -webkit-app-region: no-drag;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  font-size: 20px;
+  line-height: 1;
+  color: var(--ink-dim);
+}
+
+.settings-close:hover {
+  background: rgba(255, 238, 210, .1);
+  color: var(--ink-strong);
+}
+
+.settings-page {
+  --settings-ink: var(--ink);
+  --settings-ink-dim: var(--ink-dim);
+  --settings-line: var(--line);
+  --settings-line-soft: rgba(255, 246, 232, .08);
+  --settings-line-strong: rgba(255, 246, 232, .24);
+  --settings-accent: var(--accent);
+  --settings-accent-ink: var(--accent);
+  --settings-hover: rgba(255, 238, 210, .08);
+  --settings-tab-active: rgba(216, 168, 90, .14);
+  --settings-button: rgba(255, 246, 232, .06);
+  --settings-danger: var(--danger);
+  --settings-danger-line: rgba(199, 107, 107, .34);
+}
+
+.settings-body {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: 16px 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-panel-host {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-panel-host > .settings-panel {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.settings-page .settings-panel__body {
+  flex: 1 1 auto;
+}
+
+.settings-page .settings-panel__tabs {
+  flex: none;
+}
+
+.settings-page .settings-panel__row:first-of-type {
+  padding-top: 14px;
+}
+
+.settings-page .settings-panel__foot {
+  margin-top: auto;
+}
+
+.settings-page .settings-status {
+  flex: none;
+}
+
+.settings-group {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: linear-gradient(180deg, var(--panel), var(--panel-soft));
+  overflow: hidden;
+}
+
+.settings-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 13px 15px;
+  border-bottom: 1px solid var(--line);
+}
+
+.settings-row:last-child {
+  border-bottom: 0;
+}
+
+.settings-row[hidden] {
+  display: none;
+}
+
+.settings-row__copy {
+  min-width: 0;
+}
+
+.settings-row__copy strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: .02em;
+}
+
+.settings-row__copy small {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-dim);
+}
+
+/* 开关 */
+.switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 44px;
+  height: 24px;
+  border-radius: 999px;
+  background: rgba(255, 246, 232, .14);
+  transition: background .18s ease;
+}
+
+.switch input {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.switch span {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #8f8168;
+  transition: transform .18s ease, background .18s ease;
+}
+
+.switch input:checked + span {
+  transform: translateX(20px);
+  background: var(--accent);
+}
+
+.switch input:disabled {
+  cursor: not-allowed;
+}
+
+.switch input:disabled + span {
+  opacity: .45;
+}
+
+/* 分段 */
+.segmented {
+  display: flex;
+  flex: 0 0 auto;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: rgba(0, 0, 0, .18);
+}
+
+.segmented button {
+  padding: 5px 9px;
+  border-radius: 7px;
+  font-size: 11px;
+  color: var(--ink-dim);
+  transition: background .15s ease, color .15s ease;
+}
+
+.segmented button:hover {
+  color: var(--ink);
+}
+
+.segmented button.is-active {
+  background: rgba(216, 168, 90, .22);
+  color: var(--ink-strong);
+}
+
+.settings-mini {
+  flex: 0 0 auto;
+  padding: 5px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+.settings-mini:hover {
+  background: rgba(255, 238, 210, .1);
+  color: var(--ink);
+}
+
+.shortcut-list {
+  margin: 0;
+  padding: 2px 15px 10px;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shortcut-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+.shortcut-list kbd {
+  padding: 2px 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(0, 0, 0, .18);
+  font-family: inherit;
+  font-size: 10px;
+  color: var(--ink);
+}
+
+.shortcut-list li.is-blocked {
+  color: var(--danger);
+}
+
+.shortcut-list li.is-blocked kbd {
+  color: var(--danger);
+  border-color: rgba(199, 107, 107, .4);
+}
+
+.settings-group--actions {
+  display: flex;
+  gap: 10px;
+  border: 0;
+  background: none;
+}
+
+.settings-action {
+  flex: 1;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 246, 232, .06);
+  font-size: 12px;
+  letter-spacing: .04em;
+  transition: background .15s ease, border-color .15s ease;
+}
+
+.settings-action:hover {
+  background: rgba(255, 238, 210, .12);
+  border-color: rgba(255, 246, 232, .26);
+}
+
+.settings-action--danger {
+  color: #e2a3a3;
+}
+
+.settings-action--danger:hover {
+  background: rgba(199, 107, 107, .16);
+  border-color: rgba(199, 107, 107, .38);
+}
+
+.settings-action:disabled {
+  opacity: .4;
+  cursor: not-allowed;
+}
+
+.settings-status {
+  min-height: 1.4em;
+  margin: auto 0 0;
+  padding: 0 2px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink-dim);
+}
+
+.settings-status.is-error {
+  color: var(--danger);
+}

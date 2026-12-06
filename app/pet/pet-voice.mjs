@@ -222,20 +222,30 @@ function pythonIn(dir) {
   return '';
 }
 
-/** PATH 上的 python 只有真的装了 torch 才算——不然起了也跑不动。 */
+/** PATH 上的 python 只有真的装了 torch 才算——不然起了也跑不动。
+ *  This used to block the main process for up to 15 s during startup; the
+ *  check is now asynchronous and caches the promise per interpreter. */
 const pythonCheck = new Map();
 function pythonHasTorch(exe) {
-  if (!exe) return false;
+  if (!exe) return Promise.resolve(false);
   if (pythonCheck.has(exe)) return pythonCheck.get(exe);
-  let ok = false;
-  try {
-    const result = spawnSync(exe, ['-c', 'import torch'], { timeout: 15_000, windowsHide: true, stdio: 'ignore' });
-    ok = result.status === 0;
-  } catch {
-    ok = false;
-  }
-  pythonCheck.set(exe, ok);
-  return ok;
+  const promise = new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(exe, ['-c', 'import torch'], { windowsHide: true, stdio: 'ignore' });
+    } catch {
+      resolve(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* already gone */ }
+      resolve(false);
+    }, 15_000);
+    child.once('error', () => { clearTimeout(timer); resolve(false); });
+    child.once('exit', (code) => { clearTimeout(timer); resolve(code === 0); });
+  });
+  pythonCheck.set(exe, promise);
+  return promise;
 }
 
 /** PATH 上的 python（别的地方装过 GPT-SoVITS 时也能用）。 */
@@ -258,13 +268,13 @@ function pythonOnPath() {
  * 顺序：用户手动指定的目录（pet-voice.json 的 engineDir）→ Anemone 的 GPT-SoVITS
  * 仓库 → SakuraTTS 整合包。找不到就返回 null，界面会用她的原声台词而不是报错。
  */
-function findEngine(configuredDir = '') {
+async function findEngine(configuredDir = '') {
   const explicit = String(configuredDir || '').trim();
   if (explicit) {
     let dir;
     try { dir = path.resolve(explicit); } catch { dir = ''; }
     if (dir) {
-      const python = pythonIn(dir) || (pythonHasTorch(pythonOnPath()) ? pythonOnPath() : '');
+      const python = pythonIn(dir) || (await pythonHasTorch(pythonOnPath()) ? pythonOnPath() : '');
       if (fs.existsSync(path.join(dir, 'anemone_serve.py')) && fs.existsSync(path.join(dir, 'api_v2.py')) && python) {
         return { dir, python, launcher: path.join(dir, 'anemone_serve.py'), kind: 'gpt-sovits' };
       }
@@ -286,7 +296,7 @@ function findEngine(configuredDir = '') {
     const serve = path.join(dir, 'anemone_serve.py');
     const api = path.join(dir, 'api_v2.py');
     // 仓库自带的解释器可以直接信；系统 PATH 上的必须真的能 import torch。
-    const exe = pythonIn(dir) || (pythonHasTorch(pathPython) ? pathPython : '');
+    const exe = pythonIn(dir) || (await pythonHasTorch(pathPython) ? pathPython : '');
     if (fs.existsSync(serve) && fs.existsSync(api) && exe) {
       return { dir, python: exe, launcher: serve, kind: 'gpt-sovits' };
     }
@@ -375,6 +385,7 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
   let chain = Promise.resolve();
   let probe = { at: 0, url: '', ok: false, error: '', status: 0 };
   let engine = { child: null, startPromise: null, error: '' };
+  let detectPromise = null;
   let voiceProfiles = null;
   // 某些情绪参考是「9.6 秒裁切 + 整句字幕」，合成出来慢到没法用；这次进程里记住，
   // 之后遇到同一个参考直接改用她的平静问候，不再多花一次合成时间。
@@ -427,19 +438,24 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
    * 换台机器只要引擎装在常见位置，装好就能用，不用手动填路径。
    */
   function autodetectEngine() {
-    if (config.engineDir) return config.engineDir;
-    const info = findEngine('');
-    if (!info) return '';
-    const previous = config;
-    config = { ...config, engineDir: info.dir };
-    try {
-      saveConfig();
-    } catch {
-      config = previous;
-      return '';
+    if (config.engineDir) return Promise.resolve(config.engineDir);
+    if (!detectPromise) {
+      detectPromise = (async () => {
+        const info = await findEngine('');
+        if (!info) return '';
+        const previous = config;
+        config = { ...config, engineDir: info.dir };
+        try {
+          saveConfig();
+        } catch {
+          config = previous;
+          return '';
+        }
+        log('info', '自动识别到语音引擎', { dir: info.dir, kind: info.kind || 'sakura' });
+        return info.dir;
+      })().finally(() => { detectPromise = null; });
     }
-    log('info', '自动识别到语音引擎', { dir: info.dir, kind: info.kind || 'sakura' });
-    return info.dir;
+    return detectPromise;
   }
 
   function configure(patch = {}) {
@@ -619,9 +635,9 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
 
   /** 缓存里也要带上引擎身份：同一句用 v2Pro 和 v5 合成是不同的音频。 */
   let engineTagCache = '';
-  function engineTag() {
+  async function engineTag() {
     if (engineTagCache) return engineTagCache;
-    const info = findEngine(config.engineDir || autodetectEngine());
+    const info = await findEngine(config.engineDir || await autodetectEngine());
     if (!info) return (engineTagCache = 'none');
     if (info.kind === 'gpt-sovits') {
       // v5 走底座 SoVITS + 微调 GPT，用 GPT 权重名区分不同训练批次。
@@ -641,12 +657,12 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
   }
 
   /** 当前引擎该用多少采样步。 */
-  function sampleSteps() {
-    const info = findEngine(config.engineDir || autodetectEngine());
+  async function sampleSteps() {
+    const info = await findEngine(config.engineDir || await autodetectEngine());
     return info?.kind === 'gpt-sovits' ? SAMPLE_STEPS.v5 : SAMPLE_STEPS.sakura;
   }
 
-  function cacheFile(text, profile, reference = null, fragmentInterval = DEFAULT_FRAGMENT_INTERVAL, mood = 'neutral') {
+  async function cacheFile(text, profile, reference = null, fragmentInterval = DEFAULT_FRAGMENT_INTERVAL, mood = 'neutral') {
     let refStamp = '';
     let prompt = '';
     let promptLang = 'ja';
@@ -661,13 +677,13 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
     const key = sha1(JSON.stringify({
       // 6：引擎从 v2ProPlus 换成 GPT-SoVITS v5，旧缓存不能再用。
       version: 6,
-      engine: engineTag(),
+      engine: await engineTag(),
       ref: refStamp,
       prompt,
       promptLang,
       textLang,
       text,
-      params: { ...VOICE_PARAMS, sample_steps: sampleSteps(), fragment_interval: fragmentInterval },
+      params: { ...VOICE_PARAMS, sample_steps: await sampleSteps(), fragment_interval: fragmentInterval },
       mood: reference?.mood || 'neutral',
       seed: profile?.seed ?? DEFAULT_VOICE_SEED,
       trim: gapTargets(mood),
@@ -675,10 +691,10 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
     return path.join(cacheDir, `${key.slice(0, 36)}.wav`);
   }
 
-  function engineStatus() {
+  async function engineStatus() {
     // 状态查询是最早发生的入口：没配目录就顺手自动识别并保存。
-    autodetectEngine();
-    const info = findEngine(config.engineDir);
+    await autodetectEngine();
+    const info = await findEngine(config.engineDir);
     const target = loopbackTarget(config.url);
     if (config.url && (!probe.at || probe.url !== config.url || (!probe.ok && Date.now() - probe.at > 25_000))) {
       void probeUrl().catch(() => {});
@@ -713,8 +729,8 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
     const current = await probeUrl({ force: true });
     if (engine.startPromise) return engine.startPromise;
     if (url !== config.url) throw new Error('语音地址已修改，请重试。');
-    if (current.ok) return engineStatus();
-    const info = findEngine(config.engineDir || autodetectEngine());
+    if (current.ok) return await engineStatus();
+    const info = await findEngine(config.engineDir || await autodetectEngine());
     if (!info) {
       const error = new Error('没有找到本机语音引擎（GPT-SoVITS 或 SakuraTTS）');
       engine.error = error.message;
@@ -758,7 +774,7 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
         const ready = await probeUrl({ force: true });
         if (!ready.ok) throw new Error(ready.error || '语音引擎启动了但没有响应');
         log('info', '本机语音引擎已就绪', { port: target.port });
-        return engineStatus();
+        return await engineStatus();
       } catch (error) {
         engine.error = String(error?.message || error).slice(0, 220);
         throw error;
@@ -781,7 +797,7 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
       await new Promise((resolve) => setTimeout(resolve, 600));
     }
     probe = { at: 0, url: '', ok: false, error: '', status: 0 };
-    return engineStatus();
+    return await engineStatus();
   }
 
   /** 默认端口没在监听时，自动拉起本机整合包（首次可能要转换权重）。 */
@@ -791,7 +807,7 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
     if (!target || target.port !== DEFAULT_ENGINE_PORT) return;
     const current = await probeUrl();
     if (current.ok) return;
-    if (!findEngine(config.engineDir || autodetectEngine())) return;
+    if (!await findEngine(config.engineDir || await autodetectEngine())) return;
     await startEngine();
   }
 
@@ -830,7 +846,7 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
 
     const job = chain.then(async () => {
       signal?.throwIfAborted();
-      const file = cacheFile(text, profile, reference, interval, moodKey);
+      const file = await cacheFile(text, profile, reference, interval, moodKey);
       const finish = (buffer, { cached, ms = 0, trim = null, usedMood = referenceMood, fallback = '' } = {}) => {
         const cps = Math.round(charsPerSecond(text, buffer) * 100) / 100;
         const moodUsed = usedMood || 'neutral';
@@ -880,7 +896,7 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
               prompt_text: ref.prompt,
               prompt_lang: ref.lang || 'ja',
               ...VOICE_PARAMS,
-              sample_steps: sampleSteps(),
+              sample_steps: await sampleSteps(),
               fragment_interval: interval,
               seed,
               parallel_infer: false,
@@ -969,7 +985,7 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
     return job;
   }
 
-  function status(characterId) {
+  async function status(characterId) {
     const size = cacheSize();
     if (config.url && (!probe.at || probe.url !== config.url || (!probe.ok && Date.now() - probe.at > 25_000))) {
       void probeUrl().catch(() => {});
@@ -981,7 +997,7 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
       error: probe.url === config.url ? probe.error : '',
       httpStatus: probe.status,
       cache: { files: size.files, bytes: size.bytes },
-      engine: engineStatus(),
+      engine: await engineStatus(),
       profiles: Object.keys(loadVoiceProfiles()).length,
       last,
     };
@@ -1006,8 +1022,10 @@ export function createPetVoice({ dataDir, publicDir = '', log = () => {} }) {
   }
   process.once('exit', killEngineOnExit);
 
-  // 启动时就把引擎目录认下来并保存，设置里一打开就能看到路径。
-  try { autodetectEngine(); } catch (error) { log('warning', '自动识别语音引擎失败', { error: String(error?.message || error) }); }
+  // 引擎目录在后台识别：设置里打开时通常已经认好，但不许阻塞主进程启动。
+  void autodetectEngine().catch((error) => {
+    log('warning', '自动识别语音引擎失败', { error: String(error?.message || error) });
+  });
 
   return {
     configure,

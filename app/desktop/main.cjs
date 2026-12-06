@@ -32,7 +32,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { migratePreferences } = require('./migrate.cjs');
 const { createWallpaperController } = require('./wallpaper.cjs');
+const { createShortcutManager } = require('./shortcuts.cjs');
 const { createDockWindow } = require('./dock.cjs');
+const { createTwilightAudio } = require('./twilight-audio.cjs');
+const { createOpraCatalog } = require('./opra-catalog.cjs');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const VERSION = require(path.join(ROOT, 'package.json')).version;
@@ -54,6 +57,11 @@ function perf(label) {
 }
 app.setName(APP_TITLE);
 app.setPath('userData', path.join(app.getPath('appData'), APP_TITLE));
+// QA 用：ANEMONE_USER_DATA=<目录> 可以把配置 / 单实例锁挪到隔离目录，
+// 这样已安装的版本还在跑的时候也能另起一个开发实例截图对比（正常启动不受影响）。
+if (process.env.ANEMONE_USER_DATA) {
+  try { app.setPath('userData', path.resolve(process.env.ANEMONE_USER_DATA)); } catch { /* 非法路径就按默认来 */ }
+}
 const DATA_DIR = path.join(app.getPath('userData'), 'data');
 // The game-like layout is designed in CSS pixels; forcing a 1:1 factor keeps
 // the maximized window, the fixed player bar and the transparent pet window
@@ -81,8 +89,212 @@ let booted = false;
 let wallpaper = null;
 let tray = null;
 let dockWindow = null;
+let settingsWindow = null;
+let playerWindow = null;
+let playlistWindow = null;
+let shortcuts = null;
 // 启动时自动挂壁纸：等渲染进程说"角色已经画好"再挂，别和首模型加载抢资源。
 let wallpaperAttachPending = false;
+
+/* ── 界面缩放 ────────────────────────────────────────────────────────────
+ * 页面是按 CSS 像素画的，窗口又固定成 1:1（见上面的 force-device-scale-factor），
+ * 所以换到更大 / 更高分辨率的显示器上，整套界面还是原来那么大，看着就是"变小了"。
+ * 这里给每个窗口设置 Chromium 的页面缩放：布局、按钮、字号、画布一起放大，
+ * 而且 devicePixelRatio 会跟着乘上去（Chromium 按新比例重新栅格化），放大了不会糊。
+ * 固定尺寸的窗口（桌宠、壁纸右上角面板）还得把外框按同一倍率放大，否则内容会被裁掉。
+ */
+const UI_SCALE_MIN = 60;
+const UI_SCALE_MAX = 250;
+const UI_SCALE_DEFAULT = 100;
+const UI_SCALE_STEP = 5;
+/** 设计基准：一整块 1920×1080 的屏幕，正好 100%。 */
+const UI_SCALE_REFERENCE = { width: 1920, height: 1080 };
+
+let uiScalePref = { mode: 'auto', percent: UI_SCALE_DEFAULT };
+let uiScaleApplied = UI_SCALE_DEFAULT;
+let uiScaleReapplyTimer = 0;
+/** 桌宠外框当前对应的倍率；null = 还没按倍率摆过。 */
+let petScaleApplied = null;
+
+function clampSetting(value, min, max, fallback) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(number)));
+}
+
+function normalizeUiScalePref(raw) {
+  return {
+    mode: raw?.mode === 'manual' ? 'manual' : 'auto',
+    percent: clampSetting(raw?.percent, UI_SCALE_MIN, UI_SCALE_MAX, UI_SCALE_DEFAULT),
+  };
+}
+
+function uiScaleFile() {
+  return path.join(app.getPath('userData'), 'ui-scale.json');
+}
+
+/** 偏好落盘在 userData：窗口一创建就能拿到倍率，不会先按 100% 画一帧再跳。 */
+function loadUiScalePref() {
+  try { uiScalePref = normalizeUiScalePref(JSON.parse(fs.readFileSync(uiScaleFile(), 'utf8'))); }
+  catch { uiScalePref = { mode: 'auto', percent: UI_SCALE_DEFAULT }; }
+  return uiScalePref;
+}
+
+function saveUiScalePref() {
+  try {
+    fs.mkdirSync(path.dirname(uiScaleFile()), { recursive: true });
+    fs.writeFileSync(uiScaleFile(), JSON.stringify(uiScalePref, null, 2));
+  } catch { /* 只读配置目录 */ }
+}
+
+function activeDisplay() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try { return screen.getDisplayMatching(mainWindow.getBounds()); } catch { /* 窗口正在销毁 */ }
+  }
+  return screen.getPrimaryDisplay();
+}
+
+/** 显示器在物理像素下的尺寸；强制 1:1 后 display.size 已经是物理像素，这里兜个底。 */
+function displayPixelSize(display) {
+  const factor = Number(display?.scaleFactor) > 0 ? Number(display.scaleFactor) : 1;
+  return {
+    width: Math.round((Number(display?.size?.width) || 0) * factor),
+    height: Math.round((Number(display?.size?.height) || 0) * factor),
+    scaleFactor: factor,
+  };
+}
+
+/**
+ * 自动倍率：屏幕相对 1920×1080 的倍率，5% 一档。
+ * 下限 100%（1080p 笔记本保持原样），上限 250%；2560×1440 → 135%，3840×2160 → 200%。
+ */
+function autoUiScalePercent(display = activeDisplay()) {
+  const { width, height } = displayPixelSize(display);
+  if (!(width > 0) || !(height > 0)) return UI_SCALE_DEFAULT;
+  const ratio = Math.min(width / UI_SCALE_REFERENCE.width, height / UI_SCALE_REFERENCE.height);
+  const snapped = Math.round(ratio * 20) / 20;
+  return clampSetting(snapped * 100, 100, UI_SCALE_MAX, UI_SCALE_DEFAULT);
+}
+
+function effectiveUiScalePercent(display = activeDisplay()) {
+  if (uiScalePref.mode === 'manual') {
+    return clampSetting(uiScalePref.percent, UI_SCALE_MIN, UI_SCALE_MAX, UI_SCALE_DEFAULT);
+  }
+  return autoUiScalePercent(display);
+}
+
+function uiScaleFactor(percent = uiScaleApplied) {
+  return clampSetting(percent, UI_SCALE_MIN, UI_SCALE_MAX, UI_SCALE_DEFAULT) / 100;
+}
+
+/**
+ * 桌宠是固定尺寸窗口（660×800），放大后要连外框一起放大，否则内容被裁。
+ * 注意：Chromium 的页面缩放是**按源（origin）记**的，主界面和桌宠同源，
+ * 所以所有窗口必须用同一个倍率——这里只处理"外框放不放得下"，不能再单独给
+ * 桌宠设一个倍率，否则后写的那个会盖掉主界面。
+ */
+function petBaseSize(percent = uiScaleApplied) {
+  const factor = uiScaleFactor(percent);
+  return {
+    width: Math.round(PET_SIZE.width * factor),
+    height: Math.round(PET_SIZE.height * factor),
+  };
+}
+
+/** 桌宠外框的实际尺寸：按倍率放大，但整体不超出工作区（超了会顶到屏幕外）。 */
+function petWindowSize(display = activeDisplay()) {
+  const base = petBaseSize();
+  const area = dipWorkArea(display);
+  return {
+    width: Math.round(Math.min(base.width, Math.max(340, area.width - 40))),
+    height: Math.round(Math.min(base.height, Math.max(440, area.height - 52))),
+  };
+}
+
+function petChatWidth(percent = uiScaleApplied) {
+  return Math.round(PET_CHAT_WIDTH * uiScaleFactor(percent));
+}
+
+function zoomableWindows() {
+  const list = [mainWindow, petWindow];
+  const dock = dockWindow?.getWindow?.();
+  if (dock) list.push(dock);
+  return list.filter((win) => win && !win.isDestroyed());
+}
+
+function applyZoomToWindow(win, percent = uiScaleApplied) {
+  if (!win || win.isDestroyed()) return;
+  try { win.webContents.setZoomFactor(uiScaleFactor(percent)); } catch { /* 还没加载好 */ }
+}
+
+function resizePetForScale() {
+  if (!petWindow || petWindow.isDestroyed()) return;
+  // 只在倍率真的变了时改外框：不然主窗口每动一下都会把用户拖好的桌宠拽回去。
+  if (petScaleApplied === uiScaleApplied) return;
+  petScaleApplied = uiScaleApplied;
+  const chatWasOpen = Boolean(petChatBounds);
+  petChatBounds = null;
+  const size = petWindowSize();
+  const current = petWindow.getBounds();
+  petWindow.setBounds(clampPetBounds({
+    x: current.x, y: current.y, width: size.width, height: size.height,
+  }), false);
+  if (chatWasOpen) setPetChatOpen(true);
+}
+
+function uiScaleReport() {
+  const display = activeDisplay();
+  const pixels = displayPixelSize(display);
+  return {
+    desktop: true,
+    mode: uiScalePref.mode,
+    percent: clampSetting(uiScalePref.percent, UI_SCALE_MIN, UI_SCALE_MAX, UI_SCALE_DEFAULT),
+    applied: uiScaleApplied,
+    auto: autoUiScalePercent(display),
+    min: UI_SCALE_MIN,
+    max: UI_SCALE_MAX,
+    step: UI_SCALE_STEP,
+    display: {
+      width: pixels.width,
+      height: pixels.height,
+      scaleFactor: pixels.scaleFactor,
+      label: display?.label || '',
+    },
+  };
+}
+
+function notifyUiScale() {
+  const report = uiScaleReport();
+  for (const win of zoomableWindows()) {
+    if (win.webContents.isDestroyed()) continue;
+    try { win.webContents.send('ui:scale', report); } catch { /* 还没加载好 */ }
+  }
+  return report;
+}
+
+/** 把当前倍率铺到所有窗口上；persist 时顺手落盘，notify 时回执给页面。 */
+function applyUiScale({ persist = false, notify = true } = {}) {
+  uiScaleApplied = effectiveUiScalePercent();
+  for (const win of zoomableWindows()) applyZoomToWindow(win);
+  resizePetForScale();
+  dockWindow?.applyScale?.(uiScaleApplied);
+  if (persist) saveUiScalePref();
+  return notify ? notifyUiScale() : uiScaleReport();
+}
+
+/** 自动模式：换屏幕 / 改系统缩放后重新算一次，别让界面一直停在旧倍率上。 */
+function scheduleUiScaleReapply() {
+  if (uiScalePref.mode !== 'auto') return;
+  clearTimeout(uiScaleReapplyTimer);
+  uiScaleReapplyTimer = setTimeout(() => { applyUiScale(); }, 400);
+  uiScaleReapplyTimer.unref?.();
+}
+
+function watchDisplays() {
+  for (const event of ['display-metrics-changed', 'display-added', 'display-removed']) {
+    screen.on(event, scheduleUiScaleReapply);
+  }
+}
 
 /* ── 壁纸模式的偏好（wallpaper_mode / wallpaper_forward_mouse） ───────── */
 
@@ -127,6 +339,7 @@ function scheduleRevealMainWindow() {
   revealTimers = [
     setTimeout(reveal, 260),
     setTimeout(reveal, 900),
+    setTimeout(reveal, 1600),
   ];
   reveal();
 }
@@ -154,6 +367,9 @@ function startCoverWatch() {
     if (mainWindow && !mainWindow.isDestroyed()) {
       try { mainWindow.webContents.send('stage:visible', visible); } catch { /* not loaded */ }
     }
+    // 桌面被别的窗口盖住 / 重新露出来时，壁纸模式的附属窗口跟着一起进出，
+    // 免得它们一直浮在最上层"穿过"别人的窗口。
+    syncAuxWindows();
   }, 2000);
   coverTimer.unref?.();
 }
@@ -231,8 +447,7 @@ function clampPetBounds(bounds) {
 
 function defaultPetBounds() {
   const area = dipWorkArea();
-  const width = Math.min(PET_SIZE.width, Math.max(340, area.width - 40));
-  const height = Math.min(PET_SIZE.height, Math.max(440, area.height - 52));
+  const { width, height } = petWindowSize();
   return clampPetBounds({
     x: Math.round(area.x + area.width - width - 20),
     y: Math.round(area.y + area.height - height - 20),
@@ -242,14 +457,12 @@ function defaultPetBounds() {
 }
 
 function focusOrCreateMainWindow() {
-  // 壁纸模式下主窗口被挂进了桌面壁纸层，show() 拉不出来：先把壁纸模式退掉再当普通窗口用。
-  if (wallpaper?.isAttached()) {
-    wallpaper.setEnabled(false);
-    applyWallpaperWindowMode(false);
-    notifyWallpaperState();
-    // detach 是异步的（helper 要把窗口 SetParent 回桌面，几十到几百毫秒），
-    // 这一刻 show() 还挂在 Progman 下面，等于白亮；补几次确保用户真的看到窗口。
+  // 壁纸模式下主窗口被挂进了桌面壁纸层，show() 拉不出来：先请求退出壁纸，
+  // 等状态机确认 detach 完成后再显示。不能在这里自己做 show()。
+  const phase = wallpaper?.phase?.() || 'off';
+  if (phase === 'attaching' || phase === 'on' || phase === 'detaching') {
     scheduleRevealMainWindow();
+    wallpaper.setEnabled(false).finally(() => scheduleRevealMainWindow());
     return;
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -274,7 +487,14 @@ function sendPetState() {
 }
 
 function mainWindowState() {
-  return { maximized: mainWindow.isMaximized(), fullscreen: mainWindow.isFullScreen() };
+  return {
+    maximized: mainWindow.isMaximized(),
+    fullscreen: mainWindow.isFullScreen(),
+    visible: mainWindow.isVisible(),
+    minimized: mainWindow.isMinimized(),
+    focused: mainWindow.isFocused(),
+    bounds: mainWindow.getBounds(),
+  };
 }
 
 function createMainWindow() {
@@ -298,6 +518,9 @@ function createMainWindow() {
     icon: path.join(__dirname, 'icon.ico'),
     autoHideMenuBar: true,
     webPreferences: {
+      // 界面缩放从第一帧就生效：写在这里比 loadURL 之后再 setZoomFactor 稳，
+      // 否则页面会先按 100% 画完再跳一下（开场动画看着最明显）。
+      zoomFactor: uiScaleFactor(),
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
@@ -320,6 +543,11 @@ function createMainWindow() {
   window.webContents.on('did-finish-load', publishWindowState);
   mainWindow.on('page-title-updated', (event) => event.preventDefault());
   guardNavigation(mainWindow);
+  applyZoomToWindow(mainWindow);
+  mainWindow.webContents.on('did-finish-load', () => applyZoomToWindow(mainWindow));
+  // 窗口被拖到另一块屏幕上时（自动模式）重算一次倍率。
+  mainWindow.on('moved', scheduleUiScaleReapply);
+  mainWindow.on('maximize', scheduleUiScaleReapply);
   perf('窗口已创建，请求加载页面');
   mainWindow.loadURL(`${APP_URL}/`).catch(console.error);
   mainWindow.webContents.once('dom-ready', () => perf('dom-ready'));
@@ -349,6 +577,8 @@ function createMainWindow() {
   });
   mainWindow.on('closed', () => {
     clearTimeout(showFallback);
+    destroyPlayerWindow();
+    destroyPlaylistWindow();
     mainWindow = null;
     songReceiver = null;
   });
@@ -380,21 +610,17 @@ function hidePetWindow() {
 
 function createPetWindow() {
   if (petWindow && !petWindow.isDestroyed()) return petWindow;
-  const area = dipWorkArea();
-  const petSize = {
-    width: Math.min(PET_SIZE.width, Math.max(340, area.width - 40)),
-    height: Math.min(PET_SIZE.height, Math.max(440, area.height - 52)),
-  };
+  const petSize = petWindowSize();
   const remembered = readPetState();
   const bounds = remembered
     ? clampPetBounds({ ...remembered, ...petSize })
     : defaultPetBounds();
   petWindow = new BrowserWindow({
     ...bounds,
-    minWidth: 380,
-    minHeight: 520,
-    maxWidth: 1100,
-    maxHeight: 1000,
+    minWidth: petSize.width,
+    minHeight: petSize.height,
+    maxWidth: Math.max(petSize.width, Math.round(1100 * uiScaleFactor())),
+    maxHeight: Math.max(petSize.height, Math.round(1000 * uiScaleFactor())),
     frame: false,
     transparent: true,
     hasShadow: false,
@@ -409,6 +635,7 @@ function createPetWindow() {
     backgroundColor: '#00000000',
     title: 'Anemone Echo Pet',
     webPreferences: {
+      zoomFactor: uiScaleFactor(),
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
@@ -420,6 +647,9 @@ function createPetWindow() {
   petWindow.setAlwaysOnTop(true, 'floating');
   petWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   guardNavigation(petWindow);
+  petScaleApplied = uiScaleApplied;
+  applyZoomToWindow(petWindow);
+  petWindow.webContents.on('did-finish-load', () => applyZoomToWindow(petWindow));
   petWindow.loadURL(`${APP_URL}/pet.html?desktop=1`).catch(console.error);
   petWindow.once('ready-to-show', () => {
     if (petVisible) petWindow.showInactive();
@@ -429,6 +659,7 @@ function createPetWindow() {
     petWindow = null;
     petChatBounds = null;
     petVisible = false;
+    petScaleApplied = null;
     sendPetState();
   });
   petWindow.on('moved', schedulePetStateWrite);
@@ -448,7 +679,9 @@ function setPetChatOpen(open) {
   if (open) {
     const compact = petWindow.getBounds();
     const area = dipWorkArea(screen.getDisplayMatching(compact));
-    const width = Math.max(compact.width, Math.min(1100, compact.width + PET_CHAT_WIDTH, Math.floor(area.width - 12)));
+    // 对话面板也是页面的一部分，跟着界面缩放一起变宽，外框要按同样倍率让位。
+    const room = Math.max(compact.width, Math.round(1100 * uiScaleFactor()));
+    const width = Math.max(compact.width, Math.min(room, compact.width + petChatWidth(), Math.floor(area.width - 12)));
     const expanded = clampPetBounds({ ...compact, width });
     petWindow.setBounds(expanded);
     petChatBounds = { compact, expanded: petWindow.getBounds() };
@@ -528,13 +761,14 @@ function stopPetDrag() {
 /** 连续三帧把外框锁回目标尺寸，把高 DPI 下迟到的 1~2px 换算吃掉。 */
 function settlePetSize() {
   if (!petWindow || petWindow.isDestroyed()) return;
+  const base = petWindowSize();
   let pass = 0;
   const correct = () => {
     if (!petWindow || petWindow.isDestroyed()) return;
     const bounds = petWindow.getBounds();
     const target = petChatBounds ? petChatBounds.expanded : null;
-    const width = target?.width || PET_SIZE.width;
-    const height = target?.height || PET_SIZE.height;
+    const width = target?.width || base.width;
+    const height = target?.height || base.height;
     if (bounds.width !== width || bounds.height !== height) {
       petWindow.setBounds({ x: bounds.x, y: bounds.y, width, height }, false);
     }
@@ -565,40 +799,47 @@ function createTray() {
 
 function refreshTrayMenu() {
   if (!tray) return;
-  const attached = Boolean(wallpaper?.isAttached());
+  const report = wallpaperReport();
+  const phase = report.phase || 'off';
+  const desired = report.desired ?? report.enabled;
+  const transitioning = phase === 'attaching' || phase === 'detaching';
+  const firstLabel = phase === 'attaching' ? '正在进入壁纸…'
+    : phase === 'detaching' ? '正在退出壁纸…'
+      : report.attached ? '回到主窗口' : '显示主窗口';
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: attached ? '回到主窗口' : '显示主窗口', click: () => focusOrCreateMainWindow() },
+    { label: firstLabel, enabled: !transitioning, click: () => focusOrCreateMainWindow() },
     { type: 'separator' },
     {
       label: '桌面壁纸模式',
       type: 'checkbox',
-      checked: wallpaperStore.get('wallpaper_mode', false) === true,
-      click: (item) => {
+      checked: Boolean(desired),
+      enabled: !transitioning,
+      click: async (item) => {
         if (!wallpaper) return;
-        const result = wallpaper.setEnabled(Boolean(item.checked));
-        applyWallpaperWindowMode(Boolean(item.checked));
-        notifyWallpaperState();
-        if (!result.ok && result.error) dialog.showMessageBox({ message: '壁纸模式没能打开', detail: result.error });
+        const result = await wallpaper.setEnabled(Boolean(item.checked));
         refreshTrayMenu();
+        if (result.error) {
+          dialog.showMessageBox({
+            message: item.checked ? '壁纸模式没能打开' : '壁纸模式没能关闭',
+            detail: result.error,
+          });
+        }
       },
     },
     {
       label: '壁纸模式保留交互',
       type: 'checkbox',
-      checked: wallpaperStore.get('wallpaper_forward_mouse', true) !== false,
+      checked: report.forwardMouse !== false,
+      enabled: Boolean(desired) && phase === 'on',
       click: (item) => {
         wallpaper?.setForwardMouse(Boolean(item.checked));
-        notifyWallpaperState();
         refreshTrayMenu();
       },
     },
     { type: 'separator' },
     {
-      label: '打开设置',
-      click: () => {
-        focusOrCreateMainWindow();
-        notify('anemone:open-settings');
-      },
+      label: '设置',
+      click: () => openSettingsSurface(),
     },
     { type: 'separator' },
     { label: '退出 Anemone Echo', click: () => { wallpaper?.dispose(); app.quit(); } },
@@ -622,7 +863,7 @@ function wallpaperReport() {
 
 function notifyWallpaperState() {
   const report = wallpaperReport();
-  for (const win of [mainWindow, petWindow]) {
+  for (const win of [mainWindow, petWindow, settingsWindow]) {
     if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
       try { win.webContents.send('wallpaper:state', report); } catch { /* 正在销毁 */ }
     }
@@ -638,7 +879,24 @@ function ensureDockWindow() {
     app,
     screen,
     url: `${APP_URL}/dock.html`,
-    onAction: (action) => notify('anemone:dock-action', action),
+    // 面板是固定尺寸的置顶小窗：跟着界面缩放把外框一起放大。
+    getUiScale: () => uiScaleApplied,
+    onAction: (action) => {
+      // 壁纸里的「设置」「播放」「歌单」由主进程开自己的窗口；其余动作交给主窗口。
+      if (action === 'settings') {
+        openSettingsSurface();
+        return;
+      }
+      if (action === 'player') {
+        togglePlayerWindow();
+        return;
+      }
+      if (action === 'playlist') {
+        togglePlaylistWindow();
+        return;
+      }
+      notify('anemone:dock-action', action);
+    },
     // 光标在别的应用窗口上时面板不浮出，只在桌面上响应。
     isDesktopCursor: () => (wallpaper?.probeCursor ? wallpaper.probeCursor() : Promise.resolve(null)),
     log: console,
@@ -654,9 +912,334 @@ function destroyDockWindow() {
   dockWindow = null;
 }
 
-function syncDockVisibility() {
-  if (wallpaper?.isAttached()) ensureDockWindow();
-  else destroyDockWindow();
+function syncDockVisibility(state = wallpaperReport()) {
+  const phase = state.phase || 'off';
+  const visible = phase === 'on' || phase === 'attaching';
+  if (visible) ensureDockWindow();
+  else {
+    destroyDockWindow();
+    destroyPlayerWindow();
+    destroyPlaylistWindow();
+  }
+}
+
+/* ── 独立壁纸设置窗 ────────────────────────────────────────────────────
+ * 壁纸模式下主窗口在图标层下面，设置面板打不开；右上角面板又依赖鼠标转发。
+ * 这个窗口是普通顶层窗口：任务栏可见、可拖动、无边框，不依赖交互开关。 */
+const SETTINGS_SIZE = { width: 520, height: 720 };
+
+/** One entry point: wallpaper mode uses the standalone window, otherwise the
+ *  embedded sheet in the main window. */
+function openSettingsSurface() {
+  const phase = wallpaper?.phase?.() || 'off';
+  if (phase === 'on' || phase === 'attaching' || phase === 'detaching') {
+    ensureSettingsWindow();
+    return;
+  }
+  focusOrCreateMainWindow();
+  notify('anemone:open-settings');
+}
+
+function ensureSettingsWindow() {
+  if (settingsWindow && !settingsWindow.isDestroyed()) {
+    if (settingsWindow.isMinimized()) settingsWindow.restore();
+    settingsWindow.show();
+    settingsWindow.focus();
+    return settingsWindow;
+  }
+  const display = screen.getPrimaryDisplay();
+  const area = display.workArea;
+  const width = Math.min(SETTINGS_SIZE.width, area.width - 40);
+  const height = Math.min(SETTINGS_SIZE.height, area.height - 40);
+  const x = Math.round(area.x + (area.width - width) / 2);
+  const y = Math.round(area.y + (area.height - height) / 2);
+  settingsWindow = new BrowserWindow({
+    x,
+    y,
+    width,
+    height,
+    frame: false,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: false,
+    alwaysOnTop: true,
+    show: false,
+    backgroundColor: '#171512',
+    title: 'Anemone Echo 设置',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+      spellcheck: false,
+    },
+  });
+  settingsWindow.setAlwaysOnTop(true, 'screen-saver');
+  guardNavigation(settingsWindow);
+  settingsWindow.loadURL(`${APP_URL}/settings.html`).catch(console.error);
+  settingsWindow.once('ready-to-show', () => {
+    if (!settingsWindow || settingsWindow.isDestroyed()) return;
+    settingsWindow.show();
+    settingsWindow.focus();
+  });
+  settingsWindow.on('closed', () => { settingsWindow = null; });
+  return settingsWindow;
+}
+
+function destroySettingsWindow() {
+  if (!settingsWindow) return;
+  settingsWindow.destroy();
+  settingsWindow = null;
+}
+
+/* ── 壁纸模式播放条窗口 ────────────────────────────────────────────────
+ * A frameless always-on-top copy of the main window playerbar. It is fixed
+ * above the taskbar (not movable) and mirrors the main renderer's state. */
+const PLAYER_WINDOW_SIZE = { width: 1040, height: 116 };
+
+function playerWindowBounds() {
+  const area = screen.getPrimaryDisplay().workArea;
+  const width = Math.min(PLAYER_WINDOW_SIZE.width, Math.max(720, area.width - 40));
+  const height = PLAYER_WINDOW_SIZE.height;
+  return {
+    x: Math.round(area.x + (area.width - width) / 2),
+    y: Math.round(area.y + area.height - height - 24),
+    width,
+    height,
+  };
+}
+
+function notifyPlayerWindowVisibility(visible) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try { mainWindow.webContents.send('player-window:visibility', Boolean(visible)); } catch { /* not loaded */ }
+}
+
+/**
+ * 壁纸模式的附属窗口（播放条 / 歌单）。
+ *
+ * 它们曾经是 `alwaysOnTop(true, 'screen-saver')`：那是最高层级，会一直压在别的应用
+ * 窗口上面——切到浏览器/IDE 时它们还浮着，就是用户看到的"穿屏"。
+ *
+ * 现在改成**普通窗口**：
+ *   - 普通顶层窗口本来就位于桌面壁纸/图标之上，所以贴在桌面上照样看得到、点得到；
+ *   - 一旦激活别的应用，它们会正常被盖住，不会穿过去。
+ *
+ * 另外别再拿 probeCover 来判可见性：那个探针在屏幕中心取 9 个点，我们自己的歌单窗
+ * 正好盖住这些点，于是"一显示就被判成被遮挡然后自己藏起来"，播放按钮看起来就是坏的。
+ * 这里只按"壁纸是否挂着"决定要不要显示。
+ */
+let playerWanted = false;
+let playlistWanted = false;
+
+function auxWindowsShouldShow() {
+  return Boolean(wallpaper?.isAttached?.());
+}
+
+function syncPlayerWindowVisibility() {
+  if (!playerWindow || playerWindow.isDestroyed()) return;
+  const shouldShow = playerWanted && auxWindowsShouldShow();
+  if (shouldShow) {
+    if (!playerWindow.isVisible()) {
+      playerWindow.setBounds(playerWindowBounds());
+      playerWindow.showInactive();
+    }
+    notifyPlayerWindowVisibility(true);
+    return;
+  }
+  if (playerWindow.isVisible()) playerWindow.hide();
+  notifyPlayerWindowVisibility(false);
+}
+
+function syncPlaylistWindowVisibility() {
+  if (!playlistWindow || playlistWindow.isDestroyed()) return;
+  const shouldShow = playlistWanted && auxWindowsShouldShow();
+  if (shouldShow) {
+    if (!playlistWindow.isVisible()) {
+      playlistWindow.setBounds(playlistWindowBounds());
+      playlistWindow.showInactive();
+    }
+    notifyPlaylistWindowVisibility(true);
+    return;
+  }
+  if (playlistWindow.isVisible()) playlistWindow.hide();
+  notifyPlaylistWindowVisibility(false);
+}
+
+function syncAuxWindows() {
+  syncPlayerWindowVisibility();
+  syncPlaylistWindowVisibility();
+}
+
+function ensurePlayerWindow() {
+  if (playerWindow && !playerWindow.isDestroyed()) return playerWindow;
+  playerWindow = new BrowserWindow({
+    ...playerWindowBounds(),
+    frame: false,
+    transparent: true,
+    hasShadow: false,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    show: false,
+    // 普通窗口：在桌面之上、在别的应用之下，切走就被盖住（不穿屏）。
+    alwaysOnTop: false,
+    backgroundColor: '#00000000',
+    title: 'Anemone Player',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+      spellcheck: false,
+    },
+  });
+  playerWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  guardNavigation(playerWindow);
+  playerWindow.loadURL(`${APP_URL}/player-window.html`).catch(console.error);
+  playerWindow.webContents.on('did-finish-load', () => {
+    if (playerWindow?.isVisible()) notifyPlayerWindowVisibility(true);
+  });
+  playerWindow.on('closed', () => {
+    playerWindow = null;
+    notifyPlayerWindowVisibility(false);
+  });
+  return playerWindow;
+}
+
+function showPlayerWindow() {
+  const win = ensurePlayerWindow();
+  if (!win || win.isDestroyed()) return;
+  playerWanted = true;
+  win.setBounds(playerWindowBounds());
+  syncPlayerWindowVisibility();
+  // 别等下一轮 2s 轮询：立刻问一次"桌面现在是不是露着"。
+  refreshDesktopVisibility();
+}
+
+function hidePlayerWindow() {
+  playerWanted = false;
+  syncPlayerWindowVisibility();
+}
+
+function togglePlayerWindow() {
+  if (playerWanted) hidePlayerWindow();
+  else showPlayerWindow();
+}
+
+function destroyPlayerWindow() {
+  if (!playerWindow) return;
+  const win = playerWindow;
+  playerWindow = null;
+  playerWanted = false;
+  notifyPlayerWindowVisibility(false);
+  try { win.destroy(); } catch { /* already gone */ }
+}
+
+/* ── 壁纸模式歌单窗口 ──────────────────────────────────────────────────
+ * A movable 4:3 paper sheet centred on the display. It shares the app origin
+ * with the main window, so playlists come from the same localStorage and song
+ * playback is relayed through the main renderer. */
+const PLAYLIST_WINDOW_RATIO = 4 / 3;
+
+function playlistWindowBounds() {
+  const area = screen.getPrimaryDisplay().workArea;
+  let height = Math.min(760, area.height - 80);
+  let width = Math.round(height * PLAYLIST_WINDOW_RATIO);
+  if (width > area.width - 80) {
+    width = area.width - 80;
+    height = Math.round(width / PLAYLIST_WINDOW_RATIO);
+  }
+  return {
+    x: Math.round(area.x + (area.width - width) / 2),
+    y: Math.round(area.y + (area.height - height) / 2),
+    width,
+    height,
+  };
+}
+
+function notifyPlaylistWindowVisibility(visible) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  try { mainWindow.webContents.send('playlist-window:visibility', Boolean(visible)); } catch { /* not loaded */ }
+}
+
+function ensurePlaylistWindow() {
+  if (playlistWindow && !playlistWindow.isDestroyed()) return playlistWindow;
+  playlistWindow = new BrowserWindow({
+    ...playlistWindowBounds(),
+    frame: false,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: false,
+    // 同上：普通窗口，贴着桌面但不压住别的应用。
+    alwaysOnTop: false,
+    show: false,
+    backgroundColor: '#f7efe2',
+    title: 'Anemone Echo 歌单',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+      spellcheck: false,
+    },
+  });
+  guardNavigation(playlistWindow);
+  playlistWindow.loadURL(`${APP_URL}/playlist-window.html`).catch(console.error);
+  playlistWindow.on('closed', () => {
+    playlistWindow = null;
+    notifyPlaylistWindowVisibility(false);
+  });
+  return playlistWindow;
+}
+
+function showPlaylistWindow() {
+  const win = ensurePlaylistWindow();
+  if (!win || win.isDestroyed()) return;
+  playlistWanted = true;
+  if (win.isMinimized()) win.restore();
+  syncPlaylistWindowVisibility();
+  win.focus();
+  // 和播放条一样：立刻确认一次桌面是否露着，别等下一轮轮询。
+  refreshDesktopVisibility();
+}
+
+function hidePlaylistWindow() {
+  playlistWanted = false;
+  syncPlaylistWindowVisibility();
+}
+
+function togglePlaylistWindow() {
+  if (playlistWanted) hidePlaylistWindow();
+  else showPlaylistWindow();
+}
+
+function destroyPlaylistWindow() {
+  if (!playlistWindow) return;
+  const win = playlistWindow;
+  playlistWindow = null;
+  playlistWanted = false;
+  notifyPlaylistWindowVisibility(false);
+  try { win.destroy(); } catch { /* already gone */ }
+}
+
+/** 立刻问一次"桌面现在露着吗"，并把结果应用到壁纸模式的附属窗口上。 */
+function refreshDesktopVisibility() {
+  if (!wallpaper?.isAttached?.()) return;
+  void wallpaper.probeCover?.().then((result) => {
+    if (!result) return;
+    coverVisible = result.visible !== false;
+    syncAuxWindows();
+  }).catch(() => {});
 }
 
 /* ── 开机自启动（直接进壁纸模式） ───────────────────────────────────
@@ -682,14 +1265,99 @@ function applyAutoStart(enabled) {
   return { ok: true, enabled: wanted, registered, packaged: app.isPackaged };
 }
 
+let dockQuerySeq = 0;
+const dockQueries = new Map();
+
+/* 高保真音频引擎：首次访问时才加载（26MB DLL，别拖慢启动）。 */
+let twilightAudio = null;
+
+function ensureTwilightAudio() {
+  if (!twilightAudio) {
+    twilightAudio = createTwilightAudio({
+      engineDir: path.join(process.resourcesPath || ROOT, 'audio-engine'),
+      log: console,
+    });
+  }
+  return twilightAudio;
+}
+
+/* OPRA 耳机补偿目录：按需下载并缓存到数据目录。 */
+let opraCatalog = null;
+
+function ensureOpra() {
+  if (!opraCatalog) {
+    opraCatalog = createOpraCatalog({ dataDir: path.join(app.getPath('userData'), 'data'), log: console });
+  }
+  return opraCatalog;
+}
+
 function registerIpc() {
+  // 界面缩放：读回执 / 改倍率。渲染进程只管偏好，真正铺到窗口上的是这里。
+  ipcMain.handle('ui:scale', () => uiScaleReport());
+  ipcMain.handle('ui:scale:set', (_event, payload) => {
+    uiScalePref = normalizeUiScalePref(payload);
+    uiScaleApplied = effectiveUiScalePercent();
+    return applyUiScale({ persist: true });
+  });
   ipcMain.handle('wallpaper:get', () => wallpaperReport());
+  ipcMain.handle('wallpaper:probe-cursor', () => (wallpaper?.probeCursor ? wallpaper.probeCursor() : null));
+  ipcMain.handle('presentation:foreground', () => (wallpaper?.probeForeground ? wallpaper.probeForeground() : null));
+  ipcMain.handle('presentation:covered', () => (wallpaper?.probeCover ? wallpaper.probeCover() : null));
+  ipcMain.handle('app:version', () => VERSION);
+
+  /* ── 高保真音频引擎（WASAPI 独占 / ASIO / DSD / DSP） ────────────────
+   * 引擎是原生 N-API 模块，只能在主进程加载；渲染层通过这里按白名单转发。 */
+  ipcMain.handle('twilight:overview', () => {
+    const engine = ensureTwilightAudio();
+    return engine.overview();
+  });
+  ipcMain.handle('twilight:call', (_event, payload = {}) => {
+    const engine = ensureTwilightAudio();
+    const method = String(payload?.method || '');
+    const args = Array.isArray(payload?.args) ? payload.args : [];
+    return engine.run(method, args);
+  });
+  ipcMain.handle('twilight:analysis', () => ensureTwilightAudio().analysis());
+
+  /* ── OPRA 耳机补偿目录 ─────────────────────────────────────────── */
+  ipcMain.handle('opra:search', async (_event, payload = {}) => {
+    try {
+      return await ensureOpra().search(String(payload?.query || ''), { limit: Number(payload?.limit) || 40 });
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error) };
+    }
+  });
+  ipcMain.handle('opra:get', async (_event, id) => {
+    try {
+      return await ensureOpra().get(String(id || ''));
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error) };
+    }
+  });
+  ipcMain.handle('opra:refresh', async () => {
+    try {
+      return await ensureOpra().refresh();
+    } catch (error) {
+      return { ok: false, error: String(error?.message || error) };
+    }
+  });
+  ipcMain.handle('opra:status', () => ensureOpra().status());
+  ipcMain.on('settings:action', (event, action) => {
+    if (!settingsWindow || event.sender !== settingsWindow.webContents) return;
+    const name = String(action);
+    if (!['open-songs', 'open-style', 'dialogue-settings'].includes(name)) return;
+    focusOrCreateMainWindow();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try { mainWindow.webContents.send('settings:action', name); } catch { /* not loaded */ }
+    }
+  });
+  ipcMain.handle('shortcuts:get', () => (shortcuts ? shortcuts.report() : { bindings: {}, status: {}, ready: false }));
+  ipcMain.handle('shortcuts:retry', () => (shortcuts ? shortcuts.registerAll() : { bindings: {}, status: {}, ready: false }));
   ipcMain.handle('wallpaper:set', async (_event, value) => {
     if (!wallpaper) return { ok: false, error: '壁纸模式只在桌面版可用' };
-    const result = wallpaper.setEnabled(Boolean(value));
-    applyWallpaperWindowMode(Boolean(value));
-    notifyWallpaperState();
-    return result;
+    const report = await wallpaper.setEnabled(Boolean(value));
+    const ok = Boolean(value) ? report.phase === 'on' : report.phase === 'off';
+    return { ok, ...report };
   });
   ipcMain.handle('wallpaper:auto-start', async (_event, value) => {
     if (value === undefined) {
@@ -706,9 +1374,18 @@ function registerIpc() {
     return report;
   });
   // 置顶面板：进热区要交互、离开要恢复穿透；按钮动作转给主窗口执行。
+  ipcMain.on('settings:open', () => openSettingsSurface());
+  ipcMain.on('settings:close', (event) => {
+    if (settingsWindow && event.sender === settingsWindow.webContents) settingsWindow.close();
+  });
+  // 置顶面板：进热区要交互、离开要恢复穿透；按钮动作转给主窗口执行。
   ipcMain.on('dock:set-interactive', (event, value) => {
     if (!dockWindow || event.sender !== dockWindow.getWindow()?.webContents) return;
     dockWindow.reportHover(Boolean(value));
+  });
+  ipcMain.on('dock:hide', (event) => {
+    if (!dockWindow || event.sender !== dockWindow.getWindow()?.webContents) return;
+    dockWindow.hide();
   });
   ipcMain.on('dock:action', (event, action) => {
     if (!dockWindow || event.sender !== dockWindow.getWindow()?.webContents) return;
@@ -717,6 +1394,72 @@ function registerIpc() {
   ipcMain.on('dock:state', (event, state) => {
     if (!dockWindow || event.sender !== mainWindow?.webContents) return;
     try { dockWindow.getWindow()?.webContents.send('dock:state', state); } catch { /* 窗口未就绪 */ }
+  });
+  ipcMain.on('dock:view', (event, view) => {
+    if (!dockWindow || event.sender !== dockWindow.getWindow()?.webContents) return;
+    dockWindow.setView(String(view));
+  });
+  ipcMain.handle('dock:request', (event, request = {}) => {
+    if (!dockWindow || event.sender !== dockWindow.getWindow()?.webContents) return null;
+    if (!mainWindow || mainWindow.isDestroyed()) return null;
+    const id = ++dockQuerySeq;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        dockQueries.delete(id);
+        resolve(null);
+      }, 2500);
+      dockQueries.set(id, { resolve, timer });
+      try {
+        mainWindow.webContents.send('dock:query', {
+          id,
+          type: String(request.type || ''),
+          payload: request.payload || null,
+        });
+      } catch {
+        clearTimeout(timer);
+        dockQueries.delete(id);
+        resolve(null);
+      }
+    });
+  });
+  ipcMain.on('dock:query-result', (event, message = {}) => {
+    if (event.sender !== mainWindow?.webContents) return;
+    const pending = dockQueries.get(message.id);
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    dockQueries.delete(message.id);
+    pending.resolve(message.data ?? null);
+  });
+  ipcMain.on('player-window:state', (event, state) => {
+    if (!playerWindow || event.sender !== mainWindow?.webContents) return;
+    try { playerWindow.webContents.send('player-window:state', state); } catch { /* closing */ }
+  });
+  ipcMain.on('player-window:command', (event, message = {}) => {
+    if (!playerWindow || event.sender !== playerWindow.webContents) return;
+    const name = String(message.name || '');
+    if (name === 'close') {
+      hidePlayerWindow();
+      return;
+    }
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    try {
+      mainWindow.webContents.send('player-window:command', { name, value: message.value });
+    } catch { /* not loaded */ }
+  });
+  ipcMain.on('player-window:close', (event) => {
+    if (playerWindow && event.sender === playerWindow.webContents) hidePlayerWindow();
+  });
+  ipcMain.on('playlist-window:state', (event, state) => {
+    if (!playlistWindow || event.sender !== mainWindow?.webContents) return;
+    try { playlistWindow.webContents.send('playlist-window:state', state); } catch { /* closing */ }
+  });
+  ipcMain.on('playlist-window:command', (event, message = {}) => {
+    if (!playlistWindow || event.sender !== playlistWindow.webContents) return;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    try { mainWindow.webContents.send('playlist-window:command', message); } catch { /* not loaded */ }
+  });
+  ipcMain.on('playlist-window:close', (event) => {
+    if (playlistWindow && event.sender === playlistWindow.webContents) hidePlaylistWindow();
   });
   ipcMain.on('pet:chat-open', (event, open) => {
     if (event.sender === petWindow?.webContents) setPetChatOpen(Boolean(open));
@@ -838,6 +1581,15 @@ async function boot() {
       return {};
     });
     registerIpc();
+    shortcuts = createShortcutManager({
+      send: (action) => {
+        if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+          mainWindow.webContents.send('player:command', action);
+        }
+      },
+      log: console,
+    });
+    shortcuts.registerAll();
     wallpaperStore.load();
     wallpaper = createWallpaperController({
       app,
@@ -845,26 +1597,49 @@ async function boot() {
       getWindow: () => mainWindow,
       getStore: () => wallpaperStore.load(),
       helperDir: path.join(DATA_DIR, 'tools', 'wallpaper'),
+      // 壁纸窗口也吃界面缩放：鼠标转发要把物理像素换算回页面坐标。
+      getUiScale: () => uiScaleApplied,
       log: console,
     });
-    // 壁纸挂上时才有右上角面板；退出壁纸就把它销毁，别留一个置顶窗。
-    let wasAttached = false;
+    app.on('will-quit', () => {
+      try { wallpaper?.dispose(); } catch { /* 已经在退出 */ }
+      try { shortcuts?.dispose(); } catch { /* 已经在退出 */ }
+    });
+    // 壁纸状态只由状态机广播驱动：进入/退出窗口模式、面板显隐、托盘菜单都从这里同步。
+    let lastPhase = 'off';
     app.on('wallpaper:state', (state) => {
-      syncDockVisibility();
-      const nowAttached = Boolean(state && state.attached);
-      if (wasAttached && !nowAttached) {
-        scheduleRevealMainWindow();
-        stopCoverWatch();
-        coverVisible = true;
+      const report = state || wallpaperReport();
+      const phase = report.phase || 'off';
+      const wanted = report.desired ?? report.enabled;
+      syncDockVisibility(report);
+      if (wanted && (phase === 'attaching' || phase === 'on')) {
+        if (lastPhase === 'off' || lastPhase === 'degraded') {
+          applyWallpaperWindowMode(true);
+        }
+        if (phase === 'on' && lastPhase !== 'on') startCoverWatch();
+      } else if (phase === 'off' || phase === 'degraded') {
+        if (lastPhase !== 'off' && lastPhase !== 'degraded') {
+          applyWallpaperWindowMode(false);
+          scheduleRevealMainWindow();
+          stopCoverWatch();
+          coverVisible = true;
+          // 退出壁纸后这两个窗口没有存在的意义，一并收起来。
+          syncAuxWindows();
+        }
       }
-      if (!wasAttached && nowAttached) startCoverWatch();
-      wasAttached = nowAttached;
+      lastPhase = phase;
+      notifyWallpaperState();
+      refreshTrayMenu();
     });
     // 开机自启动：启动时先按偏好校准一次登录项，避免用户在系统设置里改乱了。
     const autoStartWanted = wallpaperStore.get('auto_start_wallpaper', false) === true;
     if (app.isPackaged) applyAutoStart(autoStartWanted);
     // 由登录项带 --wallpaper 启动时，这一次直接进壁纸层。
     const forcedWallpaper = process.argv.includes(AUTO_START_ARG);
+    // 界面缩放要在第一个窗口之前定下来：主窗口照倍率建，页面第一帧就是对的。
+    loadUiScalePref();
+    uiScaleApplied = effectiveUiScalePercent(screen.getPrimaryDisplay());
+    watchDisplays();
     booted = true;
     createMainWindow();
     createTray();
@@ -872,14 +1647,11 @@ async function boot() {
     if (forcedWallpaper || wallpaperStore.get('wallpaper_mode', false) === true) {
       wallpaperStore.set('wallpaper_mode', true);
       wallpaperAttachPending = true;
-      const attachNow = () => {
+      const attachNow = async () => {
         if (!wallpaperAttachPending) return;
         wallpaperAttachPending = false;
         if (!wallpaper || !mainWindow || mainWindow.isDestroyed()) return;
-        const result = wallpaper.setEnabled(true);
-        if (result.ok) applyWallpaperWindowMode(true);
-        notifyWallpaperState();
-        refreshTrayMenu();
+        await wallpaper.setEnabled(true);
       };
       mainWindow?.webContents.once('did-finish-load', () => {
         // 页面报告角色就绪会提前触发；这里只是兜底（页面起不来也不能一直不挂）。

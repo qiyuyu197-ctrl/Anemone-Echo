@@ -27,3 +27,6 @@ tools/icon-patch/icon-patcher.exe
 tools/installer/setup-stub.exe
 dist/
 dist-release/
+
+data/qq-session-secret.txt
+data/*-secret*.txt

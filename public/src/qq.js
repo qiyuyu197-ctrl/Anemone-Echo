@@ -37,6 +37,8 @@ export const Qq = {
   },
   async logout() { return api('/logout', { method: 'POST' }); },
   async playlists() { return api('/playlists'); },
+  async albums({ limit = 60, offset = 0 } = {}) { return api(`/albums?limit=${limit}&offset=${offset}`); },
+  async album(id) { return api(`/album?id=${encodeURIComponent(id)}`); },
   async playlist(id) { return api(`/playlist?id=${encodeURIComponent(id)}`); },
   async search(q, { limit = 30, page = 1 } = {}) {
     return api(`/search?q=${encodeURIComponent(q)}&limit=${limit}&page=${page}`);
@@ -74,7 +76,7 @@ export function createQqPage({ openSheet, closeSheets, toast, onPlay }) {
     plPlayAll: $('#qqPlayAll'),
     trackList: $('#qqTrackList'),
   };
-  const pageState = { status: null, playlists: [], loading: false, loaded: false, error: '' };
+  const pageState = { status: null, playlists: [], albums: [], loading: false, loaded: false, error: '' };
   const searchState = { q: '', tracks: [], total: 0, page: 1, loading: false, error: '', token: 0 };
   const detail = { id: '', collection: null, tracks: [], loading: false, error: '', token: 0 };
   const qr = { key: '', channel: 'qqmusic', timer: 0, busy: false, token: 0 };
@@ -168,7 +170,19 @@ export function createQqPage({ openSheet, closeSheets, toast, onPlay }) {
         </span>
         ${Number(item.specialType) === 201 ? '<span class="netease-playlist__tag">我喜欢</span>' : ''}
       </button>`).join('');
-    els.page.innerHTML = `<div class="netease-playlists-head"><span>${pageState.playlists.length} 张歌单</span><em>点击打开，整张播放</em></div><div class="netease-playlist-grid">${items}</div>`;
+    const albums = Array.isArray(pageState.albums) ? pageState.albums : [];
+    const albumBlock = albums.length
+      ? `<div class="netease-playlists-head"><span>${albums.length} 张收藏专辑</span><em>收藏的专辑</em></div>
+         <div class="netease-album-grid">${albums.map((album) => `
+           <button type="button" class="netease-album" data-qq-album="${esc(album.id)}" data-album-name="${esc(album.name || '')}">
+             <span class="netease-album__cover">${album.cover ? `<img src="${esc(album.cover)}" alt="" loading="lazy">` : '<span class="netease-album__fallback">◎</span>'}</span>
+             <span class="netease-album__main">
+               <strong>${esc(album.name || '未命名专辑')}</strong>
+               <em>${esc(album.artist || '未知歌手')}${album.trackCount ? ` · ${Number(album.trackCount)} 首` : ''}</em>
+             </span>
+           </button>`).join('')}</div>`
+      : '';
+    els.page.innerHTML = `<div class="netease-playlists-head"><span>${pageState.playlists.length} 张歌单</span><em>点击打开，整张播放</em></div><div class="netease-playlist-grid">${items}</div>${albumBlock}`;
   }
 
   async function load(force = false) {
@@ -184,8 +198,13 @@ export function createQqPage({ openSheet, closeSheets, toast, onPlay }) {
         const data = await Qq.playlists();
         pageState.playlists = Array.isArray(data.playlists) ? data.playlists : [];
         if (data.me) pageState.status.me = data.me;
+        // 收藏的专辑单独一路：失败不影响歌单显示。
+        pageState.albums = await Qq.albums()
+          .then((res) => (Array.isArray(res.albums) ? res.albums : []))
+          .catch(() => []);
       } else {
         pageState.playlists = [];
+        pageState.albums = [];
       }
       pageState.loaded = true;
     } catch (error) {
@@ -259,7 +278,10 @@ export function createQqPage({ openSheet, closeSheets, toast, onPlay }) {
     if (!qr.key) { stopPolling(); return; }
     try {
       const result = await Qq.qrCheck(qr.key, qr.channel);
-      if (result?.status === 'ok' || result?.bound) {
+      // 只有真的拿到账号（bound）才算连上。以前只判断 status==='ok'，
+      // 服务端在"扫码已完成但凭证还没写好"时也会回 ok，于是界面弹了
+      // "已连接"而账号其实没进来。现在以 bound 为准。
+      if (result?.bound) {
         stopPolling();
         if (els.qrStatus) els.qrStatus.textContent = '登录成功，正在读取歌单…';
         qr.key = '';
@@ -267,6 +289,11 @@ export function createQqPage({ openSheet, closeSheets, toast, onPlay }) {
         closeSheets();
         toast('QQ 音乐已连接。', 2600);
         await load(true);
+        return;
+      }
+      if (result?.status === 'ok') {
+        // 服务端说扫码成功但账号还没就绪：继续轮询，别提前宣布成功。
+        if (els.qrStatus) els.qrStatus.textContent = '登录已完成，正在确认账号…';
         return;
       }
       if (result?.status === 'scanned' && els.qrStatus) els.qrStatus.textContent = '已扫码，请在手机上确认。';
@@ -322,6 +349,39 @@ export function createQqPage({ openSheet, closeSheets, toast, onPlay }) {
     } catch (error) {
       if (token !== detail.token) return;
       detail.error = error.message || '读取歌单失败。';
+      if (els.trackList) els.trackList.innerHTML = `<div class="netease-error"><p>${esc(detail.error)}</p></div>`;
+    } finally {
+      detail.loading = false;
+    }
+  }
+
+  async function openAlbum(id) {
+    const token = ++detail.token;
+    detail.id = id;
+    detail.loading = true;
+    detail.error = '';
+    detail.tracks = [];
+    if (els.plTitle) els.plTitle.textContent = '正在读取专辑…';
+    if (els.plMeta) els.plMeta.textContent = '';
+    if (els.plCover) els.plCover.removeAttribute('src');
+    if (els.trackList) els.trackList.innerHTML = '<div class="archive-detail-loading"><span></span><p>正在读取曲目…</p></div>';
+    if (els.plPlayAll) els.plPlayAll.disabled = true;
+    openSheet('qqPlaylistSheet');
+    try {
+      const data = await Qq.album(id);
+      if (token !== detail.token) return;
+      detail.collection = data.collection || null;
+      detail.tracks = Array.isArray(data.tracks) ? data.tracks : [];
+      if (els.plCover) els.plCover.src = detail.collection?.cover || '/assets/gameui/music_player.png';
+      if (els.plTitle) els.plTitle.textContent = detail.collection?.title || 'QQ 音乐专辑';
+      if (els.plMeta) {
+        els.plMeta.textContent = `${detail.collection?.creator || 'QQ 音乐'} · ${detail.tracks.length} 首`;
+      }
+      if (els.plPlayAll) els.plPlayAll.disabled = !detail.tracks.length;
+      renderTracks();
+    } catch (error) {
+      if (token !== detail.token) return;
+      detail.error = error.message || '读取专辑失败。';
       if (els.trackList) els.trackList.innerHTML = `<div class="netease-error"><p>${esc(detail.error)}</p></div>`;
     } finally {
       detail.loading = false;
@@ -433,6 +493,8 @@ export function createQqPage({ openSheet, closeSheets, toast, onPlay }) {
       }
       const playlistId = event.target.closest('[data-qq-playlist]')?.dataset.qqPlaylist;
       if (playlistId) { void openPlaylist(playlistId); return; }
+      const albumId = event.target.closest('[data-qq-album]')?.dataset.qqAlbum;
+      if (albumId) { openAlbum(albumId); return; }
 
       const trackRow = event.target.closest('[data-qq-track-index]');
       if (trackRow) { void playFromDetail(Number(trackRow.dataset.qqTrackIndex)); return; }

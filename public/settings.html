@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Anemone Echo 设置</title>
+  <link rel="stylesheet" href="/styles/settings-window.css">
+  <link rel="stylesheet" href="/styles/settings-panel.css">
+</head>
+<body class="settings-page">
+  <header class="settings-titlebar">
+    <div class="settings-titlebar__copy">
+      <span class="settings-titlebar__mark">ANEMONE ECHO</span>
+      <h1>设置</h1>
+    </div>
+    <button type="button" class="settings-close" id="btnSettingsClose" aria-label="关闭">×</button>
+  </header>
+
+  <main class="settings-body">
+    <div class="settings-panel-host" id="settingsPanelHost"></div>
+    <p class="settings-status" id="settingsStatus" role="status"></p>
+  </main>
+
+  <script type="module" src="/src/settings-window.js"></script>
+</body>
+</html>

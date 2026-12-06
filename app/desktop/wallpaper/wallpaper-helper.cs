@@ -44,6 +44,10 @@ internal static class AnemoneWallpaperHelper
     private const int WM_MOUSEACTIVATE = 0x0021;
     private const int MA_NOACTIVATE = 3;
     private const int WH_MOUSE_LL = 14;
+    private const uint GA_ROOT = 2;
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
+    private const uint ABM_GETSTATE = 4;
+    private const int ABS_AUTOHIDE = 0x1;
     private const int WM_LBUTTONDOWN = 0x0201;
     private const int WM_LBUTTONUP = 0x0202;
     private const int WM_RBUTTONDOWN = 0x0204;
@@ -56,6 +60,26 @@ internal static class AnemoneWallpaperHelper
 
     [StructLayout(LayoutKind.Sequential)]
     private struct POINT { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MONITORINFO
+    {
+        public uint cbSize;
+        public RECT rcMonitor;
+        public RECT rcWork;
+        public uint dwFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct APPBARDATA
+    {
+        public uint cbSize;
+        public IntPtr hWnd;
+        public uint uCallbackMessage;
+        public uint uEdge;
+        public RECT rc;
+        public IntPtr lParam;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     private struct MSLLHOOKSTRUCT
@@ -90,6 +114,9 @@ internal static class AnemoneWallpaperHelper
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
 
+    [DllImport("user32.dll")]
+    private static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
@@ -122,7 +149,31 @@ internal static class AnemoneWallpaperHelper
     private static extern IntPtr WindowFromPoint(POINT point);
 
     [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool IsZoomed(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("shell32.dll")]
+    private static extern int SHQueryUserNotificationState(out int state);
+
+    [DllImport("user32.dll")]
     private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+
+    [DllImport("shell32.dll")]
+    private static extern IntPtr SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetShellWindow();
@@ -185,10 +236,11 @@ internal static class AnemoneWallpaperHelper
     private static IntPtr _target;
     private static uint _hostPid;
     private static string _mode = "classic";
-    private static bool _forwardMouse;
+    private static volatile bool _forwardMouse;
     private static bool _zguard;
     private static IntPtr _hook = IntPtr.Zero;
     private static LowLevelMouseProc _hookProc;
+    private static int _pressedMessage;
     private static readonly object _writeLock = new object();
     private static DateTime _lastMove = DateTime.MinValue;
 
@@ -372,8 +424,30 @@ internal static class AnemoneWallpaperHelper
         if (width == _lastWidth && height == _lastHeight) return;
         _lastWidth = width;
         _lastHeight = height;
+        // 窗口身上还挂着非客户区（Electron / DWM 那圈看不见的边框），
+        // 直接按父客户区设尺寸，客户区就小一圈 —— 1920 的桌面上左右各露 7px、
+        // 底下露 7px，看着就是"壁纸没铺满"。
+        // 这里先按父客户区放一次，量出非客户区到底有多厚，再把窗口往外撑、
+        // 往左上挪，直到**客户区**正好压在父客户区上。
         SetWindowPos(_window, IntPtr.Zero, 0, 0, width, height,
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        RECT windowRect;
+        RECT clientRect;
+        if (GetWindowRect(_window, out windowRect) && GetClientRect(_window, out clientRect))
+        {
+            var extraX = (windowRect.Right - windowRect.Left) - clientRect.Right;
+            var extraY = (windowRect.Bottom - windowRect.Top) - clientRect.Bottom;
+            var origin = new POINT { X = 0, Y = 0 };
+            ClientToScreen(_window, ref origin);
+            var insetLeft = origin.X - windowRect.Left;
+            var insetTop = origin.Y - windowRect.Top;
+            if (extraX > 0 || extraY > 0 || insetLeft != 0 || insetTop != 0)
+            {
+                SetWindowPos(_window, IntPtr.Zero, -insetLeft, -insetTop,
+                    width + Math.Max(0, extraX), height + Math.Max(0, extraY),
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+            }
+        }
         InvalidateRect(_window, IntPtr.Zero, true);
         UpdateWindow(_window);
     }
@@ -410,6 +484,12 @@ internal static class AnemoneWallpaperHelper
     private static void Detach()
     {
         if (_window == IntPtr.Zero) return;
+        // 从来没挂过就别动样式：对普通顶层窗口 SetParent(0) + WS_POPUP 会把窗口行为弄坏。
+        if ((GetWindowLong(_window, GWL_STYLE) & WS_CHILD) == 0)
+        {
+            Emit("detached");
+            return;
+        }
         var style = GetWindowLong(_window, GWL_STYLE);
         style &= ~WS_CHILD;
         style |= WS_POPUP;
@@ -450,54 +530,52 @@ internal static class AnemoneWallpaperHelper
         ResizeToParent();
     }
 
-    /// <summary>
-    /// 光标下面是桌面吗？壁纸窗口挂得很低（图标层之下），WindowFromPoint 平时拿到的是 explorer 的
-    /// 桌面图标窗口；一旦有别的应用盖在上面，拿到的就是那个应用的窗口——这时候不该转发。
-    ///
-    /// 注意：不能简单按"进程号是不是宿主"来判断。右上角的置顶面板也是宿主的窗口，
-    /// 但它盖在桌面之上、属于用户正在操作的 UI——点它的时候绝不能再把点击转发给壁纸窗口，
-    /// 否则那一下会落在舞台上，变成"点她的台词"。
-    /// </summary>
-    private static bool IsDesktopUnderCursor(POINT point)
+    private static readonly string[] UiClassDenylist =
     {
-        var target = WindowFromPoint(point);
-        if (target == IntPtr.Zero) return false;
-        uint pid;
-        GetWindowThreadProcessId(target, out pid);
-        if (pid == (uint)Process.GetCurrentProcess().Id) return true;
-        // 只认 attach 的那个壁纸窗口本身（及其子窗口），其它宿主窗口一律不转发。
-        if (_window != IntPtr.Zero && IsWindowOrChildOf(target, _window)) return true;
-        // 关键：必须是桌面表面本身，而不是"explorer 的任意窗口"。
-        // 资源管理器文件夹窗口、任务栏都属于 explorer，但它们盖在桌面上，
-        // 点它们属于那个窗口，不该点亮桌面上的人物。
-        if (IsDesktopSurface(target)) return true;
-        if (Environment.GetEnvironmentVariable("ANEMONE_WALLPAPER_TRACE") == "1")
+        // explorer 的 shell UI：任务栏、副屏任务栏、任务栏悬停缩略图、Alt+Tab、
+        // 任务视图、文件资源管理器窗口。这些都属于 explorer.exe，不能用进程号判断。
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "TaskListThumbnailWnd",
+        "XamlExplorerHostIslandWindow",
+        "MultitaskingViewFrame",
+        "ForegroundStaging",
+        "Windows.UI.Core.CoreWindow",
+        "CabinetWClass",
+        "ApplicationFrameWindow",
+        "TaskSwitcherWnd",
+    };
+
+    private static bool IsDeniedUiClass(string className)
+    {
+        for (var index = 0; index < UiClassDenylist.Length; index++)
         {
-            Console.Error.WriteLine("drop pt=" + point.X + "," + point.Y + " pid=" + pid + " class=" + ClassOf(target));
+            if (UiClassDenylist[index] == className) return true;
         }
         return false;
     }
 
-    /// <summary>
-    /// 这个窗口是不是"桌面表面"？
-    ///
-    /// 不能用「进程是 explorer」判断：资源管理器文件夹窗口、任务栏、开始菜单都属于 explorer。
-    /// 也不能按类名匹配 SHELLDLL_DefView —— 实测资源管理器窗口内部的父链里也有这个类：
-    ///   DirectUIHWND → SHELLDLL_DefView → CtrlNotifySink → … → CabinetWClass
-    /// 按类名匹配会把"点文件夹窗口"误判成"点桌面"。
-    ///
-    /// 唯一可靠的判据：沿父链向上，能不能走到 Progman。
-    /// 桌面图标层（SysListView32 / DirectUIHWND）挂在 Progman → SHELLDLL_DefView 下；
-    /// 资源管理器窗口是顶层窗口（父为 0），永远走不到 Progman。
-    /// </summary>
-    private static bool IsDesktopSurface(IntPtr h)
+    /// <summary>根窗口是不是桌面（Progman / 壁纸 WorkerW / 图标层）。</summary>
+    private static bool IsDesktopRoot(IntPtr handle)
     {
-        if (h == IntPtr.Zero) return false;
+        if (handle == IntPtr.Zero) return false;
+        var root = GetAncestor(handle, GA_ROOT);
+        if (root == IntPtr.Zero) return false;
+        var className = ClassOf(root);
+        if (IsDeniedUiClass(className)) return false;
+        if (className == "Progman") return true;
         // 我们 attach 的宿主容器本身（Progman 或壁纸层 WorkerW）也算桌面表面。
-        if (_target != IntPtr.Zero && h == _target) return true;
+        if (_target != IntPtr.Zero && (root == _target || IsWindowOrChildOf(root, _target))) return true;
+        if (className != "WorkerW") return false;
+        // 壁纸自己的父 WorkerW，或承载 SHELLDLL_DefView 的桌面 WorkerW。
+        if (_window != IntPtr.Zero && root == GetParent(_window)) return true;
+        if (FindWindowEx(root, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero) return true;
+        // 兜底：沿父链能走到 Progman 的就当桌面表面。
+        // 桌面图标层（SysListView32 / DirectUIHWND）挂在 Progman → SHELLDLL_DefView 下；
+        // 资源管理器窗口是顶层窗口（父为 0），永远走不到 Progman——所以这里不会误判。
         var progman = FindWindow("Progman", null);
         if (progman == IntPtr.Zero) return false;
-        var current = h;
+        var current = root;
         var guard = 0;
         while (current != IntPtr.Zero && guard < 32)
         {
@@ -508,17 +586,152 @@ internal static class AnemoneWallpaperHelper
         return false;
     }
 
-    /// <summary>沿父链向上找，判断 h 是不是 ancestor 本身或其子孙窗口。</summary>
-    /** 这个进程是不是 Windows 外壳（explorer）——桌面图标层就属于它。 */
-    private static bool IsShellProcess(uint pid)
+    /// <summary>
+    /// 光标下面是桌面吗？壁纸窗口挂得很低（图标层之下），WindowFromPoint 平时拿到的是 explorer 的
+    /// 桌面图标窗口；一旦有别的应用盖在上面，拿到的就是那个应用的窗口——这时候不该转发。
+    ///
+    /// 判断必须落到根窗口类名：任务栏 / 缩略图 / Alt+Tab / 资源管理器窗口都属于 explorer.exe，
+    /// 按进程号判断会把它们全部误当成桌面。宿主自己的其它窗口（面板、设置窗、桌宠）同样不能按进程号放行。
+    /// </summary>
+    private static bool IsDesktopUnderCursor(POINT point)
     {
-        var shell = GetShellWindow();
-        if (shell == IntPtr.Zero) return false;
-        uint shellPid;
-        GetWindowThreadProcessId(shell, out shellPid);
-        return pid == shellPid;
+        var target = WindowFromPoint(point);
+        if (target == IntPtr.Zero) return false;
+        // 只认 attach 的那个壁纸窗口本身（及其子窗口）。
+        if (_window != IntPtr.Zero && IsWindowOrChildOf(target, _window)) return true;
+        // 先按 UI 类名排掉，再落到根窗口判定。
+        // 注意：不能按「进程是 explorer」判断（任务栏 / 资源管理器 / Alt+Tab 都是 explorer），
+        // 也不能按进程是宿主判断（右上角面板、设置窗、桌宠都是宿主的窗口）。
+        if (IsDeniedUiClass(ClassOf(target))) return false;
+        var desktop = IsDesktopRoot(target);
+        if (!desktop && Environment.GetEnvironmentVariable("ANEMONE_WALLPAPER_TRACE") == "1")
+        {
+            uint pid;
+            GetWindowThreadProcessId(target, out pid);
+            Console.Error.WriteLine("drop pt=" + point.X + "," + point.Y + " pid=" + pid + " class=" + ClassOf(target));
+        }
+        return desktop;
     }
 
+    /// <summary>前台窗口是不是桌面/壁纸（用于过滤 move/wheel；mousedown 只看命中）。</summary>
+    private static bool IsDesktopForeground()
+    {
+        var foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero) return true;
+        if (_window != IntPtr.Zero && IsWindowOrChildOf(foreground, _window)) return true;
+        return IsDesktopRoot(foreground);
+    }
+
+    private static bool CoversMonitor(RECT rect, RECT monitor)
+    {
+        const int tolerance = 2;
+        return rect.Left <= monitor.Left + tolerance
+            && rect.Top <= monitor.Top + tolerance
+            && rect.Right >= monitor.Right - tolerance
+            && rect.Bottom >= monitor.Bottom - tolerance;
+    }
+
+    /// <summary>
+    /// Describe the foreground window for the presentation guard: a maximized or
+    /// monitor-covering window means the wallpaper is not actually being looked at.
+    /// </summary>
+    private static string ForegroundInfoJson()
+    {
+        var foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero) return "\"found\":false,\"covering\":false";
+        var root = GetAncestor(foreground, GA_ROOT);
+        if (root == IntPtr.Zero) root = foreground;
+        var className = ClassOf(root);
+        var title = new StringBuilder(512);
+        GetWindowText(root, title, title.Capacity);
+        uint pid;
+        GetWindowThreadProcessId(root, out pid);
+        var processName = "";
+        try { processName = Process.GetProcessById((int)pid).ProcessName; } catch { processName = ""; }
+
+        RECT rect;
+        GetWindowRect(root, out rect);
+        var monitorPoint = new POINT { X = (rect.Left + rect.Right) / 2, Y = (rect.Top + rect.Bottom) / 2 };
+        var monitor = MonitorFromPoint(monitorPoint, MONITOR_DEFAULTTONEAREST);
+        var monitorInfo = new MONITORINFO();
+        monitorInfo.cbSize = (uint)Marshal.SizeOf(typeof(MONITORINFO));
+        var hasMonitor = GetMonitorInfo(monitor, ref monitorInfo);
+
+        var minimized = IsIconic(root);
+        var maximized = IsZoomed(root);
+        var covers = hasMonitor && !minimized && CoversMonitor(rect, monitorInfo.rcMonitor);
+        var style = GetWindowLong(root, GWL_STYLE);
+        var borderless = covers && (style & WS_CAPTION) == 0;
+        var desktop = IsDesktopRoot(root);
+        var ownProcess = (_hostPid != 0 && pid == _hostPid)
+            || (_window != IntPtr.Zero && IsWindowOrChildOf(root, _window));
+
+        var notificationState = -1;
+        try
+        {
+            int state;
+            if (SHQueryUserNotificationState(out state) == 0) notificationState = state;
+        }
+        catch { notificationState = -1; }
+        var busy = notificationState >= 2 && notificationState <= 4;
+        // Do not reuse IsDeniedUiClass here: a maximized Explorer / UWP window is
+        // a real app covering the wallpaper, even though the mouse hook ignores it.
+        var covering = !desktop && !ownProcess && (maximized || covers || busy);
+
+        return "\"found\":true"
+            + ",\"hwnd\":\"" + root.ToInt64() + "\""
+            + ",\"class\":\"" + Escape(className) + "\""
+            + ",\"title\":\"" + Escape(title.ToString()) + "\""
+            + ",\"pid\":" + pid
+            + ",\"process\":\"" + Escape(processName) + "\""
+            + ",\"rect\":[" + rect.Left + "," + rect.Top + "," + rect.Right + "," + rect.Bottom + "]"
+            + ",\"monitor\":[" + monitorInfo.rcMonitor.Left + "," + monitorInfo.rcMonitor.Top
+            + "," + monitorInfo.rcMonitor.Right + "," + monitorInfo.rcMonitor.Bottom + "]"
+            + ",\"maximized\":" + (maximized ? "true" : "false")
+            + ",\"fullscreen\":" + (covers ? "true" : "false")
+            + ",\"borderless\":" + (borderless ? "true" : "false")
+            + ",\"covering\":" + (covering ? "true" : "false")
+            + ",\"notificationState\":" + notificationState;
+    }
+
+    /// <summary>
+    /// 任务栏自动隐藏时，屏幕边缘那一圈在任务栏弹出前仍会命中桌面。
+    /// 光标贴边就短暂抑制转发，避免"想点任务栏却点亮了角色"。
+    /// </summary>
+    private static DateTime _autoHideCheckedAt = DateTime.MinValue;
+    private static bool _autoHideCached;
+
+    private static bool TaskbarAutoHide()
+    {
+        // 每次 mousemove 都问 explorer 太浪费，2 秒缓存一次足够。
+        if ((DateTime.UtcNow - _autoHideCheckedAt).TotalSeconds < 2) return _autoHideCached;
+        var data = new APPBARDATA();
+        data.cbSize = (uint)Marshal.SizeOf(typeof(APPBARDATA));
+        var state = SHAppBarMessage(ABM_GETSTATE, ref data).ToInt64();
+        _autoHideCached = (state & ABS_AUTOHIDE) != 0;
+        _autoHideCheckedAt = DateTime.UtcNow;
+        return _autoHideCached;
+    }
+
+    private static bool IsNearAutoHideEdge(POINT point)
+    {
+        if (!TaskbarAutoHide()) return false;
+        var monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        if (monitor == IntPtr.Zero) return false;
+        var info = new MONITORINFO();
+        info.cbSize = (uint)Marshal.SizeOf(typeof(MONITORINFO));
+        if (!GetMonitorInfo(monitor, ref info)) return false;
+        const int edge = 4;
+        return point.X - info.rcMonitor.Left <= edge
+            || info.rcMonitor.Right - point.X <= edge
+            || point.Y - info.rcMonitor.Top <= edge
+            || info.rcMonitor.Bottom - point.Y <= edge;
+    }
+
+    /// <summary>
+    /// 沿父链向上找，判断 h 是不是 ancestor 本身或其子孙窗口。
+    /// （旧版这里还有个 IsDesktopSurface，它的父链判据已经并进 IsDesktopRoot 了。）
+    /// </summary>
     private static bool IsWindowOrChildOf(IntPtr h, IntPtr ancestor)
     {
         var current = h;
@@ -562,9 +775,7 @@ internal static class AnemoneWallpaperHelper
                 // 壁纸窗口本来就挂在桌面图标层下面：平时 WindowFromPoint 拿到的是
                 // explorer 的 SysListView32（图标层），它是透明的，壁纸照样看得见。
                 // 只认"命中自己"会把这种情况误判成被遮挡，导致一直低帧。
-                uint hitPid;
-                GetWindowThreadProcessId(hit, out hitPid);
-                if (hitPid != 0 && IsShellProcess(hitPid)) return true;
+                if (IsDesktopRoot(hit)) return true;
             }
         }
         return false;
@@ -578,29 +789,38 @@ internal static class AnemoneWallpaperHelper
             {
                 var message = wParam.ToInt32();
                 var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-                // 只有「光标真的在桌面上」才转发：别的窗口（浏览器、播放器、全屏应用）盖住桌面时，
-                // 点击属于那个窗口，绝不能顺手点亮桌面上的人物。
-                if (!IsDesktopUnderCursor(info.pt))
-                {
-                    return CallNextHookEx(_hook, nCode, wParam, lParam);
-                }
+                var onDesktop = IsDesktopUnderCursor(info.pt);
+                // 边缘抑制只影响点击/滚轮；move 不必每次去问任务栏状态。
+                if (message != WM_MOUSEMOVE) onDesktop = onDesktop && !IsNearAutoHideEdge(info.pt);
                 if (message == WM_MOUSEMOVE)
                 {
+                    // 没有按下时，只有前台是桌面才转发 hover；拖动过程中允许跨出桌面。
+                    if (!onDesktop && _pressedMessage == 0) return CallNextHookEx(_hook, nCode, wParam, lParam);
+                    if (_pressedMessage == 0 && !IsDesktopForeground()) return CallNextHookEx(_hook, nCode, wParam, lParam);
                     // 高频事件限流到 ~60fps，够用又不会把管道塞爆。
                     if ((DateTime.UtcNow - _lastMove).TotalMilliseconds < 15) return CallNextHookEx(_hook, nCode, wParam, lParam);
                     _lastMove = DateTime.UtcNow;
                     Emit("{\"event\":\"mousemove\",\"x\":" + info.pt.X + ",\"y\":" + info.pt.Y + "}");
                 }
-                else if (message == WM_LBUTTONDOWN || message == WM_LBUTTONUP || message == WM_RBUTTONDOWN || message == WM_RBUTTONUP)
+                else if (message == WM_LBUTTONDOWN || message == WM_RBUTTONDOWN)
                 {
-                    var name = message == WM_LBUTTONDOWN ? "mousedown"
-                        : message == WM_LBUTTONUP ? "mouseup"
-                        : message == WM_RBUTTONDOWN ? "mousedown" : "mouseup";
-                    var button = (message == WM_RBUTTONDOWN || message == WM_RBUTTONUP) ? "right" : "left";
-                    Emit("{\"event\":\"" + name + "\",\"button\":\"" + button + "\",\"x\":" + info.pt.X + ",\"y\":" + info.pt.Y + "}");
+                    // mousedown 只认命中：raw input 早于窗口激活，不能靠前台窗口判断。
+                    if (!onDesktop) return CallNextHookEx(_hook, nCode, wParam, lParam);
+                    _pressedMessage = message;
+                    var button = message == WM_RBUTTONDOWN ? "right" : "left";
+                    Emit("{\"event\":\"mousedown\",\"button\":\"" + button + "\",\"x\":" + info.pt.X + ",\"y\":" + info.pt.Y + "}");
+                }
+                else if (message == WM_LBUTTONUP || message == WM_RBUTTONUP)
+                {
+                    // 按下时没转发过，就不要补一个裸 mouseup。
+                    if (_pressedMessage == 0) return CallNextHookEx(_hook, nCode, wParam, lParam);
+                    _pressedMessage = 0;
+                    var button = message == WM_RBUTTONUP ? "right" : "left";
+                    Emit("{\"event\":\"mouseup\",\"button\":\"" + button + "\",\"x\":" + info.pt.X + ",\"y\":" + info.pt.Y + "}");
                 }
                 else if (message == WM_MOUSEWHEEL)
                 {
+                    if (!onDesktop || !IsDesktopForeground()) return CallNextHookEx(_hook, nCode, wParam, lParam);
                     var delta = (short)((info.mouseData >> 16) & 0xffff);
                     Emit("{\"event\":\"mousewheel\",\"delta\":" + delta + ",\"x\":" + info.pt.X + ",\"y\":" + info.pt.Y + "}");
                 }
@@ -658,6 +878,11 @@ internal static class AnemoneWallpaperHelper
                 + ",\"forward\":" + (IsDesktopUnderCursor(point) ? "true" : "false"));
             return 0;
         }
+        if (args.Length > 0 && args[0] == "foreground")
+        {
+            Emit("foreground", ForegroundInfoJson());
+            return 0;
+        }
         if (args.Length > 0 && args[0] == "find")
         {
             var wanted = args.Length > 2 && args[1] == "--title" ? args[2] : "";
@@ -677,6 +902,28 @@ internal static class AnemoneWallpaperHelper
                 return true;
             }, IntPtr.Zero);
             Emit("find-done", "\"count\":" + found);
+            return 0;
+        }
+        if (args.Length > 0 && args[0] == "detach")
+        {
+            // 兜底恢复：helper 崩溃或没确认 detach 时，用一次性进程把窗口还原成顶层窗口。
+            long detachHwnd = 0;
+            for (var index = 1; index < args.Length; index++)
+            {
+                if (args[index] == "--hwnd" && index + 1 < args.Length) detachHwnd = ParseHwnd(args[++index]);
+            }
+            if (detachHwnd == 0)
+            {
+                Fail("缺少 --hwnd");
+                return 2;
+            }
+            _window = new IntPtr(detachHwnd);
+            if (!IsWindow(_window))
+            {
+                Fail("窗口句柄无效");
+                return 2;
+            }
+            Detach();
             return 0;
         }
         if (args.Length == 0 || args[0] != "attach")
@@ -730,9 +977,24 @@ internal static class AnemoneWallpaperHelper
                         Detach();
                         Environment.Exit(0);
                     }
+                    if (command == "forward 1" || command == "forward on")
+                    {
+                        _forwardMouse = true;
+                        continue;
+                    }
+                    if (command == "forward 0" || command == "forward off")
+                    {
+                        _forwardMouse = false;
+                        continue;
+                    }
                     if (command == "cover")
                     {
                         Emit("cover", "\"visible\":" + (IsWindowVisibleAtSamples() ? "true" : "false"));
+                        continue;
+                    }
+                    if (command == "foreground")
+                    {
+                        Emit("foreground", ForegroundInfoJson());
                         continue;
                     }
                     if (command == "hit")
@@ -777,13 +1039,12 @@ internal static class AnemoneWallpaperHelper
         }) { IsBackground = true };
         watchdog.Start();
 
-        if (_forwardMouse)
-        {
-            _hookProc = MouseHook;
-            _hook = SetWindowsHookEx(WH_MOUSE_LL, _hookProc, GetModuleHandle(null), 0);
-            Console.Error.WriteLine("hook-installed=" + (_hook != IntPtr.Zero) + " err=" + Marshal.GetLastWin32Error());
-            if (_hook == IntPtr.Zero) Fail("鼠标钩子安装失败，交互将不可用");
-        }
+        // 钩子常驻，`forward on/off` 只切 _forwardMouse 标志位，
+        // 这样设置里开关"保留交互"不需要重挂窗口。
+        _hookProc = MouseHook;
+        _hook = SetWindowsHookEx(WH_MOUSE_LL, _hookProc, GetModuleHandle(null), 0);
+        Console.Error.WriteLine("hook-installed=" + (_hook != IntPtr.Zero) + " err=" + Marshal.GetLastWin32Error());
+        if (_hook == IntPtr.Zero) Fail("鼠标钩子安装失败，交互将不可用");
 
         // 低级鼠标钩子靠消息循环驱动。
         MSG msg;

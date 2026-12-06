@@ -14,10 +14,19 @@ import { bindPetDialogue } from './pet-dialogue.js';
 import { createNeteasePage, Netease } from './netease.js';
 import { createQqPage, Qq } from './qq.js';
 import { LocalMedia } from './local-media.js';
+import { PlayQueue, normalizePlayMode } from './play-queue.js';
+import { isPresentationActive, registerPresentationProvider } from './presentation.js';
+import { mountSettingsPanel } from './settings-panel.js';
 import { bindPersonaStudio } from './persona-studio.js';
 import {
-  FONT_SCALE_MIN, FONT_SCALE_MAX, applyFontScale, normalizeFontScale, readFontScale, saveFontScale,
+  applyFontScale, normalizeFontScale, readFontScale,
 } from './font-scale.js';
+import {
+  UI_SCALE_MIN, UI_SCALE_MAX, UI_SCALE_STEP, UI_SCALE_MODE_MANUAL,
+  applyUiScale, describeUiScale, estimateAutoUiScale, normalizeUiScaleMode,
+  normalizeUiScalePercent, readUiScalePref, readUiScaleReport, uiScaleSupported,
+  watchUiScale, writeUiScalePref,
+} from './ui-scale.js';
 import {
   VOICE_LANGS, characterHasUsVoice, memoryVoiceUrl, mypageVoiceUrl, normalizeVoiceLang,
   voiceLangAvailable,
@@ -27,6 +36,16 @@ import {
 await restoreDesktopPreferences();
 // 界面字号要在第一帧就用上，否则开场会先按 100% 画一遍再跳一下。
 applyFontScale(readFontScale());
+// 界面缩放（整个页面）：主进程在窗口创建时已经按偏好设好缩放，这里只把状态对齐，
+// 顺手把主进程那份写回 localStorage，两个文档今后就不会各说各话。
+const uiScaleBootReport = await readUiScaleReport();
+const uiScaleBootPref = uiScaleBootReport
+  ? {
+    mode: normalizeUiScaleMode(uiScaleBootReport.mode),
+    percent: normalizeUiScalePercent(uiScaleBootReport.percent),
+  }
+  : readUiScalePref();
+writeUiScalePref(uiScaleBootPref);
 // A user-imported opening theme is only needed once the title card is up; do not
 // block the first frame on the IndexedDB lookup.
 const openingThemePromise = LocalMedia.themeUrl().catch(() => ({ url: '' }));
@@ -61,6 +80,19 @@ const PAGE_META = {
 const PLAYLIST_STORE = 'customPlaylists';
 const PLAYLIST_ACTIVE_STORE = 'playlistId';
 
+// The old switch meant "keep rotating while presented"; the new one means the
+// opposite. Migrate once so an explicit old preference keeps its behavior.
+function readPresentationStop() {
+  const stored = Storage.read('presentationStop', null);
+  if (stored !== null) return stored === true;
+  const legacyRotate = Storage.read('presentationRotate', null);
+  if (legacyRotate === null) return false;
+  const stop = legacyRotate === false;
+  Storage.write('presentationStop', stop);
+  Storage.remove('presentationRotate');
+  return stop;
+}
+
 const state = {
   boot: null,
   characters: [],
@@ -81,9 +113,12 @@ const state = {
   onlineLines: [],
   onlineBaseLines: [],
   onlineLyricsLoaded: false,
-  songMode: Storage.read('songMode', 'list') === 'single' ? 'single' : 'list',
+  songMode: normalizePlayMode(Storage.read('songMode', 'list')),
   scale: clamp(Storage.read('scale', 100), 62, 180),
   fontScale: readFontScale(),
+  uiScaleMode: uiScaleBootPref.mode,
+  uiScalePercent: uiScaleBootPref.percent,
+  uiScaleReport: uiScaleBootReport,
   volume: clamp(Storage.read('volume', 78), 0, 100),
   memoryLang: Storage.read('memoryLang', 'cn') === 'jp' ? 'jp' : 'cn',
   voiceLang: normalizeVoiceLang(Storage.read('voiceLang', 'jp')),
@@ -98,8 +133,18 @@ const state = {
   playlistId: Storage.read('playlistId', '') || '',
   playlistAdding: '',
   playlistPickSong: 0,
+  songStyles: Storage.read('songStyles', {}),
+  stylePreference: Storage.read('stylePreference', []),
+  styleEditSong: 0,
+  characterMusicBound: Storage.read('characterMusicBound', true) !== false,
+  pendingFollowCharacter: '',
+  followSuppressedSong: '',
+  presentationStop: readPresentationStop(),
+  playbackFade: Storage.read('playbackFade', true) !== false,
+  wallpaperVisible: false,
   songQueue: null,
   queuePlaylistId: '',
+  upNext: [],
   songFilter: 'ja',
   archiveFilter: 'all',
   archiveQuery: '',
@@ -118,6 +163,10 @@ let stageActor = null;
 let stageCaptionTimer = 0;
 const stageVoice = Symbol('stage voice');
 let stageFx = null;
+let stageFxReady = null;
+let bootFinished = false;
+let playerWindowTimer = 0;
+let playlistWindowTimer = 0;
 let audio = null;
 let lyricBook = null;
 let editor = null;
@@ -125,10 +174,53 @@ let memoryTheater = null;
 let personaStudio = null;
 let memoryActor = null;
 let stageChat = null;
+let settingsPanel = null;
 let neteasePage = null;
 let qqPage = null;
 let onlinePlayback = null;
 let localPlayback = null;
+const charQueue = new PlayQueue([], { mode: state.songMode, keyOf: (song) => song?.number });
+const onlineQueue = new PlayQueue([], { mode: state.songMode, keyOf: (track) => track?.id });
+const localQueue = new PlayQueue([], { mode: state.songMode, keyOf: (track) => track?.id });
+const queueSignatures = { char: '', online: '', local: '' };
+
+/**
+ * 「展示」只指用户主动把界面收成纯展示态：隐藏界面（H / is-bare）或回忆剧场。
+ * 只是待在舞台上、或桌面上挂着壁纸，都不算展示 —— 那时候音乐必须照常往下走，
+ * 否则「展示时停止轮换」一开，在线曲目（网易云 / QQ）就会永远单曲循环。
+ */
+function isShowcasing() {
+  // is-bare 挂在 #app 上（H 键 / 眼睛按钮），回忆剧场把 is-theater 挂到 body。
+  const app = document.getElementById('app');
+  return Boolean(app?.classList.contains('is-bare')) || document.body.classList.contains('is-theater');
+}
+
+registerPresentationProvider('stage', {
+  isPresenting: () => !document.body.classList.contains('is-wallpaper')
+    && isShowcasing()
+    && document.visibilityState === 'visible',
+});
+registerPresentationProvider('wallpaper', {
+  isPresenting: async () => {
+    if (!document.body.classList.contains('is-wallpaper')) return false;
+    // 桌面是否被别的窗口盖住，只用来同步降帧；它不再决定"停轮换"。
+    const probe = await window.anemone?.presentation?.covered?.();
+    if (probe && typeof probe.visible === 'boolean') state.wallpaperVisible = probe.visible;
+    return isShowcasing();
+  },
+});
+
+function syncQueue(queue, slot, items, currentKey, mode) {
+  const signature = items.map((item) => String(queue.keyOf(item))).join('\u0001');
+  if (queueSignatures[slot] !== signature) {
+    queue.setItems(items, { current: currentKey });
+    queueSignatures[slot] = signature;
+  } else if (currentKey !== undefined && currentKey !== null && currentKey !== '') {
+    queue.selectByKey(currentKey);
+  }
+  queue.setMode(mode);
+  return queue;
+}
 let localTracks = [];
 let lyricLoopTimer = 0;
 let scheduleRefresh = null;
@@ -225,6 +317,7 @@ function initAudio() {
     onState: handleAudioState,
   });
   audio.setVolume(state.volume / 100);
+  audio.setFadeEnabled(state.playbackFade);
 }
 
 function handleAudioState({ playing }) {
@@ -282,37 +375,25 @@ function renderPlaybackProgress(current, duration) {
   if (totalNode) totalNode.textContent = fmtTime(d);
 }
 
-function handleSongEnded() {
+function replayCurrentSong() {
+  audio.seek(0);
+  audio.playSong().catch(() => {});
+}
+
+async function handleSongEnded() {
   // 这一首结束了：先解除“跟着歌曲闭嘴”的状态，下一首真正开播时会再按上。
   syncStageMouth();
-  if (localPlayback) {
-    if (state.songMode === 'single') {
-      audio.seek(0);
-      audio.playSong().catch(() => {});
-      return;
-    }
-    const queue = localPlayback.queue || [];
-    if (!queue.length) return;
-    const next = queue[(localPlayback.index + 1) % queue.length];
-    void playLocalTrack(next, queue);
-    return;
-  }
-  if (onlinePlayback) {
-    if (state.songMode === 'single') {
-      audio.seek(0);
-      audio.playSong().catch(() => {});
-      return;
-    }
-    const queue = onlinePlayback.queue || [];
-    if (!queue.length) return;
-    const next = queue[(onlinePlayback.index + 1) % queue.length];
-    void playOnlineTrack(next, queue, onlinePlayback.sourceName);
-    return;
-  }
   if (state.songMode === 'single') {
-    audio.seek(0);
-    audio.playSong().catch(() => {});
+    replayCurrentSong();
     return;
+  }
+  if (state.presentationStop) {
+    const held = await isPresentationActive();
+    if (audio.songPlaying) return; // the user skipped while we were probing
+    if (held) {
+      replayCurrentSong();
+      return;
+    }
   }
   nextSong(1, { autoplay: true });
 }
@@ -325,8 +406,28 @@ function updatePlayButtons() {
     button.title = playing ? '暂停（空格）' : '播放（空格）';
   }
   const mode = $('#songModeLabel');
-  if (mode) mode.textContent = state.songMode === 'single' ? '单曲' : '列表';
-  $('#btnSongMode')?.classList.toggle('is-on', state.songMode === 'single');
+  const labels = { single: '单曲', list: '列表', shuffle: '随机' };
+  if (mode) mode.textContent = labels[state.songMode] || '列表';
+  $('#btnSongMode')?.classList.toggle('is-on', state.songMode !== 'list');
+}
+
+function setAppVolume(value, { announce = false } = {}) {
+  state.volume = clamp(value, 0, 100);
+  const slider = $('#volume');
+  if (slider) slider.value = String(state.volume);
+  audio?.setVolume(state.volume / 100);
+  Storage.write('volume', state.volume);
+  $('.volume')?.classList.toggle('is-muted', !(Number(state.volume) > 0));
+  if (announce) toast(`音量 ${Math.round(state.volume)}%`, 1200);
+}
+
+function toggleMute() {
+  if (state.volume > 0) {
+    state._lastVolume = state.volume;
+    setAppVolume(0, { announce: true });
+  } else {
+    setAppVolume(state._lastVolume || 78, { announce: true });
+  }
 }
 
 function updateActiveLyric(time) {
@@ -662,6 +763,7 @@ function applySong(song, { autoplay = false, force = false } = {}) {
   const absolute = url ? new URL(url, location.href).href : '';
   state.songId = String(song.number);
   Storage.write('songId', state.songId);
+  charQueue.selectByKey(song.number);
   if (force || previousUrl !== absolute) {
     audio.setSong(url, { autoplay });
     renderPlaybackProgress(0, 0);
@@ -675,6 +777,7 @@ function applySong(song, { autoplay = false, force = false } = {}) {
   updateActiveSongCard();
   updatePlayButtons();
   if (!audio.songPlaying) handleAudioTime(audio.songTime, audio.songDuration);
+  void maybeFollowSongCharacter(song);
 }
 
 function updatePlayerUi(song, character) {
@@ -782,7 +885,6 @@ function renderTheatreMeta(character) {
     railCounter.textContent = `${index >= 0 ? index + 1 : '—'} / ${state.localCharacters.length}`;
   }
   $('#captionName').textContent = character.name || '';
-  renderCharacterRail();
 }
 
 function setStageLoading(on, message = '正在展开她的记忆…') {
@@ -811,9 +913,13 @@ async function loadPersona(character) {
   }
 }
 
-async function chooseCharacter(characterId, { autoplay = false, syncSong = true } = {}) {
+async function chooseCharacter(characterId, { autoplay = false, syncSong = true, source = 'user', loadActor = true } = {}) {
   const character = state.characterById.get(characterId);
   if (!character) return;
+  // A manual pick suspends song-follow for the current track only; the next track resumes it.
+  if (source === 'user' && state.characterMusicBound) {
+    state.followSuppressedSong = String(state.songId);
+  }
   const previous = currentCharacter();
   const wasPlaying = audio?.songPlaying || autoplay;
   state.characterId = character.id;
@@ -832,13 +938,74 @@ async function chooseCharacter(characterId, { autoplay = false, syncSong = true 
   renderTheatreMeta(character);
   updateStageArtwork(character);
   void loadPersona(character);
-  if (syncSong) {
+  if (syncSong && state.characterMusicBound) {
     const song = songForCharacter(character.id);
     if (song) applySong(song, { autoplay: wasPlaying });
   }
-  await loadStageActor(character);
+  if (loadActor) await loadStageActor(character);
   if (stageActor?.ready && stageActor.character?.id === character.id && state.characterId === character.id) syncPetCharacter(character);
   if (state.memoryCharacterId === character.id) updateMemoryHero(character);
+}
+
+function stagePresented() {
+  return !document.body.classList.contains('is-wallpaper')
+    && state.route === 'stage'
+    && document.visibilityState === 'visible';
+}
+
+async function presentationShown({ refresh = false } = {}) {
+  if (stagePresented()) return true;
+  if (!document.body.classList.contains('is-wallpaper')) return false;
+  if (refresh) {
+    const probe = await window.anemone?.presentation?.covered?.();
+    if (!probe || typeof probe.visible !== 'boolean') return false;
+    state.wallpaperVisible = probe.visible;
+    return probe.visible;
+  }
+  if (!state.wallpaperVisible) {
+    const probe = await window.anemone?.presentation?.covered?.();
+    if (probe && typeof probe.visible === 'boolean') state.wallpaperVisible = probe.visible;
+  }
+  return state.wallpaperVisible;
+}
+
+/**
+ * Follow the singer of the playing track. Only the stage and wallpaper switch
+ * immediately; other routes record the singer and flush when a surface appears.
+ * A manual pick writes followSuppressedSong so this track does not steal it back.
+ */
+async function maybeFollowSongCharacter(song) {
+  if (!state.characterMusicBound || !song?.characterId) return;
+  if (!state.characterById.has(song.characterId)) return;
+  if (state.followSuppressedSong) {
+    if (state.followSuppressedSong === String(song.number)) return;
+    state.followSuppressedSong = '';
+  }
+  if (state.characterId === song.characterId) {
+    state.pendingFollowCharacter = '';
+    return;
+  }
+  const songKey = String(song.number);
+  const shown = await presentationShown({ refresh: document.body.classList.contains('is-wallpaper') });
+  if (String(state.songId) !== songKey) return;
+  if (!shown) {
+    state.pendingFollowCharacter = song.characterId;
+    return;
+  }
+  state.pendingFollowCharacter = '';
+  void chooseCharacter(song.characterId, { autoplay: false, syncSong: false, source: 'follow' });
+}
+
+async function flushPendingFollow({ refresh = false } = {}) {
+  const characterId = state.pendingFollowCharacter;
+  if (!characterId) return;
+  const shown = await presentationShown({ refresh });
+  if (!shown) return;
+  if (state.pendingFollowCharacter !== characterId) return;
+  state.pendingFollowCharacter = '';
+  if (state.characterId !== characterId) {
+    void chooseCharacter(characterId, { syncSong: false, source: 'follow' });
+  }
 }
 
 const artLayers = { current: 0, last: '' };
@@ -1108,6 +1275,11 @@ async function loadStageActor(character) {
       onFit: handleStageFit,
     });
       stageActor = actor;
+      // 放歌时口型要跟着动，绝不能因为"没人碰鼠标"就把画面冻住。
+      actor.setPlayingProbe?.(() => Boolean(audio?.songPlaying));
+      // 启动时 applyWallpaperState 可能跑在 actor 创建之前（那时 setBackdropVisible
+      // 还没对象可调），这里补一次，确保场景背景始终是显示状态。
+      actor.setBackdropVisible?.(true);
       // actor 刚创建时 applyWallpaperFps 还没有目标可用（它在启动时先跑过一次），
       // 这里补一次，把主页/壁纸各自的静止帧率真正落到新 actor 上。
       applyWallpaperFps();
@@ -1129,6 +1301,16 @@ async function loadStageActor(character) {
     setStageLoading(false);
     toast('Live2D 模型加载失败，已切换为静态立绘显示。', 4200);
   }
+}
+
+function ensureStageFx() {
+  if (!stageFx) return Promise.resolve();
+  if (!stageFxReady) {
+    stageFxReady = stageFx.init()
+      .then(() => stageFx?.setCharacter(currentCharacter()))
+      .catch(() => {});
+  }
+  return stageFxReady;
 }
 
 function stageBurst(strength = 1) {
@@ -1374,7 +1556,7 @@ function bindStageChat() {
       }
       if (name === 'switch_character' && payload.characterId) {
         if (state.route !== 'stage') routeTo('stage');
-        chooseCharacter(payload.characterId, { syncSong: false });
+        chooseCharacter(payload.characterId, { syncSong: false, source: 'external' });
         return true;
       }
       return false;
@@ -1420,26 +1602,47 @@ function setLanguage(language, { autoplay = false } = {}) {
 }
 
 function nextSong(direction = 1, { autoplay = true } = {}) {
+  // "Play next" outranks the normal queue (including shuffle) for one track.
+  if (direction > 0 && state.upNext.length) {
+    const number = state.upNext.shift();
+    const song = state.songByNumber.get(String(number));
+    if (song) {
+      const base = queueSongList() || state.songs;
+      const numbers = base.map((item) => Number(item.number));
+      if (!numbers.includes(Number(song.number))) {
+        const current = numbers.findIndex((value) => String(value) === String(state.songId));
+        numbers.splice(Math.max(0, current + 1), 0, Number(song.number));
+      }
+      playSongEntry(song, {
+        autoplay,
+        queue: numbers,
+        playlistId: state.queuePlaylistId || '',
+      });
+      return;
+    }
+  }
   if (localPlayback) {
     const queue = localPlayback.queue || [];
     if (!queue.length) return;
-    const next = queue[(localPlayback.index + direction + queue.length) % queue.length];
-    void playLocalTrack(next, queue);
+    syncQueue(localQueue, 'local', queue, localPlayback.track?.id, state.songMode);
+    const next = localQueue.next(direction);
+    if (next) void playLocalTrack(next, queue);
     return;
   }
   if (onlinePlayback) {
     const queue = onlinePlayback.queue || [];
     if (!queue.length) return;
-    const next = queue[(onlinePlayback.index + direction + queue.length) % queue.length];
-    void playOnlineTrack(next, queue, onlinePlayback.sourceName);
+    syncQueue(onlineQueue, 'online', queue, onlinePlayback.track?.id, state.songMode);
+    const next = onlineQueue.next(direction);
+    if (next) void playOnlineTrack(next, queue, onlinePlayback.sourceName);
     return;
   }
   if (!state.songs.length) return;
   // 从歌单播起来时，下一首/上一首在歌单里循环；否则走整个曲库。
   const list = queueSongList() || state.songs;
-  const index = list.findIndex((song) => String(song.number) === String(state.songId));
-  const next = list[(index + direction + list.length) % list.length];
-  playSongEntry(next, { autoplay });
+  syncQueue(charQueue, 'char', list, state.songId, state.songMode);
+  const next = charQueue.next(direction);
+  if (next) playSongEntry(next, { autoplay });
 }
 
 function playSongEntry(song, { autoplay = true, queue, playlistId = '' } = {}) {
@@ -1631,6 +1834,7 @@ async function playOnlineTrack(track, queue = [], sourceName = '网易云歌单'
   }
   if (token !== onlineToken) return false;
   localPlayback = null;
+  syncQueue(onlineQueue, 'online', list, track.id, state.songMode);
   onlinePlayback = { track, queue: list, index, sourceName, platform };
   audio.setSong(platform === 'qq' ? Qq.audioUrl(track.id) : Netease.audioUrl(track.id), { autoplay: true });
   renderPlaybackProgress(0, 0);
@@ -1712,6 +1916,7 @@ async function playLocalTrack(track, queue = []) {
   const index = Math.max(0, list.findIndex((item) => String(item.id) === String(track.id)));
   onlineLyricToken += 1;
   onlinePlayback = null;
+  syncQueue(localQueue, 'local', list, track.id, state.songMode);
   localPlayback = { track, queue: list, index };
   neteasePage?.syncPlaying('', false);
   qqPage?.syncPlaying('', false);
@@ -1929,18 +2134,6 @@ function removeSongFromPlaylist(id, number) {
   return Boolean(patchPlaylist(id, { songs: next }));
 }
 
-function movePlaylistSong(id, number, direction) {
-  const playlist = playlistById(id);
-  const value = Number(number);
-  if (!playlist) return false;
-  const from = playlist.songs.indexOf(value);
-  const to = from + (direction < 0 ? -1 : 1);
-  if (from < 0 || to < 0 || to >= playlist.songs.length) return false;
-  const songs = [...playlist.songs];
-  [songs[from], songs[to]] = [songs[to], songs[from]];
-  return Boolean(patchPlaylist(id, { songs }));
-}
-
 function setSongQueue(numbers, playlistId = '') {
   const list = Array.isArray(numbers)
     ? numbers.map(Number).filter((value) => Number.isInteger(value) && state.songByNumber.has(String(value)))
@@ -1962,6 +2155,7 @@ function currentPlaylist() {
 function selectPlaylist(id) {
   state.playlistId = playlistById(id) ? String(id) : '';
   state.playlistAdding = '';
+  selectedSongNumber = '';
   Storage.write(PLAYLIST_ACTIVE_STORE, state.playlistId);
   renderSongsPage();
 }
@@ -2085,6 +2279,7 @@ function renderSongResults() {
       summary.innerHTML = `
         <span><b>${playlist.songs.length}</b> 首 · ${singers} 位演唱者</span>
         <span>总时长 <b>${fmtTime(playlistDuration(playlist))}</b></span>
+        <span>拖动排序 · 双击播放 · 右键管理</span>
         ${query ? `<span>筛选出 <b>${filtered.length}</b> 首</span>` : ''}
       `;
     } else if (addingTo) {
@@ -2111,22 +2306,18 @@ function renderSongResults() {
     const number = String(song.number);
     const active = number === state.songId && !onlinePlayback && !localPlayback;
     const added = inPlaylist(song);
-    const queueIndex = playlistView ? playlist.songs.indexOf(Number(song.number)) : -1;
+    const selected = playlistView && String(song.number) === String(selectedSongNumber);
     const tools = playlistView
-      ? `<span class="song-card__tools">
-           <button type="button" class="song-tool" data-playlist-move="-1" data-playlist-song="${number}" title="上移" aria-label="上移" ${queueIndex <= 0 ? 'disabled' : ''}>↑</button>
-           <button type="button" class="song-tool" data-playlist-move="1" data-playlist-song="${number}" title="下移" aria-label="下移" ${queueIndex >= playlist.songs.length - 1 ? 'disabled' : ''}>↓</button>
-           <button type="button" class="song-tool song-tool--remove" data-playlist-remove="${number}" title="移出歌单" aria-label="移出歌单">×</button>
-         </span>`
+      ? ''
       : `<span class="song-card__tools">
            <button type="button" class="song-tool song-tool--add${added ? ' is-added' : ''}" data-song-add="${number}" title="${added ? `已在「${esc(target.name)}」` : '加入歌单'}" aria-label="加入歌单">${added ? '✓' : '＋'}</button>
          </span>`;
     return `
-      <article class="song-card${active ? ' is-active' : ''}${playlistView ? ' is-queue' : ''}" data-song="${number}" tabindex="0" role="button" aria-label="播放 ${esc(songTitle(song, language))}">
+      <article class="song-card${active ? ' is-active' : ''}${playlistView ? ' is-queue' : ''}${selected ? ' is-selected' : ''}" data-song="${number}" tabindex="0" role="button" aria-label="播放 ${esc(songTitle(song, language))}">
         <span class="song-card__index">${playlistView ? String(index + 1).padStart(2, '0') : String(song.number).padStart(3, '0')}</span>
         <span class="song-card__cover"><img src="${esc(thumbOf(char))}" alt="" loading="lazy" draggable="false"></span>
         <div class="song-card__info">
-          <strong>${esc(songTitle(song, language))}</strong>
+          <strong title="${esc(songTitle(song, language))}">${esc(songTitle(song, language))}</strong>
           <span>${esc(songArtist(song, language))} · ${esc(char?.name || song.characterId)}</span>
         </div>
         ${tools}
@@ -2199,19 +2390,467 @@ function handleSongAdd(number) {
   }
 }
 
-function handlePlaylistRemove(number) {
+/* ---- 风格标签与随机偏好 ------------------------------------------------ */
+
+const STYLE_TAGS = Object.freeze([
+  { id: 'melancholy', label: '忧郁' },
+  { id: 'gentle', label: '温柔' },
+  { id: 'uplifting', label: '昂扬' },
+  { id: 'dreamy', label: '梦幻' },
+  { id: 'sorrow', label: '悲怆' },
+  { id: 'resolve', label: '坚定' },
+  { id: 'mystery', label: '神秘' },
+  { id: 'longing', label: '眷恋' },
+  { id: 'quiet', label: '安静' },
+  { id: 'midtempo', label: '中速' },
+  { id: 'intense', label: '激烈' },
+  { id: 'piano', label: '钢琴' },
+  { id: 'strings', label: '弦乐' },
+  { id: 'electronic', label: '电子' },
+  { id: 'rock', label: '摇滚' },
+  { id: 'folk', label: '民谣' },
+  { id: 'orchestral', label: '管弦' },
+  { id: 'chorus', label: '合唱' },
+]);
+const STYLE_TAG_IDS = new Set(STYLE_TAGS.map((tag) => tag.id));
+const STYLE_TAG_LABELS = new Map(STYLE_TAGS.map((tag) => [tag.id, tag.label]));
+
+function normalizedTagList(value) {
+  return Array.isArray(value) ? value.filter((id) => STYLE_TAG_IDS.has(id)) : [];
+}
+
+function songStyleTags(number) {
+  const styles = state.songStyles;
+  if (!styles || typeof styles !== 'object') return [];
+  return normalizedTagList(styles[String(number)]);
+}
+
+function writeSongStyle(number, tags) {
+  const styles = { ...(state.songStyles || {}) };
+  const clean = normalizedTagList(tags);
+  if (clean.length) styles[String(number)] = clean;
+  else delete styles[String(number)];
+  state.songStyles = styles;
+  Storage.write('songStyles', styles);
+}
+
+function preferenceTags() {
+  return normalizedTagList(state.stylePreference);
+}
+
+function writeStylePreference(tags) {
+  const clean = normalizedTagList(tags);
+  state.stylePreference = clean;
+  Storage.write('stylePreference', clean);
+}
+
+/** 随机权重：偏好标签匹配 + 与当前曲目的 Jaccard 相似度；无标签保持 1。 */
+function styleWeightOf(song) {
+  if (!song) return 1;
+  const tags = new Set(songStyleTags(song.number));
+  if (!tags.size) return 1;
+  const preferred = new Set(preferenceTags());
+  let score = 0;
+  if (preferred.size) {
+    let hits = 0;
+    for (const tag of tags) if (preferred.has(tag)) hits += 1;
+    score += 0.7 * (hits / Math.max(1, Math.min(preferred.size, tags.size)));
+  }
+  const current = new Set(songStyleTags(state.songId));
+  if (current.size) {
+    let overlap = 0;
+    for (const tag of tags) if (current.has(tag)) overlap += 1;
+    const union = new Set([...tags, ...current]).size;
+    score += 0.5 * (overlap / union);
+  }
+  return 1 + score * 4;
+}
+
+function applyStyleWeights() {
+  charQueue.setWeights(styleWeightOf);
+}
+
+function markedStyleCount() {
+  if (!state.songStyles || typeof state.songStyles !== 'object') return 0;
+  return Object.keys(state.songStyles)
+    .filter((number) => state.songByNumber.has(String(number)) && songStyleTags(number).length)
+    .length;
+}
+
+function renderStyleSheet() {
+  const preferred = new Set(preferenceTags());
+  const prefHost = $('#stylePrefChips');
+  if (prefHost) {
+    prefHost.innerHTML = STYLE_TAGS.map((tag) => {
+      const active = preferred.has(tag.id);
+      return `<button type="button" class="style-chip${active ? ' is-active' : ''}" data-style-pref="${tag.id}" aria-pressed="${active}">${tag.label}</button>`;
+    }).join('');
+  }
+  const hint = $('#stylePrefHint');
+  if (hint) {
+    hint.textContent = preferred.size
+      ? `随机偏好：${[...preferred].map((id) => STYLE_TAG_LABELS.get(id)).join('、')}。未打标签的歌曲保持均匀权重。`
+      : '未选择时，随机播放保持均匀；选中的标签会让对应歌曲更容易被抽到。';
+  }
+
+  const select = $('#styleSongSelect');
+  if (select) {
+    if (!select.options.length) {
+      select.innerHTML = state.songs.map((song) => {
+        const name = characterForSong(song)?.name || song.characterId || '';
+        return `<option value="${song.number}">${String(song.number).padStart(3, '0')} · ${esc(songTitle(song))}${name ? ` · ${esc(name)}` : ''}</option>`;
+      }).join('');
+    }
+    const number = Number(state.styleEditSong) || Number(state.songId) || state.songs[0]?.number || 0;
+    state.styleEditSong = number;
+    select.value = String(number);
+  }
+
+  const editNumber = Number(state.styleEditSong) || 0;
+  const active = new Set(songStyleTags(editNumber));
+  const tagHost = $('#styleTagChips');
+  if (tagHost) {
+    tagHost.innerHTML = STYLE_TAGS.map((tag) => {
+      const on = active.has(tag.id);
+      return `<button type="button" class="style-chip${on ? ' is-active' : ''}" data-style-tag="${tag.id}" aria-pressed="${on}">${tag.label}</button>`;
+    }).join('');
+  }
+  const stat = $('#styleStat');
+  if (stat) stat.textContent = `${markedStyleCount()} / ${state.songs.length || 138} 首已标记`;
+}
+
+function openStyleSheet(number) {
+  const target = Number(number) || Number(state.styleEditSong) || Number(state.songId) || state.songs[0]?.number || 0;
+  state.styleEditSong = target;
+  renderStyleSheet();
+  openSheet('styleSheet');
+}
+
+function bindStyleControls() {
+  $('#btnStylePrefs')?.addEventListener('click', () => openStyleSheet(state.songId));
+  $('#stylePrefChips')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-style-pref]');
+    if (!button) return;
+    const id = button.dataset.stylePref;
+    const next = new Set(preferenceTags());
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    writeStylePreference(STYLE_TAGS.filter((tag) => next.has(tag.id)).map((tag) => tag.id));
+    applyStyleWeights();
+    renderStyleSheet();
+  });
+  $('#styleTagChips')?.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-style-tag]');
+    if (!button) return;
+    const id = button.dataset.styleTag;
+    const next = new Set(songStyleTags(state.styleEditSong));
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    writeSongStyle(state.styleEditSong, STYLE_TAGS.filter((tag) => next.has(tag.id)).map((tag) => tag.id));
+    applyStyleWeights();
+    renderStyleSheet();
+  });
+  $('#styleSongSelect')?.addEventListener('change', (event) => {
+    state.styleEditSong = Number(event.target.value) || 0;
+    renderStyleSheet();
+  });
+  $('#btnStyleClearSong')?.addEventListener('click', () => {
+    writeSongStyle(state.styleEditSong, []);
+    applyStyleWeights();
+    renderStyleSheet();
+  });
+  $('#btnStyleClearPrefs')?.addEventListener('click', () => {
+    writeStylePreference([]);
+    applyStyleWeights();
+    renderStyleSheet();
+  });
+  applyStyleWeights();
+}
+
+/* ---- 歌单拖拽 / 双击 / 右键菜单 ---------------------------------------- */
+
+function updateSongSelection() {
+  const host = $('#songGrid');
+  if (!host) return;
+  host.querySelectorAll('.song-card[data-song]').forEach((card) => {
+    card.classList.toggle('is-selected', String(card.dataset.song) === String(selectedSongNumber));
+  });
+}
+
+function movePlaylistSongTo(id, number, finalIndex) {
+  const playlist = playlistById(id);
+  const value = Number(number);
+  if (!playlist) return false;
+  const from = playlist.songs.indexOf(value);
+  if (from < 0) return false;
+  const songs = [...playlist.songs];
+  const [item] = songs.splice(from, 1);
+  const target = Math.max(0, Math.min(Number(finalIndex) || 0, songs.length));
+  songs.splice(target, 0, item);
+  if (songs.every((entry, index) => entry === playlist.songs[index])) return false;
+  return Boolean(patchPlaylist(id, { songs }));
+}
+
+function playlistDragSource(event) {
   const playlist = currentPlaylist();
-  if (!playlist) return;
-  if (removeSongFromPlaylist(playlist.id, number)) {
-    toast('已移出歌单', 1500);
-    renderSongsPage();
+  if (!playlist || playlistById(state.playlistAdding)) return null;
+  // 有搜索过滤时，屏幕上的顺序不代表歌单顺序，先不允许拖拽。
+  if (($('#songSearch')?.value || '').trim()) return null;
+  const card = event.target.closest?.('.song-card[data-song]');
+  if (!card || event.target.closest('.song-tool')) return null;
+  return { playlist, card, number: Number(card.dataset.song) };
+}
+
+function clearSongDragVisuals(drag = songDrag) {
+  drag?.ghost?.remove();
+  drag?.card?.classList.remove('is-dragging');
+  document.body.classList.remove('is-song-dragging');
+  document.querySelectorAll('#songGrid .is-drop-before, #songGrid .is-drop-after')
+    .forEach((card) => card.classList.remove('is-drop-before', 'is-drop-after'));
+}
+
+function startSongDrag(event) {
+  const pending = songDragPending;
+  if (!pending) return;
+  songDragPending = null;
+  const rect = pending.card.getBoundingClientRect();
+  const ghost = pending.card.cloneNode(true);
+  ghost.classList.add('song-drag-ghost');
+  ghost.style.width = `${rect.width}px`;
+  ghost.style.left = `${rect.left}px`;
+  ghost.style.top = `${rect.top}px`;
+  ghost.setAttribute('aria-hidden', 'true');
+  document.body.append(ghost);
+  pending.card.classList.add('is-dragging');
+  document.body.classList.add('is-song-dragging');
+  songDrag = {
+    ...pending,
+    ghost,
+    offsetX: event.clientX - rect.left,
+    offsetY: event.clientY - rect.top,
+    insertIndex: null,
+  };
+  event.preventDefault?.();
+}
+
+function updateSongDrag(event) {
+  if (!songDrag) return;
+  event.preventDefault?.();
+  const { ghost, offsetX, offsetY } = songDrag;
+  ghost.style.left = `${event.clientX - offsetX}px`;
+  ghost.style.top = `${event.clientY - offsetY}px`;
+  const margin = 70;
+  if (event.clientY < margin) window.scrollBy(0, -14);
+  else if (event.clientY > window.innerHeight - margin) window.scrollBy(0, 14);
+  const cards = [...document.querySelectorAll('#songGrid .song-card[data-song]')];
+  const entries = cards.map((card) => ({ card, rect: card.getBoundingClientRect() }));
+  const rows = [];
+  for (const entry of entries) {
+    const row = rows.find((candidate) => Math.abs(candidate.top - entry.rect.top) <= 6);
+    if (row) row.items.push(entry);
+    else rows.push({ top: entry.rect.top, items: [entry] });
+  }
+  rows.sort((a, b) => a.top - b.top);
+  for (const row of rows) {
+    row.items.sort((a, b) => a.rect.left - b.rect.left);
+    row.height = Math.max(...row.items.map((item) => item.rect.height));
+  }
+
+  let rowIndex = rows.findIndex((row) => event.clientY < row.top + row.height / 2);
+  if (rowIndex < 0) rowIndex = Math.max(0, rows.length - 1);
+  const targetRow = rows[rowIndex];
+  let column = targetRow ? targetRow.items
+    .filter((item) => event.clientX >= item.rect.left + item.rect.width / 2).length : 0;
+  if (targetRow) column = Math.min(column, targetRow.items.length);
+  let insertIndex = 0;
+  for (let index = 0; index < rowIndex; index += 1) insertIndex += rows[index].items.length;
+  insertIndex += column;
+  insertIndex = Math.max(0, Math.min(insertIndex, cards.length));
+
+  songDrag.insertIndex = insertIndex;
+  entries.forEach((entry) => entry.card.classList.remove('is-drop-before', 'is-drop-after'));
+  if (insertIndex < cards.length) {
+    if (cards[insertIndex] !== songDrag.card) cards[insertIndex].classList.add('is-drop-before');
+  } else if (cards.length && cards[cards.length - 1] !== songDrag.card) {
+    cards[cards.length - 1].classList.add('is-drop-after');
   }
 }
 
-function handlePlaylistMove(number, direction) {
+function finishSongDrag() {
+  if (songDragPending && !songDrag) {
+    songDragPending = null;
+    return;
+  }
+  if (!songDrag) return;
+  const drag = songDrag;
+  songDrag = null;
+  clearSongDragVisuals(drag);
+  suppressSongClickUntil = Date.now() + 400;
+  const playlist = playlistById(drag.playlistId);
+  if (!playlist || drag.insertIndex === null) return;
+  if (movePlaylistSongTo(playlist.id, drag.number, drag.insertIndex)) {
+    selectedSongNumber = String(drag.number);
+    renderSongResults();
+    renderPlaylistHead(currentPlaylist());
+  }
+}
+
+function cancelSongDrag() {
+  songDragPending = null;
+  if (!songDrag) return;
+  const drag = songDrag;
+  songDrag = null;
+  clearSongDragVisuals(drag);
+  suppressSongClickUntil = Date.now() + 300;
+}
+
+function ensureSongMenu() {
+  let menu = $('#songContextMenu');
+  if (menu) return menu;
+  menu = document.createElement('div');
+  menu.id = 'songContextMenu';
+  menu.className = 'context-menu';
+  menu.setAttribute('role', 'menu');
+  menu.hidden = true;
+  document.body.append(menu);
+  menu.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-song-menu]');
+    if (!button) return;
+    const action = button.dataset.songMenu;
+    const number = songMenuNumber;
+    closeSongMenu();
+    runSongMenuAction(action, number);
+  });
+  return menu;
+}
+
+function openSongMenu(event, number) {
+  if (!state.songByNumber.get(String(number))) return;
+  const menu = ensureSongMenu();
+  songMenuNumber = number;
   const playlist = currentPlaylist();
-  if (!playlist) return;
-  if (movePlaylistSong(playlist.id, number, direction)) renderSongsPage();
+  const inPlaylist = Boolean(playlist && !playlistById(state.playlistAdding));
+  const items = [
+    ['play', '播放'],
+    ['next', '下一首播放'],
+    ['style', '编辑风格标签'],
+    ['add', '加入其他歌单'],
+  ];
+  if (inPlaylist) items.push(['top', '移到顶部'], ['bottom', '移到底部'], ['remove', '移出歌单']);
+  menu.innerHTML = items.map(([action, label]) => (
+    `<button type="button" class="context-menu__item${action === 'remove' ? ' context-menu__item--danger' : ''}" data-song-menu="${action}" role="menuitem">${label}</button>`
+  )).join('');
+  menu.hidden = false;
+  const rect = menu.getBoundingClientRect();
+  const x = Math.min(Math.max(8, event.clientX), window.innerWidth - rect.width - 8);
+  const y = Math.min(Math.max(8, event.clientY), window.innerHeight - rect.height - 8);
+  menu.style.left = `${x}px`;
+  menu.style.top = `${y}px`;
+}
+
+function closeSongMenu() {
+  const menu = $('#songContextMenu');
+  if (menu) menu.hidden = true;
+}
+
+function queuePlayNext(number) {
+  const song = state.songByNumber.get(String(number));
+  if (!song) return false;
+  const value = Number(song.number);
+  if (!state.upNext.includes(value)) state.upNext.push(value);
+  toast(`下一首播放：${songTitle(song)}`, 1800);
+  return true;
+}
+
+function runSongMenuAction(action, number) {
+  const song = state.songByNumber.get(String(number));
+  if (!song) return;
+  const playlist = currentPlaylist();
+  const inPlaylist = Boolean(playlist && !playlistById(state.playlistAdding));
+  if (action === 'play') {
+    if (inPlaylist) {
+      const songs = playlistSongs(playlist);
+      const index = songs.findIndex((item) => String(item.number) === String(number));
+      playPlaylist(playlist, Math.max(0, index));
+    } else {
+      playSongEntry(song, { autoplay: true, queue: null });
+    }
+    return;
+  }
+  if (action === 'next') {
+    queuePlayNext(number);
+    return;
+  }
+  if (action === 'style') {
+    openStyleSheet(number);
+    return;
+  }
+  if (action === 'add') {
+    openPlaylistPicker(number);
+    return;
+  }
+  if (!inPlaylist) return;
+  if (action === 'remove') {
+    if (removeSongFromPlaylist(playlist.id, number)) {
+      toast('已移出歌单', 1500);
+      renderSongResults();
+      renderPlaylistHead(currentPlaylist());
+    }
+    return;
+  }
+  if (action === 'top' || action === 'bottom') {
+    const finalIndex = action === 'top' ? 0 : playlist.songs.length - 1;
+    if (movePlaylistSongTo(playlist.id, number, finalIndex)) {
+      selectedSongNumber = String(number);
+      renderSongResults();
+      renderPlaylistHead(currentPlaylist());
+    }
+  }
+}
+
+function bindSongInteractions() {
+  const host = $('#songGrid');
+  if (!host) return;
+  host.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return;
+    const source = playlistDragSource(event);
+    if (!source) return;
+    songDragPending = {
+      pointerId: event.pointerId,
+      playlistId: source.playlist.id,
+      number: source.number,
+      card: source.card,
+      startX: event.clientX,
+      startY: event.clientY,
+    };
+    try { host.setPointerCapture(event.pointerId); } catch { /* 指针已释放 */ }
+  });
+  host.addEventListener('pointermove', (event) => {
+    if (songDragPending && !songDrag) {
+      const dx = event.clientX - songDragPending.startX;
+      const dy = event.clientY - songDragPending.startY;
+      if (Math.hypot(dx, dy) < 6) return;
+      startSongDrag(event);
+    }
+    if (songDrag) updateSongDrag(event);
+  });
+  host.addEventListener('pointerup', finishSongDrag);
+  host.addEventListener('pointercancel', cancelSongDrag);
+  host.addEventListener('contextmenu', (event) => {
+    const card = event.target.closest('.song-card[data-song]');
+    if (!card) return;
+    event.preventDefault();
+    openSongMenu(event, Number(card.dataset.song));
+  });
+  document.addEventListener('pointerdown', (event) => {
+    if (!event.target.closest?.('#songContextMenu')) closeSongMenu();
+  }, true);
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') closeSongMenu();
+  });
+  window.addEventListener('scroll', closeSongMenu, true);
+  window.addEventListener('resize', closeSongMenu);
+  updateSongSelection();
 }
 
 function playPlaylist(playlist, start = 0, { announce = false } = {}) {
@@ -2231,6 +2870,11 @@ function playPlaylist(playlist, start = 0, { announce = false } = {}) {
 }
 
 let playlistDeleteTimer = 0;
+let selectedSongNumber = '';
+let songDrag = null;
+let songDragPending = null;
+let suppressSongClickUntil = 0;
+let songMenuNumber = 0;
 
 function handlePlaylistPick(id) {
   const playlist = playlistById(id);
@@ -2260,6 +2904,14 @@ function renderMemoryCharacters(filter = '') {
   });
   const count = $('#memoryCharCount');
   if (count) count.textContent = `${list.length} / ${state.memoryCharacters.length}`;
+  // 搜不到人时不能只留一块空白：歌曲页有「没有找到符合条件的曲目。」，
+  // 这里之前什么都不显示，看着像列表加载失败。
+  if (!list.length) {
+    host.innerHTML = `<div class="missing-empty">没有找到符合条件的角色。${
+      query ? `试试只搜名字，或清空搜索框。` : ''
+    }</div>`;
+    return;
+  }
   host.innerHTML = list.map((character) => {
     const thumb = thumbOf(character);
     return `
@@ -2988,48 +3640,15 @@ function closeSheets({ except = '' } = {}) {
 }
 
 function openSettings() {
-  const sfxNode = $('#settingSfx');
-  const scaleNode = $('#settingScale');
-  const autoNode = $('#settingAuto');
-  const lowNode = $('#settingLow');
-  if (sfxNode) sfxNode.checked = state.sfx;
-  if (scaleNode) scaleNode.value = String(state.scale);
-  if (autoNode) autoNode.checked = state.autoMemory;
-  if (lowNode) lowNode.checked = state.low;
-  const proactiveNode = $('#settingProactive');
-  if (proactiveNode) proactiveNode.checked = stageChat?.proactive?.().enabled !== false;
-  $('#settingScaleValue').textContent = `${state.scale}%`;
-  syncFontScaleUi();
-  $$('#settingMemoryLang button').forEach((button) => button.classList.toggle('is-active', button.dataset.value === state.memoryLang));
-  applyVoiceLangUi();
+  // 设置面板是共享组件（settings-panel.js），它自己读 localStorage 刷新所有控件。
+  settingsPanel?.refresh();
   openSheet('settingsSheet');
 }
 
-/** 配音语种：按钮激活态、可用性与素材数量。 */
 function applyVoiceLangUi() {
-  const info = state.voiceInfo;
-  const available = voiceLangAvailable(info, 'us');
-  const row = $('#settingVoiceRow');
-  if (row) row.classList.toggle('is-unavailable', !available);
-  $$('#settingVoiceLang button').forEach((button) => {
-    const id = normalizeVoiceLang(button.dataset.value);
-    button.classList.toggle('is-active', id === state.voiceLang);
-    const blocked = id === 'us' && !available;
-    button.disabled = blocked;
-    button.setAttribute('aria-pressed', String(id === state.voiceLang));
-    button.title = blocked ? '还没有导入英语配音素材' : '';
-  });
-  const hint = $('#settingVoiceHint');
-  if (hint) {
-    if (!available) {
-      hint.textContent = '英语配音素材尚未导入，当前只有日语原声。';
-    } else {
-      const clips = Number(info?.mypageClips) || 0;
-      const memory = Number(info?.memoryClips) || 0;
-      const roster = Number(state.voiceInfo?.mypageCharacters) || '';
-      hint.textContent = `首页语音 ${clips.toLocaleString('zh-CN')} 条${roster ? ` · ${roster} 位角色` : ''}，回忆语音 ${memory.toLocaleString('zh-CN')} 条；缺号处回落到日语。`;
-    }
-  }
+  const available = voiceLangAvailable(state.voiceInfo, 'us');
+  Storage.write('voiceAvailableUs', available);
+  settingsPanel?.refresh();
 }
 
 /** 切换配音：清预加载、重载当前角色的首页语音，回忆下一句即生效。 */
@@ -3042,7 +3661,6 @@ function setVoiceLanguage(lang) {
   if (next === state.voiceLang) return;
   state.voiceLang = next;
   Storage.write('voiceLang', next);
-  $$('#settingVoiceLang button').forEach((button) => button.classList.toggle('is-active', normalizeVoiceLang(button.dataset.value) === next));
   applyVoiceLangUi();
   audio?.stopVoice();
   memoryTheater?.setVoiceLanguage?.();
@@ -3302,29 +3920,103 @@ async function openPoem(language = state.poemLanguage) {
 function setScale(percent) {
   state.scale = clamp(percent, 62, 180);
   Storage.write('scale', state.scale);
-  if ($('#settingScale')) $('#settingScale').value = String(state.scale);
-  if ($('#settingScaleValue')) $('#settingScaleValue').textContent = `${state.scale}%`;
   stageActor?.setDisplayScale(state.scale / 100);
   memoryTheater?.actor?.setDisplayScale(state.scale / 100);
-}
-
-/** 界面字号：主界面、回忆字幕、抽屉和桌宠窗口一起缩放。 */
-function syncFontScaleUi() {
-  const slider = $('#settingFontScale');
-  if (slider) {
-    slider.min = String(FONT_SCALE_MIN);
-    slider.max = String(FONT_SCALE_MAX);
-    slider.value = String(state.fontScale);
-  }
-  const output = $('#settingFontScaleValue');
-  if (output) output.textContent = `${state.fontScale}%`;
 }
 
 function setFontScale(percent) {
   state.fontScale = normalizeFontScale(percent);
   applyFontScale(state.fontScale);
-  syncFontScaleUi();
   return state.fontScale;
+}
+
+/* ── 界面缩放：整个界面（布局 + 字号 + 画布）按显示器缩放 ───────────────── */
+
+/** 界面上显示的当前倍率：桌面版以主进程回执为准，浏览器预览按窗口估一个。 */
+function currentUiScalePercent() {
+  const report = state.uiScaleReport;
+  if (Number(report?.applied) > 0) return report.applied;
+  if (state.uiScaleMode === UI_SCALE_MODE_MANUAL) return state.uiScalePercent;
+  return estimateAutoUiScale({ width: window.screen?.width, height: window.screen?.height });
+}
+
+function syncUiScaleUi() {
+  const manual = state.uiScaleMode === UI_SCALE_MODE_MANUAL;
+  $$('#settingUiScaleMode button').forEach((button) => {
+    const active = button.dataset.value === state.uiScaleMode;
+    button.classList.toggle('is-active', active);
+    button.setAttribute('aria-pressed', String(active));
+    button.disabled = !uiScaleSupported;
+  });
+  const applied = currentUiScalePercent();
+  const slider = $('#settingUiScale');
+  if (slider) {
+    slider.min = String(Number(state.uiScaleReport?.min) > 0 ? state.uiScaleReport.min : UI_SCALE_MIN);
+    slider.max = String(Number(state.uiScaleReport?.max) > 0 ? state.uiScaleReport.max : UI_SCALE_MAX);
+    slider.step = String(Number(state.uiScaleReport?.step) > 0 ? state.uiScaleReport.step : UI_SCALE_STEP);
+    slider.value = String(applied);
+    // 自动模式下不让人拖：拖了就自动切手动，这里只表示"现在是多少"。
+    slider.disabled = !uiScaleSupported;
+  }
+  const output = $('#settingUiScaleValue');
+  if (output) output.textContent = `${applied}%`;
+  const hint = $('#settingUiScaleHint');
+  if (hint) {
+    hint.textContent = uiScaleSupported
+      ? describeUiScale(state.uiScaleReport)
+      : '浏览器预览没有这层能力，请用浏览器自己的 Ctrl + 滚轮缩放；桌面版会按显示器自动换算。';
+  }
+  const modeRow = $('#settingUiScaleMode');
+  if (modeRow) modeRow.classList.toggle('is-manual', manual);
+}
+
+/** 主进程回执 / 广播：把倍率记下来并刷新设置行。 */
+function applyUiScaleReport(report) {
+  if (!report) return;
+  state.uiScaleReport = report;
+  state.uiScaleMode = normalizeUiScaleMode(report.mode);
+  state.uiScalePercent = normalizeUiScalePercent(report.percent);
+  syncUiScaleUi();
+}
+
+let uiScaleInputTimer = 0;
+
+async function setUiScaleMode(mode) {
+  state.uiScaleMode = normalizeUiScaleMode(mode);
+  syncUiScaleUi();
+  const report = await applyUiScale({ mode: state.uiScaleMode, percent: state.uiScalePercent });
+  applyUiScaleReport(report);
+  if (!uiScaleSupported) {
+    toast('浏览器预览请用 Ctrl + 滚轮缩放；桌面版按显示器自动换算。', 3200);
+    return state.uiScaleMode;
+  }
+  const applied = currentUiScalePercent();
+  toast(state.uiScaleMode === 'auto' ? `界面缩放跟随显示器 · ${applied}%` : `界面缩放 ${applied}%`, 1800);
+  return state.uiScaleMode;
+}
+
+/** 拖动滑块：先只更新数字，停手 120ms 再真正重排页面（每帧发 IPC 会抖）。 */
+function queueUiScalePercent(percent) {
+  state.uiScalePercent = normalizeUiScalePercent(percent);
+  state.uiScaleMode = UI_SCALE_MODE_MANUAL;
+  const output = $('#settingUiScaleValue');
+  if (output) output.textContent = `${state.uiScalePercent}%`;
+  $$('#settingUiScaleMode button').forEach((button) => button.classList.toggle('is-active', button.dataset.value === UI_SCALE_MODE_MANUAL));
+  clearTimeout(uiScaleInputTimer);
+  uiScaleInputTimer = setTimeout(() => { void setUiScalePercent(state.uiScalePercent); }, 120);
+}
+
+async function setUiScalePercent(percent) {
+  state.uiScalePercent = normalizeUiScalePercent(percent);
+  const report = await applyUiScale({ mode: UI_SCALE_MODE_MANUAL, percent: state.uiScalePercent });
+  applyUiScaleReport(report);
+  return state.uiScalePercent;
+}
+
+async function commitUiScalePercent() {
+  clearTimeout(uiScaleInputTimer);
+  await setUiScalePercent(state.uiScalePercent);
+  toast(`界面缩放 ${currentUiScalePercent()}%`, 1600);
 }
 
 function toggleBare(force) {
@@ -3398,8 +4090,11 @@ if (name === 'playlists') applyPlatform(state.musicPlatform, { persist: false })
     loadGameSyncConfig({ silent: true });
   }
   if (name === 'stage') {
+    void ensureStageFx();
+    if (bootFinished && !stageActor?.ready) void loadStageActor(currentCharacter());
     stageActor?.setActive(true);
     syncStageMouth();
+    flushPendingFollow();
     // Re-measure after the view is actually laid out: the first frame after
     // un-hiding still reports the previous (zero) host size.
     requestAnimationFrame(() => {
@@ -3514,38 +4209,25 @@ let wallpaperState = { available: false, enabled: false, attached: false, forwar
 let wallpaperLook = false;
 
 function applyWallpaperUi(next = {}) {
-  wallpaperState = { ...wallpaperState, ...next };
-  // 只要开着壁纸模式就按壁纸外观渲染：启动时主进程要等页面画好才挂 WorkerW，
-  // 用 attached 判断会让完整界面先闪一下。
-  const attached = Boolean(wallpaperState.attached || (wallpaperState.enabled && wallpaperState.available));
+  const wanted = next.desired !== undefined ? Boolean(next.desired)
+    : next.enabled !== undefined ? Boolean(next.enabled) : Boolean(wallpaperState.desired);
+  const phase = next.phase || (next.attached ? 'on' : wanted ? 'attaching' : 'off');
+  wallpaperState = { ...wallpaperState, ...next, desired: wanted, enabled: wanted, phase };
+  // 只要用户想要壁纸、或者窗口还挂在壁纸层，就按壁纸外观渲染：
+  // 启动时主进程要等页面画好才挂 WorkerW，用 attached 判断会让完整界面先闪一下。
+  const attached = Boolean(wallpaperState.attached || (wanted && wallpaperState.available));
   wallpaperLook = attached;
   document.body.classList.toggle('is-wallpaper', attached);
-  const row = $('#settingWallpaperRow');
-  const mouseRow = $('#settingWallpaperMouseRow');
-  if (row) row.hidden = !wallpaperState.available;
-  if (mouseRow) mouseRow.hidden = !wallpaperState.available || !wallpaperState.enabled;
-  const toggle = $('#settingWallpaper');
-  if (toggle) toggle.checked = Boolean(wallpaperState.attached || wallpaperState.enabled);
-  const lyricsToggle = $('#settingWallpaperLyrics');
-  if (lyricsToggle) lyricsToggle.checked = wallpaperHideLyrics();
-  const lyricsRow = $('#settingWallpaperLyricsRow');
-  if (lyricsRow) lyricsRow.hidden = !wallpaperState.available;
-  // 开机自启动：读主进程的登录项状态（默认关）。
-  const autoRow = $('#settingAutoStartWallpaperRow');
-  if (autoRow) autoRow.hidden = !wallpaperState.available;
-  const autoToggle = $('#settingAutoStartWallpaper');
-  if (autoToggle) {
-    window.anemone?.wallpaper?.autoStart?.().then((result) => {
-      autoToggle.checked = result?.enabled === true;
-      autoToggle.disabled = false;
-    }).catch(() => { autoToggle.disabled = false; });
-  }
-  const skipIntroToggle = $('#settingSkipIntro');
-  if (skipIntroToggle) skipIntroToggle.checked = Storage.read('skipIntro', false) === true;
-  const mouseToggle = $('#settingWallpaperMouse');
-  if (mouseToggle) mouseToggle.checked = wallpaperState.forwardMouse !== false;
-  // 壁纸层要跟桌面图标一起合成：内部渲染降到 0.85 倍，肉眼看不出差别。
-  stageActor?.setRenderScale?.(attached ? 0.85 : 1);
+  // 壁纸满幅：保留模型自带的 MyPage 场景（水彩窗景），只收掉 .world__art
+  // 那层插画——它里面画着同一个人物的特写，会和 Live2D 叠成两个。
+  // 想还原原来的"画框挂在墙上"构图，把「壁纸满幅」关掉即可。
+  const fullBleed = attached && wallpaperFullBleed();
+  document.body.classList.toggle('is-wallpaper-fullbleed', fullBleed);
+  stageActor?.setBackdropVisible?.(true);
+  // 满幅时把整张场景画布顶到视口大小；不然「舞台缩放」小一点，
+  // 1920 的桌面上两侧就会各留一条底色（看着就是壁纸没铺满）。
+  stageActor?.setCoverViewport?.(fullBleed);
+  // 渲染倍率与降帧/冻结统一由 applyWallpaperFps() 按当前档位设置（见文件下方）。
   // 壁纸模式不提供轮盘：进来时先把它收掉，避免残留。
   if (attached) closeStageWheel();
   // 进出壁纸模式都结束"调整位置"，免得留下一个锁不住的状态。
@@ -3556,6 +4238,7 @@ function applyWallpaperUi(next = {}) {
     stageActor.coverFps = 0;
     stageActor.markBusy?.();
   }
+  if (phase === 'on') void flushPendingFollow({ refresh: true });
   applyWallpaperFps();
   applyWallpaperLyrics();
   // 壁纸模式的层数与普通模式不同，进来/出去都按当前模式重建一次装饰。
@@ -3574,29 +4257,47 @@ function applyWallpaperUi(next = {}) {
 
 /* ---- 壁纸模式：隐藏歌词 / 锁定拖拽 -------------------------------------- */
 
-/** 壁纸流畅度：60 流畅 / 50 均衡 / 30 省电。 */
+/**
+ * 壁纸渲染档位。用户在设置里选的是 60 / 50 / 30（老键名 wallpaperFps），
+ * 但真正决定开销的有三件事，这里一起配好：
+ *
+ *   idleFps      静止时的帧率（交互/动作用 maxFPS 满帧跑）
+ *   renderScale  内部渲染倍率（画布像素 = 舞台尺寸 × 倍率）
+ *   freezeAfter  静止多少毫秒后**彻底停帧**：桌面不再重绘，开销归零
+ *
+ * 为什么冻结比降帧更关键：壁纸是挂在 WorkerW 上的全屏透明窗口，
+ * 只要它每帧还在画，DWM 就得把 1920×1080 的整层和桌面图标重新合成一次。
+ * 降到 12fps 只是把合成从 50 次/秒减到 12 次/秒，而冻结是 0 次。
+ */
+const WALLPAPER_TIERS = {
+  60: { label: '流畅', idleFps: 60, renderScale: 0.85, freezeAfterMs: 0 },
+  50: { label: '均衡', idleFps: 30, renderScale: 0.75, freezeAfterMs: 30_000 },
+  30: { label: '省电', idleFps: 15, renderScale: 0.62, freezeAfterMs: 8_000 },
+};
+
 function wallpaperFps() {
   const value = Number(Storage.read('wallpaperFps', 50));
   return [60, 50, 30].includes(value) ? value : 50;
 }
 
+const wallpaperTier = () => WALLPAPER_TIERS[wallpaperFps()] || WALLPAPER_TIERS[50];
+
+/** 壁纸底色是否满幅铺满（默认是）。关掉则保留模型自带的画框构图。 */
+function wallpaperFullBleed() {
+  return Storage.read('wallpaperFullBleed', true) !== false;
+}
+
 function applyWallpaperFps() {
-  const fps = wallpaperFps();
-  if (stageActor) {
-    // 交互时仍然是满帧（maxFPS），这个值只决定"静止下来之后降到多少"。
-    // 主页不必降帧：停掉 414 个节拍动画之后，一帧渲染只要 3.5ms 左右，
-    // 60fps（16.7ms/帧）有充足余量；降帧反而让她的动作看起来不够顺。
-    // 壁纸层仍按用户在设置里选的档位。
-    const onWallpaper = document.body.classList.contains('is-wallpaper');
-    stageActor.idleFps = onWallpaper ? fps : 60;
-    stageActor.applyIdleFps?.(performance.now());
-  }
-  const group = $('#settingWallpaperFps');
-  if (group) {
-    group.querySelectorAll('button').forEach((button) => {
-      button.classList.toggle('is-active', Number(button.dataset.value) === fps);
-    });
-  }
+  if (!stageActor) return;
+  // 交互时仍然是满帧（maxFPS），这里配的是"静止下来之后"那一档。
+  const onWallpaper = document.body.classList.contains('is-wallpaper');
+  const tier = wallpaperTier();
+  stageActor.idleFps = onWallpaper ? tier.idleFps : 60;
+  stageActor.freezeAfterMs = onWallpaper ? tier.freezeAfterMs : 0;
+  stageActor.setRenderScale?.(onWallpaper ? tier.renderScale : 1);
+  if (!stageActor.freezeAfterMs && stageActor.frozenNow) stageActor.thaw?.();
+  stageActor.markBusy?.();
+  stageActor.applyIdleFps?.(performance.now());
 }
 
 function wallpaperHideLyrics() {
@@ -3621,13 +4322,7 @@ function toggleWallpaperLyrics() {
 
 async function initWallpaper() {
   const bridge = window.anemone?.wallpaper;
-  if (!bridge) {
-    // 浏览器预览：没有桌面壁纸层，把这两行藏起来。
-    $('#settingWallpaperRow')?.setAttribute('hidden', '');
-    $('#settingWallpaperMouseRow')?.setAttribute('hidden', '');
-    $('#settingWallpaperLyricsRow')?.setAttribute('hidden', '');
-    return;
-  }
+  if (!bridge) return;
   // 模块顶部已经问过一次，直接用，省一次 IPC。
   if (wallpaperBootState) applyWallpaperUi(wallpaperBootState);
   try {
@@ -3645,15 +4340,25 @@ async function setWallpaperMode(enabled) {
   try {
     const result = await bridge.set(enabled);
     if (result?.available === false || result?.ok === false) {
+      const report = await bridge.state().catch(() => null);
+      if (report) applyWallpaperUi(report);
       throw new Error(result?.error || '没能切换壁纸模式');
     }
-    applyWallpaperUi({ ...(result || {}), enabled: Boolean(enabled) });
-    toast(enabled ? '已切换成桌面壁纸；右上角悬停可以退出来。' : '已回到普通窗口。', 3200);
+    applyWallpaperUi(result || {});
+    const phase = result?.phase || wallpaperState.phase;
+    if (enabled) {
+      toast(phase === 'on' ? '已切换成桌面壁纸；右上角悬停可以退出来。' : '正在进入壁纸模式…', 3200);
+    } else {
+      toast(phase === 'off' ? '已回到普通窗口。' : '正在退出壁纸模式…', 3200);
+    }
   } catch (error) {
-    if (toggle) toggle.checked = !enabled;
+    const report = await bridge.state().catch(() => null);
+    if (report) applyWallpaperUi(report);
+    else if (toggle) toggle.checked = !enabled;
     toast(`壁纸模式切换失败：${error.message}`, 5000);
   } finally {
-    if (toggle) toggle.disabled = false;
+    const phase = wallpaperState.phase;
+    if (toggle) toggle.disabled = phase === 'attaching' || phase === 'detaching';
   }
 }
 
@@ -3878,15 +4583,6 @@ function togglePlaylistDrawer(force) {
 }
 
 function bindWallpaperControls() {
-  $('#settingWallpaperFps')?.addEventListener('click', (event) => {
-    const button = event.target.closest('button[data-value]');
-    if (!button) return;
-    const value = Number(button.dataset.value);
-    if (![60, 50, 30].includes(value)) return;
-    Storage.write('wallpaperFps', value);
-    applyWallpaperFps();
-    toast(value === 60 ? '壁纸保持满帧，最跟手。' : (value === 50 ? '静止后降到 50fps。' : '静止后降到 30fps，最省电。'), 2600);
-  });
   $('#playlistRail')?.addEventListener('click', (event) => {
     // 曲目：播这一首，整张歌单做队列。
     const trackNode = event.target.closest('[data-track]');
@@ -3927,34 +4623,114 @@ function bindWallpaperControls() {
     // 点空白处收起（列表内部已处理）
     if (event.target === event.currentTarget) closePlaylistDrawer();
   });
-  $('#settingLyricDisplay')?.addEventListener('click', (event) => {
-    const button = event.target.closest('button[data-value]');
-    if (!button) return;
-    const value = button.dataset.value === 'cinema' ? 'cinema' : 'side';
-    Storage.write('lyricDisplay', value);
-    applyLyricDisplay();
-    toast(value === 'cinema' ? '歌词改成剧中字幕：画面中下方，一次一句。' : '歌词回到右侧滚动显示。', 2600);
+  // Settings live in one shared panel. The second window writes localStorage;
+  // apply those values to the running app here.
+  window.addEventListener('storage', (event) => {
+    const key = event.key?.startsWith('anemone.') ? event.key.slice('anemone.'.length) : '';
+    if (!key) return;
+    if (key === 'wallpaperFps') applyWallpaperFps();
+    else if (key === 'wallpaperFullBleed') applyWallpaperState({});
+    else if (key === 'wallpaperHideLyrics') applyWallpaperLyrics();
+    else if (key === 'lyricDisplay') applyLyricDisplay();
+    else if (key === 'presentationStop') {
+      state.presentationStop = Storage.read('presentationStop', false) === true;
+    } else if (key === 'playbackFade') {
+      state.playbackFade = Storage.read('playbackFade', true) !== false;
+      audio?.setFadeEnabled(state.playbackFade);
+    } else if (key === 'characterMusicBound') {
+      state.characterMusicBound = Storage.read('characterMusicBound', true) !== false;
+      if (state.characterMusicBound) {
+        const song = currentSong();
+        if (song) void maybeFollowSongCharacter(song);
+      } else {
+        state.pendingFollowCharacter = '';
+        state.followSuppressedSong = '';
+      }
+    } else if (key === 'sfx') {
+      state.sfx = Storage.read('sfx', true) !== false;
+      sfx.setEnabled(state.sfx);
+    } else if (key === 'scale') {
+      setScale(Number(Storage.read('scale', state.scale)) || state.scale);
+    } else if (key === 'fontScale') {
+      state.fontScale = normalizeFontScale(Storage.read('fontScale', state.fontScale));
+      applyFontScale(state.fontScale);
+    } else if (key === 'autoMemory') {
+      state.autoMemory = Storage.read('autoMemory', true) !== false;
+      memoryTheater?.setAuto(state.autoMemory);
+    } else if (key === 'lowMode') {
+      state.low = Storage.read('lowMode', false) === true;
+      applyLowMode();
+    } else if (key === 'memoryLang') {
+      state.memoryLang = Storage.read('memoryLang', 'cn') === 'jp' ? 'jp' : 'cn';
+    } else if (key === 'voiceLang') {
+      void setVoiceLanguage(Storage.read('voiceLang', state.voiceLang));
+    } else if (key === 'proactive') {
+      stageChat?.setProactive?.({ enabled: Storage.read('proactive', true) !== false });
+    } else if (key === 'uiScaleMode' || key === 'uiScale') {
+      // 独立设置窗里改了界面缩放：主进程会把倍率广播过来，这里只需同步本地状态。
+      state.uiScaleMode = normalizeUiScaleMode(Storage.read('uiScaleMode', state.uiScaleMode));
+      state.uiScalePercent = normalizeUiScalePercent(Storage.read('uiScale', state.uiScalePercent));
+      syncUiScaleUi();
+    }
   });
-  $('#settingAutoStartWallpaper')?.addEventListener('change', (event) => {
-    void setAutoStartWallpaper(event.target.checked);
-  });
-  $('#settingSkipIntro')?.addEventListener('change', (event) => {
-    Storage.write('skipIntro', Boolean(event.target.checked));
-    toast(event.target.checked ? '下次启动直接进入舞台。' : '下次启动会播开场。', 2600);
-  });
-  $('#settingWallpaper')?.addEventListener('change', (event) => {
-    void setWallpaperMode(event.target.checked);
-  });
-  $('#settingWallpaperMouse')?.addEventListener('change', (event) => {
-    void setWallpaperMouse(event.target.checked);
-  });
-  $('#settingWallpaperLyrics')?.addEventListener('change', (event) => {
-    Storage.write('wallpaperHideLyrics', Boolean(event.target.checked));
-    applyWallpaperLyrics();
-    toast(event.target.checked ? '壁纸里只留人物与台词。' : '壁纸里也会显示歌词。', 2400);
+  // The dock window reads these snapshots and plays songs through the main
+  // window, so both surfaces share one source of playlist/character state.
+  window.anemone?.dock?.onQuery?.((message = {}) => {
+    if (message.type === 'characters') {
+      return state.localCharacters.map((character) => ({
+        id: character.id,
+        name: character.name,
+        number: character.number,
+        thumb: thumbOf(character),
+      }));
+    }
+    if (message.type === 'playlists') {
+      return (state.playlists || []).map((playlist) => ({
+        id: playlist.id,
+        name: playlist.name,
+        count: playlist.songs?.length || 0,
+      }));
+    }
+    if (message.type === 'playlist-songs') {
+      const id = String(message.payload?.id || '');
+      const playlist = id ? playlistById(id) : null;
+      if (id && !playlist) return { name: '', songs: [] };
+      const songs = playlist ? playlistSongs(playlist) : state.songs;
+      return {
+        name: playlist ? playlist.name : '全部角色曲',
+        songs: songs.map((song) => {
+          const character = characterForSong(song);
+          return {
+            number: song.number,
+            title: songTitle(song),
+            characterName: character?.name || song.characterId || '',
+            thumb: thumbOf(character),
+          };
+        }),
+      };
+    }
+    return null;
   });
   // 右上角面板是独立置顶窗口（app/desktop/dock.cjs）：它把按钮动作发过来，这里执行。
   window.anemone?.dock?.onAction?.((action) => {
+    if (action.startsWith('choose:')) {
+      chooseCharacter(action.slice('choose:'.length), { autoplay: audio?.songPlaying });
+      return;
+    }
+    if (action.startsWith('play:')) {
+      const [, number, playlistId = ''] = action.split(':');
+      const song = state.songByNumber.get(String(number));
+      if (!song) return;
+      const playlist = playlistId ? playlistById(playlistId) : null;
+      if (playlist) {
+        const index = playlistSongs(playlist)
+          .findIndex((item) => String(item.number) === String(number));
+        playPlaylist(playlist, Math.max(0, index));
+      } else {
+        playSongEntry(song, { autoplay: true, queue: null });
+      }
+      return;
+    }
     const proxy = {
       memory: '#btnOpenMemory',
       poem: '#btnPoem',
@@ -3974,13 +4750,15 @@ function bindWallpaperControls() {
     else if (action === 'lyrics') toggleWallpaperLyrics();
     else if (action === 'settings') openSettings();
     else if (action === 'home') {
-      // 回到 Anemone 主界面：退出壁纸并把窗口拉到前台。
-      void setWallpaperMode(false).then(() => window.anemone?.window?.showMain?.());
+      // 回到 Anemone 主界面：只请求退出壁纸；主进程在 detach 完成后负责显示主窗口。
+      void setWallpaperMode(false);
     } else if (action === 'exit') void setWallpaperMode(false);
   });
 
   // 壁纸被别的窗口盖住时把渲染压到最低（看不见就不用全速画）。
   window.anemone?.stage?.onVisible?.((visible) => {
+    state.wallpaperVisible = Boolean(visible);
+    if (visible) void flushPendingFollow();
     if (stageActor) {
       stageActor.coverFps = visible ? 0 : 8;
       stageActor.applyIdleFps?.(performance.now());
@@ -3991,6 +4769,19 @@ function bindWallpaperControls() {
 
   // 托盘菜单的「打开设置」。
   window.anemone?.menu?.onOpenSettings?.(() => { if (!state.settingsOpen) openSettings(); });
+  // The standalone settings window asks the main window to perform actions
+  // that only make sense in the full UI.
+  window.anemone?.settings?.onAction?.((action) => {
+    if (action === 'open-songs') routeTo('songs');
+    else if (action === 'open-style') openStyleSheet();
+    else if (action === 'dialogue-settings') {
+      openSheet('dialogueSheet');
+      stageChat?.openSettings();
+    }
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') void flushPendingFollow({ refresh: true });
+  });
 }
 
 function bindWindowControls() {
@@ -4318,16 +5109,6 @@ function bindEvents() {
       selectPlaylist(playlistRow.dataset.playlistId);
       return;
     }
-    const playlistMove = event.target.closest('[data-playlist-move]');
-    if (playlistMove) {
-      handlePlaylistMove(Number(playlistMove.dataset.playlistSong), Number(playlistMove.dataset.playlistMove));
-      return;
-    }
-    const playlistRemove = event.target.closest('[data-playlist-remove]');
-    if (playlistRemove) {
-      handlePlaylistRemove(Number(playlistRemove.dataset.playlistRemove));
-      return;
-    }
     const songAdd = event.target.closest('[data-song-add]');
     if (songAdd) {
       handleSongAdd(Number(songAdd.dataset.songAdd));
@@ -4336,19 +5117,35 @@ function bindEvents() {
     const songCard = event.target.closest('.song-card[data-song]');
     if (songCard) {
       if (event.target.closest('.song-tool')) return;
+      if (Date.now() < suppressSongClickUntil) return;
       const song = state.songByNumber.get(String(songCard.dataset.song));
       if (!song) return;
       const playlist = currentPlaylist();
       const addingTo = playlistById(state.playlistAdding);
       if (playlist && !addingTo) {
-        const songs = playlistSongs(playlist);
-        const index = songs.findIndex((item) => String(item.number) === String(song.number));
-        playPlaylist(playlist, Math.max(0, index));
+        // 歌单视图：单击只选中，双击/右键菜单才播放。
+        selectedSongNumber = String(song.number);
+        updateSongSelection();
       } else {
         playSongEntry(song, { autoplay: true, queue: null });
       }
       return;
     }
+  });
+
+  // 歌单视图：双击播放整张歌单，并在当前曲目处入队。
+  document.addEventListener('dblclick', (event) => {
+    if (Date.now() < suppressSongClickUntil) return;
+    const card = event.target.closest?.('.song-card[data-song]');
+    if (!card) return;
+    const playlist = currentPlaylist();
+    if (!playlist || playlistById(state.playlistAdding)) return;
+    const songs = playlistSongs(playlist);
+    const index = songs.findIndex((item) => String(item.number) === String(card.dataset.song));
+    if (index < 0) return;
+    selectedSongNumber = String(card.dataset.song);
+    updateSongSelection();
+    playPlaylist(playlist, index);
   });
 
   // 歌曲行是 role="button" 的 <article>，键盘要能回车/空格播放。
@@ -4379,10 +5176,14 @@ function bindEvents() {
     setPlayerOpen(!playerOpen(), { moveFocus: event.detail === 0 });
   });
   $('#btnSongMode')?.addEventListener('click', () => {
-    state.songMode = state.songMode === 'single' ? 'list' : 'single';
+    state.songMode = state.songMode === 'single' ? 'list'
+      : state.songMode === 'list' ? 'shuffle' : 'single';
     Storage.write('songMode', state.songMode);
+    for (const queue of [charQueue, onlineQueue, localQueue]) queue.setMode(state.songMode);
     updatePlayButtons();
-    toast(state.songMode === 'single' ? '单曲循环已开启' : '恢复列表播放', 1700);
+    const text = state.songMode === 'single' ? '单曲循环已开启'
+      : state.songMode === 'shuffle' ? '随机播放已开启' : '恢复列表播放';
+    toast(text, 1700);
   });
 
   const progress = $('#progress');
@@ -4418,28 +5219,129 @@ function bindEvents() {
     $('.volume')?.classList.toggle('is-muted', !(Number(state.volume) > 0));
   };
   volume?.addEventListener('input', () => {
-    state.volume = Number(volume.value) || 0;
-    audio.setVolume(state.volume / 100);
-    Storage.write('volume', state.volume);
-    syncMuteIcon();
+    setAppVolume(Number(volume.value));
   });
-  $('#btnMute')?.addEventListener('click', () => {
-    if (state.volume > 0) {
-      state._lastVolume = state.volume;
-      state.volume = 0;
-    } else {
-      state.volume = state._lastVolume || 78;
-    }
-    volume.value = String(state.volume);
-    audio.setVolume(state.volume / 100);
-    Storage.write('volume', state.volume);
-    syncMuteIcon();
-  });
+  $('#btnMute')?.addEventListener('click', toggleMute);
   syncMuteIcon();
+
+  // 全局快捷键由主进程注册，事件统一走这里。
+  window.anemone?.player?.onCommand?.((command) => {
+    if (command === 'toggle') togglePlayback();
+    else if (command === 'volume-up') setAppVolume(state.volume + 5, { announce: true });
+    else if (command === 'volume-down') setAppVolume(state.volume - 5, { announce: true });
+    else if (command === 'mute') toggleMute();
+    else if (command === 'next') nextSong(1, { autoplay: true });
+    else if (command === 'prev') nextSong(-1, { autoplay: true });
+  });
+
+  // Wallpaper player bar: the main renderer owns playback, the small window
+  // only mirrors a snapshot and sends commands back.
+  const playerWindowSnapshot = () => ({
+    title: $('#playerTitle')?.textContent || '',
+    artist: $('#playerArtist')?.textContent || '',
+    thumb: $('#playerThumb')?.getAttribute('src') || '',
+    playing: Boolean(audio?.songPlaying),
+    time: audio?.songTime || 0,
+    duration: audio?.songDuration || 0,
+    volume: state.volume,
+    mode: state.songMode,
+    language: state.language,
+  });
+  const pushPlayerWindowState = () => {
+    window.anemone?.playerWindow?.pushState?.(playerWindowSnapshot());
+  };
+  const setPlayerWindowVisible = (visible) => {
+    if (visible) {
+      pushPlayerWindowState();
+      if (!playerWindowTimer) playerWindowTimer = setInterval(pushPlayerWindowState, 250);
+    } else {
+      clearInterval(playerWindowTimer);
+      playerWindowTimer = 0;
+    }
+  };
+  window.anemone?.playerWindow?.onVisibility?.(setPlayerWindowVisible);
+  window.anemone?.playerWindow?.onCommand?.((message = {}) => {
+    const name = String(message.name || '');
+    if (name === 'toggle') togglePlayback();
+    else if (name === 'next') nextSong(1, { autoplay: true });
+    else if (name === 'prev') nextSong(-1, { autoplay: true });
+    else if (name === 'mute') toggleMute();
+    else if (name === 'volume') setAppVolume(Number(message.value), { announce: false });
+    else if (name === 'seek') {
+      const duration = audio?.songDuration || 0;
+      if (duration > 0) audio.seek(clamp(Number(message.value), 0, 1) * duration);
+    } else if (name === 'mode') $('#btnSongMode')?.click();
+    else if (name === 'language') setLanguage(message.value === 'en' ? 'en' : 'ja');
+    else if (name === 'lyrics') {
+      window.anemone?.window?.showMain?.();
+      openLyricsEditor();
+    }
+    pushPlayerWindowState();
+  });
+
+  // Wallpaper playlist window: it reads playlists from the shared localStorage
+  // and asks the main renderer to start playback.
+  const playlistWindowSnapshot = () => ({
+    songId: state.songId || '',
+    // 在线播放时 songId 是空的，歌单窗口靠这个字段高亮正在播的那首。
+    onlineTrackId: onlinePlayback?.track?.id || '',
+    playing: Boolean(audio?.songPlaying),
+    language: state.language,
+  });
+  const pushPlaylistWindowState = () => {
+    window.anemone?.playlistWindow?.pushState?.(playlistWindowSnapshot());
+  };
+  const setPlaylistWindowVisible = (visible) => {
+    if (visible) {
+      pushPlaylistWindowState();
+      if (!playlistWindowTimer) playlistWindowTimer = setInterval(pushPlaylistWindowState, 1000);
+    } else {
+      clearInterval(playlistWindowTimer);
+      playlistWindowTimer = 0;
+    }
+  };
+  window.anemone?.playlistWindow?.onVisibility?.(setPlaylistWindowVisible);
+  window.anemone?.playlistWindow?.onCommand?.((message = {}) => {
+    const type = String(message.type || '');
+    // 在线歌单（网易云 / QQ）：壁纸歌单窗口里选中的曲目交给主窗口播放。
+    if (type === 'play-online') {
+      const track = message.track;
+      if (!track?.id) return;
+      const queue = Array.isArray(message.queue) && message.queue.length ? message.queue : [track];
+      void playOnlineTrack(track, queue, message.sourceName || '在线歌单');
+      return;
+    }
+    if (type === 'play-next-online') {
+      const track = message.track;
+      if (!track?.id) return;
+      // 没有队列时以"这首自己"为队列；主窗口的 queuePlayNext 只认本地曲目，
+      // 所以这里直接开播并把 toast 说清楚。
+      void playOnlineTrack(track, [track], '下一首播放');
+      return;
+    }
+    if (type === 'play' || type === 'play-all') {
+      const song = state.songByNumber.get(String(message.number));
+      if (!song) return;
+      const playlist = message.playlistId ? playlistById(String(message.playlistId)) : null;
+      if (playlist) {
+        const index = playlistSongs(playlist).findIndex((item) => String(item.number) === String(song.number));
+        playPlaylist(playlist, Math.max(0, index));
+      } else if (type === 'play-all') {
+        playSongEntry(song, { autoplay: true, queue: state.songs.map((item) => Number(item.number)) });
+      } else {
+        playSongEntry(song, { autoplay: true, queue: null });
+      }
+      pushPlaylistWindowState();
+    } else if (type === 'next') {
+      queuePlayNext(Number(message.number));
+    }
+  });
 
   $('#btnPlayerLyrics')?.addEventListener('click', openLyricsEditor);
   bindLocalMedia();
   bindPlaylists();
+  bindStyleControls();
+  bindSongInteractions();
   $('#btnPoem')?.addEventListener('click', () => openPoem());
   $('#btnOpenSongs')?.addEventListener('click', () => routeTo('songs'));
   $('#btnCast')?.addEventListener('click', () => toggleCastDrawer());
@@ -4555,60 +5457,61 @@ function bindEvents() {
     openSheet('dialogueSheet');
     stageChat?.openSettings();
   });
-
-  $('#settingScale')?.addEventListener('input', (event) => setScale(Number(event.target.value), { source: 'settings' }));
-  $('#settingFontScale')?.addEventListener('input', (event) => setFontScale(event.target.value));
-  $('#settingFontScale')?.addEventListener('change', () => {
-    saveFontScale(state.fontScale);
-    toast(`界面字号 ${state.fontScale}%`, 1800);
-  });
-
+  // 主进程改了倍率（换屏幕、系统缩放变了）时刷新设置页上的数字。
+  watchUiScale((report) => applyUiScaleReport(report));
   $('#btnSettings')?.addEventListener('click', openSettings);
   $('#sheetBackdrop')?.addEventListener('click', () => closeSheets());
 
-  $('#settingSfx')?.addEventListener('change', (event) => {
-    state.sfx = event.target.checked;
-    sfx.setEnabled(state.sfx);
-  });
-  $('#settingAuto')?.addEventListener('change', (event) => {
-    state.autoMemory = event.target.checked;
-    Storage.write('autoMemory', state.autoMemory);
-    memoryTheater?.setAuto(state.autoMemory);
-  });
-  $('#settingLow')?.addEventListener('change', (event) => {
-    state.low = event.target.checked;
-    Storage.write('lowMode', state.low);
-    applyLowMode();
-  });
-  $('#settingProactive')?.addEventListener('change', (event) => {
-    stageChat?.setProactive?.({ enabled: event.target.checked });
-    toast(event.target.checked ? '她会偶尔自己开口了。' : '已关掉主动搭话。', 2200);
-  });
-  $('#settingMemoryLang')?.addEventListener('click', (event) => {
-    const button = event.target.closest('button[data-value]');
-    if (!button) return;
-    state.memoryLang = button.dataset.value === 'jp' ? 'jp' : 'cn';
-    Storage.write('memoryLang', state.memoryLang);
-    $$('#settingMemoryLang button').forEach((item) => item.classList.toggle('is-active', item === button));
-  });
-  $('#settingVoiceLang')?.addEventListener('click', (event) => {
-    const button = event.target.closest('button[data-value]');
-    if (!button || button.disabled) return;
-    setVoiceLanguage(button.dataset.value);
-  });
-  $('#btnOpenData')?.addEventListener('click', async () => {
-    if (window.anemone?.library?.openData) {
-      if (!await window.anemone.library.openData()) toast('暂时无法打开数据目录。');
-    } else toast('歌词修改位于项目 data 目录。');
-  });
-  $('#btnPetReset')?.addEventListener('click', () => {
-    if (window.anemone?.pet?.resetPlacement) {
-      window.anemone.pet.resetPlacement();
-      toast('桌宠已放回主显示器右下角。', 2400);
-    } else {
-      toast('浏览器预览没有独立桌宠窗口；桌面版可用。', 3200);
-    }
-  });
+  const settingsHost = $('#settingsPanelHost');
+  if (settingsHost) {
+    settingsPanel = mountSettingsPanel(settingsHost, {
+      surface: 'embedded',
+      toast: (text, ms) => toast(text, ms),
+      voiceAvailableUs: () => voiceLangAvailable(state.voiceInfo, 'us'),
+      version: () => window.anemone?.app?.version?.() || '',
+      apply(key, value) {
+        if (key === 'sfx') { state.sfx = value; sfx.setEnabled(value); }
+        else if (key === 'scale') setScale(value);
+        else if (key === 'fontScale') { state.fontScale = normalizeFontScale(value); applyFontScale(state.fontScale); }
+        else if (key === 'autoMemory') { state.autoMemory = value; memoryTheater?.setAuto(value); }
+        else if (key === 'lowMode') { state.low = value; applyLowMode(); }
+        else if (key === 'memoryLang') state.memoryLang = value;
+        else if (key === 'voiceLang') void setVoiceLanguage(value);
+        else if (key === 'proactive') stageChat?.setProactive?.({ enabled: value });
+        else if (key === 'characterMusicBound') {
+          state.characterMusicBound = value;
+          if (value) {
+            const song = currentSong();
+            if (song) void maybeFollowSongCharacter(song);
+          } else {
+            state.pendingFollowCharacter = '';
+            state.followSuppressedSong = '';
+          }
+        } else if (key === 'presentationStop') state.presentationStop = value;
+        else if (key === 'playbackFade') {
+          state.playbackFade = value;
+          audio?.setFadeEnabled(value);
+        }
+        else if (key === 'uiScaleMode') void setUiScaleMode(value);
+        else if (key === 'uiScale') void setUiScalePercent(value);
+        else if (key === 'lyricDisplay') applyLyricDisplay();
+        else if (key === 'wallpaperFps') applyWallpaperFps();
+        else if (key === 'wallpaperFullBleed') applyWallpaperState({});
+        else if (key === 'wallpaperHideLyrics') applyWallpaperLyrics();
+        else if (key === 'skipIntro') {
+          toast(value ? '下次启动直接进入舞台。' : '下次启动会播开场。', 2200);
+        }
+      },
+      action(name) {
+        if (name === 'open-songs') routeTo('songs');
+        else if (name === 'open-style') openStyleSheet();
+        else if (name === 'dialogue-settings') {
+          openSheet('dialogueSheet');
+          stageChat?.openSettings();
+        }
+      },
+    });
+  }
 
   $('#archiveSearch')?.addEventListener('input', (event) => {
     state.archiveQuery = event.target.value;
@@ -4685,7 +5588,6 @@ function bindEvents() {
     if (event.target === $('#memoryTheater')) {} 
   });
 
-  $('#settingScale')?.addEventListener('change', () => Storage.write('scale', state.scale));
   window.addEventListener('keydown', handleGlobalKey, false);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
@@ -4701,28 +5603,11 @@ function bindEvents() {
   }, { passive: true });
 
   window.addEventListener('storage', (event) => {
-    if (event.key === 'anemone.fontScale' && event.newValue) {
-      // 桌宠窗口里调了字号，主界面跟着改。
-      try {
-        state.fontScale = normalizeFontScale(JSON.parse(event.newValue));
-        applyFontScale(state.fontScale);
-        syncFontScaleUi();
-      } catch { /* invalid storage event */ }
-      return;
-    }
-    if (event.key === 'anemone.voiceLang' && event.newValue) {
-      // 桌宠窗口里换了语种，主界面跟着换，避免两边不一致。
-      try {
-        state.voiceLang = normalizeVoiceLang(JSON.parse(event.newValue));
-        applyVoiceLangUi();
-      } catch { /* invalid storage event */ }
-      return;
-    }
     if (event.key === 'anemone.petCommand') {
       try {
         const command = JSON.parse(event.newValue || '{}');
         if (command.type === 'character' && state.characterById.has(command.id)) {
-          chooseCharacter(command.id, { autoplay: false });
+          chooseCharacter(command.id, { autoplay: false, source: 'external' });
         }
       } catch { /* noop */ }
     }
@@ -4825,11 +5710,11 @@ function setupStaticUi() {
 
 function applyBootstrap(bootstrap, { preserveView = false } = {}) {
   state.boot = bootstrap;
-  $('#appVersion').textContent = `Anemone Echo ${bootstrap.app.version}`;
   state.audit = bootstrap.audit || null;
   state.assetAudit = bootstrap.audit || null;
   state.memory = bootstrap.memory || null;
   state.voiceInfo = bootstrap.voices || null;
+  applyVoiceLangUi();
   state.localCharacters = (bootstrap.characters || []).map((character) => ({
     ...character,
     hasModel: true,
@@ -4908,7 +5793,6 @@ async function boot() {
   mark('anemone:bootstrap');
   bootLog('正在铺开纸页与金箔…', 34);
   state.boot = bootstrap;
-  $('#appVersion').textContent = `Anemone Echo ${bootstrap.app.version}`;
   bootIntro.setVersion(bootstrap.app.version);
   state.audit = bootstrap.audit || null;
   state.assetAudit = bootstrap.audit || null;
@@ -4916,9 +5800,10 @@ async function boot() {
   initAudio();
   applyBootstrap(bootstrap);
   mark('anemone:applied');
-  // 舞台氛围与壁纸状态互不依赖，并行等。
+  // Wallpaper state is needed before the first route; the stage effect layer
+  // is initialized lazily when the stage is actually shown.
   stageFx = new StageFx();
-  await Promise.all([stageFx.init(), initWallpaper()]);
+  await initWallpaper();
   mark('anemone:stagefx');
   bootLog('正在整理 950 段回忆与声音…', 61);
   sfx.bind();
@@ -5042,10 +5927,7 @@ async function boot() {
   });
   memoryActor = memoryTheater.actor;
   bindEvents();
-  renderSongsPage();
-  renderMemoryPage();
-  renderArchivePage();
-  renderSyncPage();
+  // Each page renders on first navigation; boot only paints the active route.
   renderLedger(currentCharacter());
   // 角色档案与其它首屏渲染可以并行：档案只影响对话栏的称呼，不影响舞台。
   const personaPromise = loadPersona(currentCharacter());
@@ -5055,11 +5937,17 @@ async function boot() {
   updatePlayerUi(initialWithSong, initialWithSong ? characterForSong(initialWithSong) : currentCharacter());
   updateSyncPill();
   updateTimeDisplay();
-  routeTo((location.hash || '').replace('#', '') || Storage.read('route', 'stage'), { push: false });
+  const initialRoute = (location.hash || '').replace('#', '') || Storage.read('route', 'stage');
+  routeTo(initialRoute, { push: false });
   bootLog('正在落款…', 86);
 
-  // Load the actor after the stage has real dimensions; boot stays visible above.
-  await chooseCharacter(initial, { autoplay: false, syncSong: false });
+  // Live2D is only needed when the stage is actually on screen. On the songs
+  // page it is loaded on the first visit instead of delaying the boot screen.
+  const needsStage = state.route === 'stage' || document.body.classList.contains('is-wallpaper');
+  if (needsStage) await ensureStageFx();
+  await chooseCharacter(initial, {
+    autoplay: false, syncSong: false, source: 'init', loadActor: needsStage,
+  });
   mark('anemone:actor-ready');
   // 角色画好之后才让主进程把窗口挂进壁纸层：不和首帧加载抢资源。
   window.anemone?.wallpaper?.ready?.();
@@ -5079,6 +5967,7 @@ async function boot() {
   bootLog('一切就绪', 100);
   // 完整看过一次之后，下次只放一秒钟片头。
   if (!introSeen) Storage.write('introSeen', true);
+  bootFinished = true;
   bootIntro.done();
   // 语音开着的用户：开场结束后在后台把 v5 引擎拉起来，并顺手合成一句丢掉。
   // 模型加载 + CUDA graph 捕获是一次性的十几秒成本，摊在这里，第一条回复就不用等。
@@ -5105,8 +5994,11 @@ window.__anemone = {
   routeTo,
   chooseCharacter,
   setFontScale,
+  setUiScaleMode,
+  setUiScalePercent,
   openMemoryFor,
   playSongEntry,
+  queuePlayNext,
   openArchiveDetail,
   playLocalTrack,
   playOnlineTrack,

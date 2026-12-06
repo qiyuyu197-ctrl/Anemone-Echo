@@ -26,6 +26,7 @@
   <link rel="preload" href="/assets/memento/fonts/memento-display.otf" as="font" type="font/otf" crossorigin>
   <link rel="stylesheet" href="/styles/app.css">
   <link rel="stylesheet" href="/styles/game-ui.css">
+  <link rel="stylesheet" href="/styles/settings-panel.css">
   <link rel="stylesheet" href="/styles/echo.css">
 </head>
 <body>
@@ -254,6 +255,7 @@
               <label class="search-box"><img src="/assets/gameui/icon_search.png" alt=""><input id="songSearch" type="search" placeholder="搜索角色 / 歌名 / 歌手"></label>
               <div class="segmented" id="songLangFilter"><button type="button" data-value="ja" class="is-active">日本語</button><button type="button" data-value="en">English</button></div>
               <button type="button" class="soft-btn" id="btnLocalMedia" title="导入并播放自己的音频"><img src="/assets/gameui/music_play.png" alt="">本地曲目</button>
+              <button type="button" class="soft-btn" id="btnStylePrefs" title="风格标签与随机偏好"><img src="/assets/gameui/icon_edit.png" alt="">风格</button>
             </div>
           </div>
           <div class="songs-layout">
@@ -577,80 +579,7 @@
       <div><span class="eyebrow">PREFERENCES</span><h2>回声设置</h2></div>
       <button type="button" class="icon-btn sheet__close" data-close-sheet aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button>
     </header>
-    <div class="sheet__body">
-      <div class="setting-row">
-        <div><strong>按钮音效</strong><p>使用游戏内 UI 音效（SE_001001–001005）。</p></div>
-        <label class="switch"><input type="checkbox" id="settingSfx" checked><span></span></label>
-      </div>
-      <div class="setting-row">
-        <div><strong>启动时跳过开场</strong><p>直接进入舞台，不播片头与标题画面；壁纸模式本来就会跳过。</p></div>
-        <label class="switch"><input type="checkbox" id="settingSkipIntro"><span></span></label>
-      </div>
-      <div class="setting-row" id="settingWallpaperRow">
-        <div><strong>桌面壁纸模式</strong><p>把首页挂进桌面壁纸层：角色在桌面图标下面，鼠标移上去仍能点她说话、拖动画面。仅桌面版。</p></div>
-        <label class="switch"><input type="checkbox" id="settingWallpaper"><span></span></label>
-      </div>
-      <div class="setting-row" id="settingWallpaperMouseRow">
-        <div><strong>壁纸模式保留交互</strong><p>用系统鼠标钩子把点击与悬停转发进壁纸层；关掉后只做纯展示。</p></div>
-        <label class="switch"><input type="checkbox" id="settingWallpaperMouse" checked><span></span></label>
-      </div>
-      <div class="setting-row" id="settingWallpaperFpsRow">
-        <div><strong>壁纸流畅度</strong><p>桌面上角色的渲染档位。看不见桌面时（被别的窗口盖住）会自动降到 8fps，不影响这里的选择。</p></div>
-        <div class="segmented segmented--small" id="settingWallpaperFps"><button type="button" data-value="60">流畅</button><button type="button" data-value="50" class="is-active">均衡</button><button type="button" data-value="30">省电</button></div>
-      </div>
-      <div class="setting-row" id="settingAutoStartWallpaperRow">
-        <div><strong>开机自启动桌面壁纸</strong><p>开机后自动启动并直接进入桌面壁纸模式，不弹普通窗口。仅桌面版；默认关闭。</p></div>
-        <label class="switch"><input type="checkbox" id="settingAutoStartWallpaper"><span></span></label>
-      </div>
-      <div class="setting-row" id="settingLyricDisplayRow">
-        <div><strong>字幕模式</strong><p>歌词改成剧中字幕的样子，显示在画面中下方，一次一句；关掉则用右侧的滚动歌词。</p></div>
-        <div class="segmented segmented--small" id="settingLyricDisplay"><button type="button" data-value="side" class="is-active">滚动歌词</button><button type="button" data-value="cinema">字幕模式</button></div>
-      </div>
-      <div class="setting-row" id="settingWallpaperLyricsRow">
-        <div><strong>壁纸模式隐藏歌词</strong><p>桌面上只留人物与台词；需要看歌词时点右上角面板里的「歌词」。</p></div>
-        <label class="switch"><input type="checkbox" id="settingWallpaperLyrics" checked><span></span></label>
-      </div>
-      <div class="setting-row">
-        <div><strong>界面字号</strong><p>所有页面文字一起缩放，含回忆字幕与桌宠窗口。</p></div>
-        <div class="inline-range"><input type="range" id="settingFontScale" min="85" max="150" step="1" value="100"><output id="settingFontScaleValue">100%</output></div>
-      </div>
-      <div class="setting-row">
-        <div><strong>Live2D 大小</strong><p>舞台、回忆剧场与桌宠共享偏好。</p></div>
-        <div class="inline-range"><input type="range" id="settingScale" min="62" max="180" step="1" value="100"><output id="settingScaleValue">100%</output></div>
-      </div>
-      <div class="setting-row">
-        <div><strong>回忆自动播放</strong><p>语音结束后自动进入下一句。</p></div>
-        <label class="switch"><input type="checkbox" id="settingAuto" checked><span></span></label>
-      </div>
-      <div class="setting-row">
-        <div><strong>回忆字幕语言</strong><p>官方简体中文或日文原文；字幕与配音是两件事。</p></div>
-        <div class="segmented segmented--small" id="settingMemoryLang"><button type="button" data-value="cn" class="is-active">简中</button><button type="button" data-value="jp">日本語</button></div>
-      </div>
-      <div class="setting-row" id="settingVoiceRow">
-        <div><strong>角色配音</strong><p id="settingVoiceHint">首页语音、回忆语音与桌宠共用的配音语种。</p></div>
-        <div class="segmented segmented--small" id="settingVoiceLang"><button type="button" data-value="jp" class="is-active">日语原声</button><button type="button" data-value="us">英语配音</button></div>
-      </div>
-      <div class="setting-row">
-        <div><strong>弱化环境装饰</strong><p>减少纸张纹理与金箔层，适合低配设备。</p></div>
-        <label class="switch"><input type="checkbox" id="settingLow"><span></span></label>
-      </div>
-      <div class="setting-row">
-        <div><strong>主动搭话</strong><p>安静一段时间后，她会自己开口说一句；有互动就重新计时。</p></div>
-        <label class="switch"><input type="checkbox" id="settingProactive" checked><span></span></label>
-      </div>
-      <div class="setting-row">
-        <div><strong>桌宠 AI</strong><p>接入兼容接口；首页「对话」与桌宠窗口共用这套设置。</p></div>
-        <button type="button" class="soft-btn" id="btnDialogueSettings">对话设置</button>
-      </div>
-      <div class="setting-row">
-        <div><strong>桌宠位置</strong><p>如果它跑到屏幕外，可以放回主显示器右下角。</p></div>
-        <button type="button" class="soft-btn" id="btnPetReset">重置桌宠位置</button>
-      </div>
-      <div class="sheet__foot">
-        <button type="button" class="soft-btn" id="btnOpenData">查看数据目录</button>
-        <span class="sheet__version" id="appVersion"></span>
-      </div>
-    </div>
+    <div class="sheet__body settings-panel-host" id="settingsPanelHost"></div>
   </section>
 
   <section class="sheet stage-chat-sheet" id="dialogueSheet" hidden aria-label="桌宠 AI 设置">
@@ -839,6 +768,38 @@
         <input id="playlistPickName" type="text" maxlength="40" placeholder="新歌单名称" autocomplete="off" aria-label="新歌单名称">
         <button type="submit" class="soft-btn">新建并加入</button>
       </form>
+    </div>
+  </section>
+
+  <section class="sheet style-sheet" id="styleSheet" hidden aria-label="风格标签与随机偏好">
+    <header class="sheet__head">
+      <div>
+        <span class="eyebrow">STYLE TAGS · 随机偏好</span>
+        <h2>风格标签</h2>
+        <p class="sheet__sub">手工给角色曲打标签；随机播放会优先落在你偏好的风格上。</p>
+      </div>
+      <button type="button" class="icon-btn sheet__close" data-close-sheet aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button>
+    </header>
+    <div class="sheet__body style-sheet__body">
+      <section class="style-section">
+        <div class="style-section__head">
+          <h3>随机偏好</h3>
+          <button type="button" class="soft-btn" id="btnStyleClearPrefs">清空偏好</button>
+        </div>
+        <div class="style-chips" id="stylePrefChips"></div>
+        <p class="style-hint" id="stylePrefHint"></p>
+      </section>
+      <section class="style-section">
+        <div class="style-section__head">
+          <h3>给歌曲打标签</h3>
+          <span class="style-stat" id="styleStat">0 / 138 首已标记</span>
+        </div>
+        <div class="style-songbar">
+          <select id="styleSongSelect" aria-label="选择歌曲"></select>
+          <button type="button" class="soft-btn" id="btnStyleClearSong">清除这首歌</button>
+        </div>
+        <div class="style-chips" id="styleTagChips"></div>
+      </section>
     </div>
   </section>
 

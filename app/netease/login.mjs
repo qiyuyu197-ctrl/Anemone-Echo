@@ -961,6 +961,48 @@ export async function listMyPlaylists(identity, uid, { limit = 60 } = {}) {
 }
 
 /**
+ * 收藏的专辑。
+ *
+ * 网易云对应 `/api/album/sublist`：回包是 `{ code, sub: [...] }`（有的版本叫 albums），
+ * 每条 `{ id, name, picUrl, size, artists:[{name}], publishTime }`。
+ * 这里把两种键名都兼容，字段收成和其它接口一致的形状。
+ */
+export async function listMyAlbums(identity, uid, { limit = 60, offset = 0 } = {}) {
+  if (!uid) throw new NeteaseError('绑定信息里没有 uid，请重新登录');
+  const res = await eapiRequest('/api/album/sublist', {
+    limit: Math.min(200, Math.max(1, limit)),
+    offset: Math.max(0, offset),
+    total: true,
+  }, identity);
+  const body = res.body || {};
+  if (Number(body.code) !== 200) {
+    throw new NeteaseError(body.message || `读取收藏专辑失败（code ${body.code}）`, { code: body.code });
+  }
+  const list = Array.isArray(body.sub)
+    ? body.sub
+    : Array.isArray(body.albums)
+      ? body.albums
+      : Array.isArray(body.data)
+        ? body.data
+        : [];
+  return list.map((a) => {
+    const artists = Array.isArray(a.artists)
+      ? a.artists.map((item) => String(item?.name || '')).filter(Boolean).join(' / ')
+      : '';
+    return {
+      id: String(a.id ?? ''),
+      name: String(a.name || '未命名专辑'),
+      cover: String(a.picUrl || a.picUrlStr || a.cover || ''),
+      artist: artists || String(a.artist?.name || ''),
+      trackCount: Number(a.size ?? a.songCount ?? 0) || 0,
+      publishTime: Number(a.publishTime ?? 0) || 0,
+      subscribed: a.subscribed !== false,
+      source: 'netease',
+    };
+  }).filter((item) => item.id);
+}
+
+/**
  * 带登录态读歌单详情。**这是本站原来做不到的那一格**：
  * 私密歌单 / 我喜欢的音乐，匿名接口一律 404。
  * 返回形状和公开的 /api/netease/playlist 完全一致，前端可以复用同一套导入逻辑。

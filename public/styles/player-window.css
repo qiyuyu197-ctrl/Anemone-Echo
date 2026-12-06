@@ -1,0 +1,55 @@
+/* Standalone wallpaper player bar. It reuses the main window playerbar rules
+ * from app.css/echo.css; only the frame geometry and the close button differ. */
+
+html,
+body.player-window-page {
+  background: transparent;
+  overflow: hidden;
+}
+
+.player-window-page {
+  margin: 0;
+  color: var(--ink);
+  font-family: var(--serif);
+}
+
+.player-window__bar,
+.player-window__bar.is-open {
+  position: absolute;
+  inset: 8px 10px 10px;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  width: auto;
+  min-height: 0;
+  translate: none;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  border-radius: 18px;
+  align-items: center;
+  grid-template-columns: minmax(120px, .78fr) minmax(170px, 1.42fr) auto;
+}
+
+.player-window__close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--echo-muted);
+  font-size: 17px;
+  line-height: 1;
+  transition: background .18s var(--echo-ease), color .18s var(--echo-ease);
+}
+
+.player-window__close:hover,
+.player-window__close:focus-visible {
+  background: rgba(118, 43, 57, .1);
+  color: var(--echo-wine);
+}
+
+.player-window-page .progress {
+  cursor: pointer;
+}

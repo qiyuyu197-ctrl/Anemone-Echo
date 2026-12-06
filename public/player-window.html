@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light">
+  <title>Anemone Echo Player</title>
+  <link rel="stylesheet" href="/styles/app.css">
+  <link rel="stylesheet" href="/styles/echo.css">
+  <link rel="stylesheet" href="/styles/player-window.css">
+</head>
+<body class="player-window-page">
+  <section class="playerbar player-window__bar is-open" id="playerWindowBar" aria-label="播放条">
+    <div class="playerbar__meta"><strong id="playerTitle">—</strong><span id="playerArtist">—</span></div>
+    <div class="playerbar__center">
+      <div class="playerbar__buttons">
+        <button type="button" class="transport" id="btnPrev" aria-label="上一首"><img src="/assets/gameui/music_back.png" alt=""></button>
+        <button type="button" class="transport transport--play" id="btnPlay" aria-label="播放"><img class="icon-play" src="/assets/gameui/music_play.png" alt=""><img class="icon-pause" src="/assets/gameui/music_stop.png" alt=""></button>
+        <button type="button" class="transport" id="btnNext" aria-label="下一首"><img src="/assets/gameui/music_forward.png" alt=""></button>
+      </div>
+      <div class="progress-row"><span id="timeNow">0:00</span><div class="progress" id="progress" role="slider" tabindex="0" aria-label="播放进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="progress__fill" id="progressFill"></span><span class="progress__thumb" id="progressThumb"></span></div><span id="timeTotal">0:00</span></div>
+    </div>
+    <div class="playerbar__right">
+      <div class="volume"><button type="button" id="btnMute" aria-label="静音"><img class="icon-sound" src="/assets/gameui/icon_sound_on.png" alt=""><img class="icon-muted" src="/assets/gameui/icon_sound_off.png" alt=""></button><input type="range" id="volume" min="0" max="100" step="1" value="78" aria-label="音量"></div>
+      <div class="lyric-card__lang" role="group" aria-label="歌词与歌曲语言">
+        <button type="button" data-lang="ja" class="is-active">JP</button>
+        <button type="button" data-lang="en">EN</button>
+      </div>
+      <button type="button" class="soft-btn" id="btnSongMode" title="切换播放模式"><img src="/assets/gameui/music_repeat.png" alt=""><span id="songModeLabel">列表</span></button>
+      <button type="button" class="playerbar__mode" id="btnPlayerLyrics" title="编辑歌词" aria-label="编辑歌词"><img src="/assets/gameui/icon_edit.png" alt=""></button>
+      <button type="button" class="player-window__close" id="btnClose" aria-label="关闭播放条">×</button>
+    </div>
+  </section>
+  <script type="module" src="/src/player-window.js"></script>
+</body>
+</html>

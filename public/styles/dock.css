@@ -72,16 +72,191 @@ button:focus-visible {
 
 /* 深色玻璃面板：文字/图标都压在暗底上，保证一眼能看清。 */
 .dock-floating .wp-dock__panel {
-  top: 6px;
-  right: 8px;
+  inset: 6px 8px;
+  width: auto;
+  height: auto;
   padding: 8px;
-  gap: 3px;
+  display: flex;
+  flex-direction: column;
+  gap: 0;
   border-radius: 13px;
   border: 1px solid rgba(255, 246, 232, .22);
   background: linear-gradient(168deg, rgba(38, 26, 28, .94), rgba(22, 14, 16, .96));
   backdrop-filter: blur(16px) saturate(1.05);
   box-shadow: none;
   pointer-events: auto;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.wp-dock__view[data-dock-view="home"] {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  align-content: start;
+}
+
+.wp-dock__view[data-dock-view="cast"],
+.wp-dock__view[data-dock-view="playlist"] {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+}
+
+/* Keep after the layout rules: equal specificity means source order decides. */
+.wp-dock__view[hidden] {
+  display: none;
+}
+
+.wp-dock__view-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 1px 0 8px;
+  border-bottom: 1px solid rgba(255, 246, 232, .12);
+}
+
+.wp-dock__view-head strong {
+  flex: 1 1 auto;
+  font-size: calc(12.5px * var(--font-scale, 1));
+  font-weight: 600;
+  letter-spacing: .12em;
+  color: #f2e3c9;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wp-dock__back,
+.wp-dock__close {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border: 1px solid rgba(255, 246, 232, .14);
+  border-radius: 7px;
+  background: rgba(255, 246, 232, .05);
+  color: #e4d3b6;
+  font-size: 15px;
+  line-height: 1;
+}
+
+.wp-dock__back:hover,
+.wp-dock__close:hover {
+  background: var(--dock-hover);
+  border-color: rgba(255, 240, 214, .34);
+  color: var(--dock-ink-strong);
+}
+
+.wp-dock__search {
+  display: block;
+  flex: none;
+  margin: 8px 0 6px;
+}
+
+.wp-dock__search input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 29px;
+  padding: 0 10px;
+  border: 1px solid rgba(255, 246, 232, .16);
+  border-radius: 8px;
+  background: rgba(255, 248, 236, .08);
+  color: var(--dock-ink);
+  font: inherit;
+  font-size: calc(11.5px * var(--font-scale, 1));
+  outline: none;
+}
+
+.wp-dock__search input::placeholder {
+  color: rgba(243, 232, 214, .45);
+}
+
+.wp-dock__search input:focus {
+  border-color: rgba(255, 240, 214, .4);
+}
+
+.wp-dock__list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 2px 0 4px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 246, 232, .28) transparent;
+}
+
+.wp-dock__list::-webkit-scrollbar {
+  width: 6px;
+}
+
+.wp-dock__list::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: rgba(255, 246, 232, .28);
+}
+
+.dock-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex: none;
+  min-height: 40px;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  text-align: left;
+  color: var(--dock-ink);
+}
+
+.dock-row:hover,
+.dock-row:focus-visible {
+  background: var(--dock-hover);
+  border-color: rgba(255, 240, 214, .26);
+  color: var(--dock-ink-strong);
+}
+
+.dock-row__thumb {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 6px;
+  object-fit: cover;
+  background: rgba(255, 246, 232, .08);
+}
+
+.dock-row__copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dock-row__copy strong {
+  font-size: calc(12px * var(--font-scale, 1));
+  font-weight: 500;
+  letter-spacing: .03em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dock-row__copy small {
+  font-size: calc(9.5px * var(--font-scale, 1));
+  color: rgba(226, 210, 188, .62);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dock-empty {
+  margin: 0;
+  padding: 18px 10px;
+  text-align: center;
+  font-size: calc(11px * var(--font-scale, 1));
+  color: rgba(226, 210, 188, .62);
 }
 
 .dock-floating .wp-dock__head {

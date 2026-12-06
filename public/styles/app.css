@@ -758,6 +758,17 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: .9em; color
 }
 .main { position: fixed; inset: 0; overflow-y: auto; overflow-x: hidden; z-index: 4; scrollbar-width: none; }
 .main::-webkit-scrollbar { display: none; }
+/* 底部导航和播放条是浮在内容上的：不给滚动区留出这块高度，
+ * 列表滚到底时最后一行永远压在导航下面（1920×1078 实测被盖住 96px，
+ * 歌曲 / 歌单 / 档案 / 回忆都中招）。这里用一个块级占位撑出同样的高度，
+ * 不用 padding —— padding 会缩小内容盒，`height: 100%` 的分栏会被压扁。 */
+.main::after {
+  content: '';
+  display: block;
+  height: calc(var(--dock, 84px) + 14px);
+}
+/* 舞台是全屏场景，不该多出可滚动的空白。 */
+.app[data-current-route="stage"] .main::after { height: 0; }
 
 .topbar {
   position: fixed;
@@ -1543,6 +1554,15 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: .9em; color
   color: var(--muted);
   opacity: .35;
   transition: opacity .2s, color .2s, background .2s;
+  /* 22px 的圆点放在 139 行列表里太难点中：图标照旧 22px，
+   * 用伪元素把可点区域撑到 32px，行高和排版都不动。 */
+  position: relative;
+}
+.song-tool::after {
+  content: '';
+  position: absolute;
+  inset: -5px;
+  border-radius: 50%;
 }
 .song-tool:hover { opacity: 1; color: var(--wine); background: rgba(143, 43, 49, .1); }
 .song-tool:disabled { opacity: .12; color: var(--muted); background: transparent; }

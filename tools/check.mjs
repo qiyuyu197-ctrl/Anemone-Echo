@@ -346,12 +346,13 @@ async function main() {
     // 壁纸模式的操作面板：右上可伸缩、锁定拖拽、隐藏歌词、点击不穿透。
     await expect('wallpaper dock + passthrough', async () => {
       const helper = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'wallpaper', 'wallpaper-helper.cs'), 'utf8');
-      for (const keyword of ['IsDesktopUnderCursor', 'WindowFromPoint', 'GetShellWindow']) {
+      for (const keyword of ['IsDesktopUnderCursor', 'WindowFromPoint', 'IsDeniedUiClass', 'IsDesktopRoot']) {
         if (!helper.includes(keyword)) throw new Error(`helper missing ${keyword}`);
       }
-      const html = await fs.readFile(path.join(ROOT, 'public', 'index.html'), 'utf8');
-      for (const keyword of ['settingWallpaperRow', 'settingWallpaperMouseRow', 'settingWallpaperLyrics']) {
-        if (!html.includes(keyword)) throw new Error(`html missing ${keyword}`);
+      // 设置项现在住在 settings-panel.js（内嵌页与独立设置窗共用同一份）。
+      const panel = await fs.readFile(path.join(ROOT, 'public', 'src', 'settings-panel.js'), 'utf8');
+      for (const keyword of ['wallpaperMouse', 'wallpaperHideLyrics', 'wallpaperAutoStart']) {
+        if (!panel.includes(keyword)) throw new Error(`settings panel missing ${keyword}`);
       }
       const appSource = await fs.readFile(path.join(ROOT, 'public', 'src', 'app.js'), 'utf8');
       for (const keyword of ['applyWallpaperLyrics', 'dock?.onAction', "classList.contains('is-wallpaper')"]) {
@@ -413,6 +414,86 @@ async function main() {
       }
       if (offenders.length) throw new Error(`${offenders.length} unscaled · ${offenders[0]}`);
       return `all font sizes scale with --font-scale (${tokens} tokens)`;
+    });
+    // 界面缩放：模块、设置项、主进程窗口缩放、IPC 桥都得齐。
+    await expect('ui scale wiring', async () => {
+      const module = await fs.readFile(path.join(PUBLIC, 'src', 'ui-scale.js'), 'utf8');
+      for (const token of ['UI_SCALE_MIN', 'UI_SCALE_MAX', 'applyUiScale', 'readUiScaleReport']) {
+        if (!module.includes(token)) throw new Error(`ui-scale.js missing ${token}`);
+      }
+      // 设置项住在共享的 settings-panel.js：内嵌设置页与独立设置窗是同一份 DOM。
+      const panel = await fs.readFile(path.join(PUBLIC, 'src', 'settings-panel.js'), 'utf8');
+      for (const key of ['uiScaleMode', 'uiScale']) {
+        if (!panel.includes(`"${key}"`) && !panel.includes(`'${key}'`)) {
+          throw new Error(`settings-panel.js missing ${key}`);
+        }
+      }
+      const renderer = await fs.readFile(path.join(PUBLIC, 'src', 'app.js'), 'utf8');
+      if (!renderer.includes("from './ui-scale.js'")) throw new Error('app.js does not import ui-scale.js');
+      for (const token of ['setUiScaleMode', 'setUiScalePercent', 'watchUiScale']) {
+        if (!renderer.includes(token)) throw new Error(`app.js missing ${token}`);
+      }
+      const main = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'main.cjs'), 'utf8');
+      for (const token of ['ui:scale:set', 'setZoomFactor', 'autoUiScalePercent', 'petBaseSize']) {
+        if (!main.includes(token)) throw new Error(`main.cjs missing ${token}`);
+      }
+      const preload = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'preload.cjs'), 'utf8');
+      if (!preload.includes('ui:scale')) throw new Error('preload.cjs missing display bridge');
+      return 'renderer + settings panel + main process';
+    });
+    // 字幕模式：DOM 层、渲染函数、样式、设置项都要在（我们这条线的功能）。
+    await expect('cinema subtitle wiring', async () => {
+      const html = await fs.readFile(path.join(PUBLIC, 'index.html'), 'utf8');
+      if (!html.includes('id="cinemaCaption"')) throw new Error('index.html missing #cinemaCaption');
+      const renderer = await fs.readFile(path.join(PUBLIC, 'src', 'app.js'), 'utf8');
+      for (const token of ['renderCinemaCaption', 'cinemaTranslationFor', 'applyLyricDisplay', 'loadCinemaTranslation']) {
+        if (!renderer.includes(token)) throw new Error(`app.js missing ${token}`);
+      }
+      const echo = await fs.readFile(path.join(PUBLIC, 'styles', 'echo.css'), 'utf8');
+      for (const token of ['.cinema-caption__main', '.cinema-caption__sub', 'is-lyrics-cinema']) {
+        if (!echo.includes(token)) throw new Error(`echo.css missing ${token}`);
+      }
+      const panel = await fs.readFile(path.join(PUBLIC, 'src', 'settings-panel.js'), 'utf8');
+      if (!panel.includes('lyricDisplay')) throw new Error('settings-panel.js missing lyricDisplay');
+      return 'caption layer + translation + settings row';
+    });
+    // 高保真音频：原生引擎的加载层、IPC 白名单、preload 通道、设置页都要在位。
+    await expect('hifi audio wiring', async () => {
+      const engine = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'twilight-audio.cjs'), 'utf8');
+      for (const token of ['twilight_audio_node.node', 'EnumerateDevices', 'SetOutputBackend', 'SetOutputConfig']) {
+        if (!engine.includes(token)) throw new Error(`twilight-audio.cjs missing ${token}`);
+      }
+      const main = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'main.cjs'), 'utf8');
+      for (const token of ["'twilight:overview'", "'twilight:call'", 'ensureTwilightAudio']) {
+        if (!main.includes(token)) throw new Error(`main.cjs missing ${token}`);
+      }
+      const preload = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'preload.cjs'), 'utf8');
+      if (!preload.includes('twilight:')) throw new Error('preload.cjs missing twilight bridge');
+      const panel = await fs.readFile(path.join(PUBLIC, 'src', 'settings-panel.js'), 'utf8');
+      for (const token of ["id: 'audio'", 'refreshAudio', 'selectAudioBackend', 'selectAudioDsd']) {
+        if (!panel.includes(token)) throw new Error(`settings-panel.js missing ${token}`);
+      }
+      // 均衡器 / 耳机补偿：图形推子、参量表格、OPRA 目录、完整 DSP 下发
+      for (const token of ['applyDsp', 'buildDspConfig', 'GRAPHIC_FREQS', 'renderEqGraphic', 'renderEqParametric', 'searchOpra', 'applyOpra']) {
+        if (!panel.includes(token)) throw new Error(`settings-panel.js missing ${token}`);
+      }
+      // EQ 处理器要求主开关 dspEnabled 同时为真，缺了等于没接
+      if (!panel.includes('dspEnabled')) throw new Error('settings-panel.js must send dspEnabled with EQ');
+      const opra = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'opra-catalog.cjs'), 'utf8');
+      for (const token of ['opra.roonlabs.net', 'peak_dip', 'low_shelf', 'high_shelf', 'parseCatalog']) {
+        if (!opra.includes(token)) throw new Error(`opra-catalog.cjs missing ${token}`);
+      }
+      if (!main.includes("'opra:search'")) throw new Error('main.cjs missing opra:search');
+      if (!preload.includes('opra:')) throw new Error('preload.cjs missing opra bridge');
+      // 外部数据导入：APO / 曲线 / JSON
+      const importer = await fs.readFile(path.join(PUBLIC, 'src', 'eq-import.js'), 'utf8');
+      for (const token of ['parseApoText', 'parseFreqCurve', 'fitCurveToBands', 'importEqText']) {
+        if (!importer.includes(token)) throw new Error(`eq-import.js missing ${token}`);
+      }
+      if (!panel.includes('importEqText') || !panel.includes('importEq')) {
+        throw new Error('settings-panel.js must wire the EQ importer');
+      }
+      return 'native engine loader + IPC whitelist + EQ/parametric/OPRA/import';
     });
   } catch (error) {
     fail('server checks', error.message);
