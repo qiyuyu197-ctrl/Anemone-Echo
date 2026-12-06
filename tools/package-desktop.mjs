@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { access, copyFile, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, readFile, readdir, realpath, rename, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -72,10 +72,25 @@ async function build() {
       [path.join(root, '.cache', 'pylib'), path.join(resources, 'app', '.cache', 'pylib')],
       [path.join(root, '.cache', 'tools', 'assetstudio'), path.join(resources, 'app', '.cache', 'tools', 'assetstudio')],
     ].filter(([from]) => existsSync(from));
+    // 原生高保真音频引擎（WASAPI 独占 / ASIO / DSD）：渲染层按
+    // <resources>/audio-engine 找它，所以必须落在 resources 这一层，
+    // 不能放进 resources/app 里。缺了不影响普通播放，只是那一档用不了——
+    // 但要在构建日志里说明白，别再一次静默漏掉。
+    const engineSource = path.join(root, 'resources', 'audio-engine');
+    const engineFiles = existsSync(engineSource)
+      ? (await readdir(engineSource, { withFileTypes: true })).filter((entry) => entry.isFile() && !entry.name.endsWith('.md'))
+      : [];
+    const hasEngine = engineFiles.length > 0;
+    if (hasEngine) {
+      console.log(`  + audio-engine: ${engineFiles.length} 个文件`);
+    } else {
+      console.warn('  ! resources/audio-engine 里没有引擎文件：高保真音频引擎（WASAPI 独占/ASIO/DSD）不会进包');
+    }
     await Promise.all([
       copyTree(path.join(root, 'public'), path.join(resources, 'public')),
       copyLyricsSeed(resources),
       ...optionalTrees.map(([from, to]) => copyTree(from, to, ['/XF', 'as.zip'])),
+      ...(hasEngine ? [copyTree(engineSource, path.join(staging, 'resources', 'audio-engine'))] : []),
       copyTree(path.join(root, 'app', 'pet'), path.join(resources, 'app', 'pet')),
       copyTree(path.join(root, 'app', 'netease'), path.join(resources, 'app', 'netease')),
       copyTree(path.join(root, 'app', 'qq'), path.join(resources, 'app', 'qq')),

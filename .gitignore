@@ -30,3 +30,12 @@ dist-release/
 
 data/qq-session-secret.txt
 data/*-secret*.txt
+
+# 原生高保真音频引擎的 DLL 属于构建产物（见 resources/audio-engine/README.md）：
+# 打包时如果本地存在就会随包复制到 <安装目录>\resources\audio-engine\。
+resources/audio-engine/*.dll
+resources/audio-engine/*.so
+resources/audio-engine/*.dylib
+resources/audio-engine/*.pdb
+resources/audio-engine/*.lib
+resources/audio-engine/*.exp
