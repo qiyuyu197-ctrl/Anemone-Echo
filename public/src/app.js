@@ -1201,6 +1201,9 @@ function tapHitsActor(event) {
   // 所以这里只认"人"站的那一块：水平居中约 52%，垂直从头顶到裙摆。
   const centerX = box.x + box.width * 0.5;
   const centerY = box.y + box.height * 0.52;
+  // 只认"人"站的那一块：水平居中约 52%，垂直从头顶到裙摆。
+  // 不再为了右键放宽——轮盘已经不在壁纸里用了，放宽只会让点桌面图标时
+  // 更容易误触到她的台词。
   const halfW = box.width * 0.26;
   const halfH = box.height * 0.36;
   return Math.abs(x - centerX) <= halfW && Math.abs(y - centerY) <= halfH;
@@ -3543,6 +3546,8 @@ function applyWallpaperUi(next = {}) {
   if (mouseToggle) mouseToggle.checked = wallpaperState.forwardMouse !== false;
   // 壁纸层要跟桌面图标一起合成：内部渲染降到 0.85 倍，肉眼看不出差别。
   stageActor?.setRenderScale?.(attached ? 0.85 : 1);
+  // 壁纸模式不提供轮盘：进来时先把它收掉，避免残留。
+  if (attached) closeStageWheel();
   // 进出壁纸模式都结束"调整位置"，免得留下一个锁不住的状态。
   if (typeof finishStageAdjust === 'function') finishStageAdjust(Boolean(!attached));
   // 退出壁纸层时要清掉"被遮挡降帧"留下的封面帧率，
@@ -4070,10 +4075,10 @@ function bindStageWheel() {
   });
   stage.addEventListener('pointerdown', (event) => {
     if (event.button !== 2 || !available(event.target)) return;
-    // 壁纸模式下也要能开轮盘，但只认"点在她身上"：
-    // 桌面是一片开放的画布，右上角还有一排面板，如果整片都吃右键，
-    // 用户在桌面空白处想开系统右键菜单都会被拦下来。
-    if (document.body.classList.contains('is-wallpaper') && !tapHitsActor(event)) return;
+    // 壁纸模式下不提供轮盘：桌面是系统的地方，右键必须原样留给 explorer
+    // （桌面菜单、刷新、新建、显示设置…都得能用）。这里直接放行，
+    // 连 preventDefault 都不做，避免影响系统原生行为。
+    if (document.body.classList.contains('is-wallpaper')) return;
     event.preventDefault();
     origin = { x: event.clientX, y: event.clientY };
     open(origin.x, origin.y);
@@ -4081,10 +4086,9 @@ function bindStageWheel() {
   menu.addEventListener('contextmenu', (event) => event.preventDefault());
   stage.addEventListener('contextmenu', (event) => {
     lastContextMenuAt = performance.now();
+    // 壁纸模式：右键完全归系统，不阻止默认菜单。
+    if (document.body.classList.contains('is-wallpaper')) return;
     if (menu.hidden) {
-      // 壁纸模式：只有点在她身上才接管右键，桌面空白处放给系统。
-      const wallpaper = document.body.classList.contains('is-wallpaper');
-      if (wallpaper && !tapHitsActor(event)) return;
       if (available(event.target)) event.preventDefault();
       return;
     }
