@@ -1077,8 +1077,22 @@ export async function fetchAlbumWithLogin(identity, id) {
   }
   const album = body.album || body;
   const code = Number(body.code);
+  if (process.env.ANEMONE_DEBUG_ALBUM) {
+    try {
+      console.error('[album-debug] url', `/api/v1/album/${id}`, 'code', code,
+        'bodyKeys', Object.keys(body || {}).join(','),
+        'albumKeys', Object.keys(album || {}).slice(0, 20).join(','),
+        'topSongs', Array.isArray(body?.songs) ? body.songs.length : typeof body?.songs,
+        'albumSongs', Array.isArray(album?.songs) ? album.songs.length : typeof album?.songs);
+    } catch { /* 调试日志不能影响主流程 */ }
+  }
   if (code === 301) throw new NeteaseError('登录已失效，请重新扫码', { code });
-  const songs = Array.isArray(album?.songs) ? album.songs : (Array.isArray(body.songs) ? body.songs : []);
+  // 取曲目：eapi 的 /api/v1/album/{id} 会把 18 首歌放在 body.songs，
+  // 而 body.album.songs 是一个**空数组**——按"先看 album.songs"的写法会永远拿到 0 首
+  // （前端表现：每张专辑都「没有可显示的曲目」）。两边都看，优先非空的。
+  const albumSongs = Array.isArray(album?.songs) ? album.songs : [];
+  const topSongs = Array.isArray(body?.songs) ? body.songs : [];
+  const songs = albumSongs.length ? albumSongs : topSongs;
   if (!songs.length && code !== 200) {
     throw new NeteaseError(body.message || `读取专辑失败（code ${code || '?'}）`, { code });
   }
