@@ -1,0 +1,292 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-07T03:06:30.487Z",
+  "artifactDirectory": ".",
+  "runtimeObservation": {
+    "schemaVersion": 1,
+    "source": "audio-engine-runtime-observation",
+    "artifactSha256": {
+      "libanemone-soxr.dll": "b5ba47fb9a8ae6dba81d2707f3eaccfdfb898babfac6212169d994b6505f8c69",
+      "msvcp140.dll": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9",
+      "anemone-asio-helper-x86.exe": "e74a3161ae770225b5469f64e5f791001d11f23ca5a698c8f65ab8728c173561",
+      "anemone-asio-helper.exe": "75986663fc76bd2b68bd3c9d4e7b025d38dc6fd5c992b29a1792aa7e9cb63d48",
+      "anemone-audio-engine.dll": "46f599180d701f46d7df948bb7465cb44645f8620f749fb37c6632a7cb4e5f26",
+      "anemone-crash-helper-x86.exe": "4d55a0c2747d8c24d4fb2ed6366fa3645b3ffbff9f6f5e948b6a6b08e4b39288",
+      "anemone-crash-helper.exe": "58f142b9eb6f514724af3c1464d99c30d0296af6b09c04bb392ff09b1e688c37",
+      "anemone-vst3-host.exe": "02d33829a0981749ba17e4ca76d80fe53f8bda1df6e862657a1c2203014a75bf",
+      "anemone-vst3-scanner.exe": "f9e807aa8a040ee04adfe74244cec720a2e8b92e951d94028fec28c9cbb0fb6f",
+      "anemone_audio_node.node": "c53e9a4a25ef924410746c11a702a71aea120cc0a19e4a408fac96fa76630257",
+      "vcruntime140.dll": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066",
+      "vcruntime140_1.dll": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f"
+    },
+    "activeProvider": null,
+    "capabilities": {
+      "asio": {
+        "enabled": true
+      },
+      "ebur128": {
+        "available": true
+      },
+      "nativeDsdProvider": {
+        "available": true
+      }
+    }
+  },
+  "nativeArtifacts": [
+    {
+      "path": "libanemone-soxr.dll",
+      "bytes": 189149,
+      "sha256": "b5ba47fb9a8ae6dba81d2707f3eaccfdfb898babfac6212169d994b6505f8c69",
+      "imports": [
+        "KERNEL32.dll",
+        "msvcrt.dll"
+      ],
+      "importInspection": {
+        "status": "ok"
+      }
+    },
+    {
+      "path": "msvcp140.dll",
+      "bytes": 557728,
+      "sha256": "0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9",
+      "imports": [
+        "VCRUNTIME140.dll",
+        "VCRUNTIME140_1.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-time-l1-1-0.dll",
+        "api-ms-win-crt-environment-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-utility-l1-1-0.dll",
+        "KERNEL32.dll"
+      ],
+      "importInspection": {
+        "status": "ok"
+      }
+    },
+    {
+      "path": "anemone-asio-helper-x86.exe",
+      "bytes": 1157632,
+      "sha256": "e74a3161ae770225b5469f64e5f791001d11f23ca5a698c8f65ab8728c173561",
+      "imports": [
+        "ole32.dll",
+        "ADVAPI32.dll",
+        "USER32.dll",
+        "KERNEL32.dll"
+      ],
+      "importInspection": {
+        "status": "ok"
+      }
+    },
+    {
+      "path": "anemone-asio-helper.exe",
+      "bytes": 1342976,
+      "sha256": "75986663fc76bd2b68bd3c9d4e7b025d38dc6fd5c992b29a1792aa7e9cb63d48",
+      "imports": [
+        "ADVAPI32.dll",
+        "KERNEL32.dll",
+        "msvcrt.dll",
+        "ole32.dll",
+        "USER32.dll"
+      ],
+      "importInspection": {
+        "status": "ok"
+      }
+    },
+    {
+      "path": "anemone-audio-engine.dll",
+      "bytes": 26812416,
+      "sha256": "46f599180d701f46d7df948bb7465cb44645f8620f749fb37c6632a7cb4e5f26",
+      "imports": [
+        "ADVAPI32.dll",
+        "AVRT.dll",
+        "CRYPT32.dll",
+        "KERNEL32.dll",
+        "msvcrt.dll",
+        "ncrypt.dll",
+        "ole32.dll",
+        "Secur32.dll",
+        "WS2_32.dll",
+        "libanemone-soxr.dll"
+      ],
+      "importInspection": {
+        "status": "ok"
+      }
+    },
+    {
+      "path": "anemone-crash-helper-x86.exe",
+      "bytes": 862720,
+      "sha256": "4d55a0c2747d8c24d4fb2ed6366fa3645b3ffbff9f6f5e948b6a6b08e4b39288",
+      "imports": [
+        "dbghelp.dll",
+        "VERSION.dll",
+        "KERNEL32.dll"
+      ],
+      "importInspection": {
+        "status": "ok"
+      }
+    },
+    {
+      "path": "anemone-crash-helper.exe",
+      "bytes": 1122304,
+      "sha256": "58f142b9eb6f514724af3c1464d99c30d0296af6b09c04bb392ff09b1e688c37",
+      "imports": [
+        "dbghelp.dll",
+        "VERSION.dll",
+        "KERNEL32.dll"
+      ],
+      "importInspection": {
+        "status": "ok"
+      }
+    },
+    {
+      "path": "anemone-vst3-host.exe",
+      "bytes": 534016,
+      "sha256": "02d33829a0981749ba17e4ca76d80fe53f8bda1df6e862657a1c2203014a75bf",
+      "imports": [
+        "KERNEL32.dll",
+        "USER32.dll",
+        "SHELL32.dll",
+        "ole32.dll",
+        "MSVCP140.dll",
+        "VCRUNTIME140.dll",
+        "VCRUNTIME140_1.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-filesystem-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll"
+      ],
+      "importInspection": {
+        "status": "ok"
+      }
+    },
+    {
+      "path": "anemone-vst3-scanner.exe",
+      "bytes": 380928,
+      "sha256": "f9e807aa8a040ee04adfe74244cec720a2e8b92e951d94028fec28c9cbb0fb6f",
+      "imports": [
+        "KERNEL32.dll",
+        "SHELL32.dll",
+        "ole32.dll",
+        "MSVCP140.dll",
+        "VCRUNTIME140.dll",
+        "VCRUNTIME140_1.dll",
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-math-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-locale-l1-1-0.dll"
+      ],
+      "importInspection": {
+        "status": "ok"
+      }
+    },
+    {
+      "path": "anemone_audio_node.node",
+      "bytes": 244736,
+      "sha256": "c53e9a4a25ef924410746c11a702a71aea120cc0a19e4a408fac96fa76630257",
+      "imports": [
+        "KERNEL32.dll",
+        "msvcrt.dll",
+        "anemone-audio-engine.dll"
+      ],
+      "importInspection": {
+        "status": "ok"
+      }
+    },
+    {
+      "path": "vcruntime140.dll",
+      "bytes": 124544,
+      "sha256": "d5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066",
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "api-ms-win-crt-stdio-l1-1-0.dll",
+        "api-ms-win-crt-convert-l1-1-0.dll",
+        "KERNEL32.dll"
+      ],
+      "importInspection": {
+        "status": "ok"
+      }
+    },
+    {
+      "path": "vcruntime140_1.dll",
+      "bytes": 49792,
+      "sha256": "1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f",
+      "imports": [
+        "api-ms-win-crt-runtime-l1-1-0.dll",
+        "api-ms-win-crt-string-l1-1-0.dll",
+        "api-ms-win-crt-heap-l1-1-0.dll",
+        "VCRUNTIME140.dll",
+        "KERNEL32.dll"
+      ],
+      "importInspection": {
+        "status": "ok"
+      }
+    }
+  ],
+  "capabilities": {
+    "pcmSrc": {
+      "swr": {
+        "compiled": true
+      },
+      "soxr": {
+        "buildMode": "ffmpeg-runtime-probe",
+        "actualEngine": null,
+        "fallback": null,
+        "observed": false
+      }
+    },
+    "pcmToDsd": {
+      "compiled": true,
+      "backend": "cpu",
+      "experimentalRates": [
+        "dsd64",
+        "dsd128",
+        "dsd256"
+      ]
+    },
+    "pcmOutputProvider": {
+      "publicBackend": "wasapi",
+      "pathKind": "shared-default-pcm",
+      "buildAvailability": {
+        "legacy": "available",
+        "miniaudio": "available"
+      },
+      "defaultProvider": "legacy",
+      "activeProvider": null,
+      "runtimeObservation": "unverified",
+      "deviceVerification": "unverified",
+      "rollbackProvider": "legacy"
+    },
+    "cuda": {
+      "compiled": false,
+      "imports": [],
+      "importInspectionComplete": true
+    },
+    "otherGpuBackends": {
+      "detected": [],
+      "importInspectionComplete": true
+    },
+    "miniaudio": {
+      "compiled": true,
+      "version": "0.11.25",
+      "enabledBackends": [
+        "wasapi"
+      ],
+      "runtimeStatus": "unverified",
+      "deviceStatus": "unverified"
+    }
+  }
+}

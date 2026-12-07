@@ -1,0 +1,151 @@
+{
+  "schemaVersion": 1,
+  "artifactDirectory": ".",
+  "controlledStates": [
+    "available",
+    "experimental",
+    "unverified",
+    "not-built",
+    "unsupported"
+  ],
+  "capabilities": {
+    "ASIO": {
+      "status": "experimental",
+      "buildStatus": "available",
+      "runtimeStatus": "available",
+      "deviceVerification": "unverified",
+      "evidence": {
+        "build": {
+          "state": "available",
+          "reason": "runtime build observation",
+          "provenance": "audio-engine-runtime-observation"
+        },
+        "runtime": {
+          "state": "available",
+          "reason": "no ASIO device observation",
+          "provenance": "audio-engine-runtime-observation"
+        },
+        "device": {
+          "state": "unverified",
+          "reason": "real-device evidence is required",
+          "provenance": "audio-smoke-evidence"
+        }
+      }
+    },
+    "VST3": {
+      "status": "available",
+      "buildStatus": "available",
+      "runtimeStatus": "unverified",
+      "deviceVerification": "unverified",
+      "evidence": {
+        "build": {
+          "state": "available",
+          "reason": "VST3 helper pair and PE import facts",
+          "provenance": "staged-native-artifact"
+        },
+        "runtime": {
+          "state": "unverified",
+          "reason": "no VST3 runtime observation",
+          "provenance": "no-runtime-observation"
+        },
+        "device": {
+          "state": "unverified",
+          "reason": "third-party plugin/runtime validation is absent",
+          "provenance": "not-run"
+        }
+      }
+    },
+    "SoXR": {
+      "status": "unverified",
+      "buildStatus": "unverified",
+      "runtimeStatus": "unverified",
+      "deviceVerification": "unverified",
+      "evidence": {
+        "build": {
+          "state": "unverified",
+          "reason": "FFmpeg runtime engine has no standalone import fact",
+          "provenance": "manifest"
+        },
+        "runtime": {
+          "state": "unverified",
+          "reason": "no runtime observation",
+          "provenance": "audio-engine-runtime-observation"
+        },
+        "device": {
+          "state": "unverified",
+          "reason": "no real-device surface was observed",
+          "provenance": "not-run"
+        }
+      }
+    },
+    "ebur128": {
+      "status": "available",
+      "buildStatus": "available",
+      "runtimeStatus": "available",
+      "deviceVerification": "unverified",
+      "evidence": {
+        "build": {
+          "state": "available",
+          "reason": "runtime build observation",
+          "provenance": "audio-engine-runtime-observation"
+        },
+        "runtime": {
+          "state": "available",
+          "reason": "no ebur128 processing observation",
+          "provenance": "audio-engine-runtime-observation"
+        },
+        "device": {
+          "state": "unverified",
+          "reason": "no real-device evidence was supplied",
+          "provenance": "not-run"
+        }
+      }
+    },
+    "CUDA": {
+      "status": "not-built",
+      "buildStatus": "not-built",
+      "runtimeStatus": "not-built",
+      "deviceVerification": "unverified",
+      "evidence": {
+        "build": {
+          "state": "not-built",
+          "reason": "CUDA imports across staged native artifacts",
+          "provenance": "audio-capabilities.json"
+        },
+        "runtime": {
+          "state": "not-built",
+          "reason": "no GPU runtime observation",
+          "provenance": "no-runtime-observation"
+        },
+        "device": {
+          "state": "unverified",
+          "reason": "no GPU hardware evidence was supplied",
+          "provenance": "not-run"
+        }
+      }
+    },
+    "Native DSD provider": {
+      "status": "available",
+      "buildStatus": "available",
+      "runtimeStatus": "available",
+      "deviceVerification": "unverified",
+      "evidence": {
+        "build": {
+          "state": "available",
+          "reason": "runtime build observation",
+          "provenance": "audio-engine-runtime-observation"
+        },
+        "runtime": {
+          "state": "available",
+          "reason": "no Native DSD provider route observation",
+          "provenance": "audio-engine-runtime-observation"
+        },
+        "device": {
+          "state": "unverified",
+          "reason": "real DAC/provider evidence is required",
+          "provenance": "audio-smoke-evidence"
+        }
+      }
+    }
+  }
+}

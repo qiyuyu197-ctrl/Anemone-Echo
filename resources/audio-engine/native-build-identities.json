@@ -1,0 +1,42 @@
+[
+  {
+    "binary": "anemone-audio-engine.dll",
+    "artifactId": "46f599180d701f46d7df948bb7465cb44645f8620f749fb37c6632a7cb4e5f26",
+    "symbolArtifactId": "e8016fe05456cf1da684b0bfde0009a28f68351c0c6d6763441abebea15c8786"
+  },
+  {
+    "binary": "anemone_audio_node.node",
+    "artifactId": "c53e9a4a25ef924410746c11a702a71aea120cc0a19e4a408fac96fa76630257",
+    "symbolArtifactId": "606b5f06e0da8593556c468ea5d14863b822c39d1d6cffb62cdc7d411b48d587"
+  },
+  {
+    "binary": "anemone-asio-helper.exe",
+    "artifactId": "75986663fc76bd2b68bd3c9d4e7b025d38dc6fd5c992b29a1792aa7e9cb63d48",
+    "symbolArtifactId": "04e1748f602f6a142479897a6cdc5c2089249523d82763e6f1c0fbedfcd56be6"
+  },
+  {
+    "binary": "anemone-vst3-host.exe",
+    "artifactId": "02d33829a0981749ba17e4ca76d80fe53f8bda1df6e862657a1c2203014a75bf",
+    "symbolArtifactId": "a79103c9451aff162eaf28296288c649b1cfc081f0bf04f30abdfd4f00ed363e"
+  },
+  {
+    "binary": "anemone-vst3-scanner.exe",
+    "artifactId": "f9e807aa8a040ee04adfe74244cec720a2e8b92e951d94028fec28c9cbb0fb6f",
+    "symbolArtifactId": "fa5061bb1c8cb6053ec0aa635c768d72209770dfe9f42d95bd1e17310b23f816"
+  },
+  {
+    "binary": "anemone-asio-helper-x86.exe",
+    "artifactId": "e74a3161ae770225b5469f64e5f791001d11f23ca5a698c8f65ab8728c173561",
+    "symbolArtifactId": "9564149c26e5b495673d59c39c3948a255a9c25a6014cc8311d431e9931c1cf5"
+  },
+  {
+    "binary": "anemone-crash-helper.exe",
+    "artifactId": "58f142b9eb6f514724af3c1464d99c30d0296af6b09c04bb392ff09b1e688c37",
+    "symbolArtifactId": "6b419247e955c2a1eb87fb71dba31b64ac899040d78479f37bd1354c307bc62f"
+  },
+  {
+    "binary": "anemone-crash-helper-x86.exe",
+    "artifactId": "4d55a0c2747d8c24d4fb2ed6366fa3645b3ffbff9f6f5e948b6a6b08e4b39288",
+    "symbolArtifactId": "fccad148a8ac84cebcec818ebbcd34e76a08248db86ec9484050a180077913f3"
+  }
+]

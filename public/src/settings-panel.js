@@ -543,13 +543,13 @@ export function mountSettingsPanel(host, adapter = {}) {
     }
   }
 
-  /* ── 高保真音频（Twilight 引擎） ─────────────────────────────────────
-   * 原生模块只在主进程里，渲染层通过 window.anemone.twilight 转发。
+  /* ── 高保真音频（原生引擎） ─────────────────────────────────────────
+   * 原生模块只在主进程里，渲染层通过 window.anemone.audio 转发。
    * 这里负责把引擎报告的能力如实呈现：DoP / 原生 DSD 能不能用取决于
    * 解码器与 DAC，引擎自己会说，界面不替它吹。 */
   const audioState = { loaded: false, overview: null, busy: false };
 
-  const audioApi = () => window.anemone?.twilight || null;
+  const audioApi = () => window.anemone?.audio || null;
 
   const callEngine = async (method, ...args) => {
     const api = audioApi();
@@ -579,16 +579,29 @@ export function mountSettingsPanel(host, adapter = {}) {
     `).join('');
   }
 
-  function renderAudioDevices(overview) {
+  function renderAudioDevices(overview, { enabled = true } = {}) {
     const host = find('[data-audio-devices]');
     if (!host) return;
     const list = Array.isArray(overview?.devices) ? overview.devices : [];
     const current = Storage.read('hifiDevice', 'auto');
-    host.innerHTML = list.map((item) => `
+    // 引擎没开 / 引擎不可用时也要有内容：下拉框空着看着像坏了。
+    if (!enabled) {
+      host.disabled = true;
+      host.innerHTML = '<option value="auto">系统默认（高保真引擎未开启）</option>';
+      return;
+    }
+    if (overview && overview.available === false) {
+      host.disabled = true;
+      host.innerHTML = `<option value="auto">系统默认（引擎离线：${esc(overview.reason || '不可用')}）</option>`;
+      return;
+    }
+    host.disabled = false;
+    const items = list.length ? list : [{ id: 'auto', label: '系统默认' }];
+    host.innerHTML = items.map((item) => `
       <option value="${esc(item.id)}"${item.id === current ? ' selected' : ''}>
         ${esc(item.label || item.lastKnownLabel || item.id)}${item.supportsExclusive ? '' : '（仅共享）'}
       </option>
-    `).join('') || '<option value="auto">系统默认</option>';
+    `).join('');
   }
 
   function renderAudioCapability(overview) {
@@ -625,10 +638,12 @@ export function mountSettingsPanel(host, adapter = {}) {
     if (!api) {
       renderAudioCapability({ available: false, reason: '浏览器预览没有原生模块' });
       renderAudioReport(['浏览器预览环境不支持原生音频引擎；桌面版可用。']);
+      renderAudioDevices(null, { enabled: false });
       return;
     }
     if (!enabled || audioState.busy) {
       renderAudioCapability(audioState.overview);
+      renderAudioDevices(audioState.overview, { enabled: false });
       return;
     }
     audioState.busy = true;

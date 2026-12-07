@@ -1,14 +1,14 @@
 'use strict';
 /**
- * Twilight Audio Engine 接入层。
+ * 原生音频引擎接入层。
  *
- * 引擎本体是从 Twilight Echo（Apache-2.0）官方 Windows 构建里取出的预编译产物，
+ * 引擎本体是上游 Apache-2.0 项目的官方 Windows 预编译产物（许可与来源见 audio-engine/licenses/），
  * 放在 <resources>/audio-engine/ 下：
  *
- *   twilight-audio-engine.dll   C++20 核心（FFmpeg 解码、WASAPI 共享/独占、ASIO、DSD/DoP、DSP）
- *   twilight_audio_node.node    N-API 桥接，函数直接返回 JSON 字符串
- *   twilight-asio-helper.exe    独立的 x64 ASIO 宿主（x86 变体给 32 位驱动用）
- *   libtwilight-soxr.dll        SoX 重采样
+ *   anemone-audio-engine.dll   C++20 核心（FFmpeg 解码、WASAPI 共享/独占、ASIO、DSD/DoP、DSP）
+ *   anemone_audio_node.node    N-API 桥接，函数直接返回 JSON 字符串
+ *   anemone-asio-helper.exe    独立的 x64 ASIO 宿主（x86 变体给 32 位驱动用）
+ *   libanemone-soxr.dll        SoX 重采样
  *   msvcp140 / vcruntime140*    MSVC 运行库
  *
  * 这里只做三件事：加载、按白名单转发调用、把 JSON 解析好交给渲染层。
@@ -53,7 +53,7 @@ function resolveEngineDir(hint) {
   ].filter(Boolean);
   for (const dir of candidates) {
     try {
-      if (fs.existsSync(path.join(dir, 'twilight_audio_node.node'))) return dir;
+      if (fs.existsSync(path.join(dir, 'anemone_audio_node.node'))) return dir;
     } catch { /* 权限问题就当没有 */ }
   }
   return '';
@@ -73,12 +73,12 @@ function parseMaybeJson(value) {
  * @param {string} [options.asioHelperDir]
  * @param {Console} [options.log]
  */
-function createTwilightAudio({ engineDir, asioHelperDir, log = console } = {}) {
+function createAudioEngine({ engineDir, asioHelperDir, log = console } = {}) {
   const dir = resolveEngineDir(engineDir);
   const state = { available: false, reason: '', dir, addon: null, version: '' };
 
   if (!dir) {
-    state.reason = '没有找到 audio-engine 目录（twilight_audio_node.node 缺失）';
+    state.reason = '没有找到 audio-engine 目录（anemone_audio_node.node 缺失）';
     return { ...api(state, log), state };
   }
 
@@ -91,16 +91,16 @@ function createTwilightAudio({ engineDir, asioHelperDir, log = console } = {}) {
 
   try {
     // eslint-disable-next-line global-require, import/no-dynamic-require
-    state.addon = require(path.join(dir, 'twilight_audio_node.node'));
+    state.addon = require(path.join(dir, 'anemone_audio_node.node'));
     state.available = true;
     try {
       const caps = parseMaybeJson(state.addon.GetEngineCapabilities());
       state.version = String(caps?.version || '');
     } catch { /* 能力表拿不到不影响加载成功 */ }
-    log.log?.('[twilight] 引擎已加载', dir, state.version ? `v${state.version}` : '');
+    log.log?.('[audio-engine] 引擎已加载', dir, state.version ? `v${state.version}` : '');
   } catch (error) {
-    state.reason = `加载 twilight_audio_node.node 失败：${error.message}`;
-    log.warn?.('[twilight]', state.reason);
+    state.reason = `加载 anemone_audio_node.node 失败：${error.message}`;
+    log.warn?.('[audio-engine]', state.reason);
   }
 
   return { ...api(state, log), state };
@@ -124,7 +124,7 @@ function api(state, log) {
     } catch (error) {
       // 引擎用 JSON 描述失败原因，这里尽量把原文带出去
       const detail = String(error?.message || error);
-      log.warn?.('[twilight]', method, 'failed:', detail.slice(0, 200));
+      log.warn?.('[audio-engine]', method, 'failed:', detail.slice(0, 200));
       return { ok: false, error: detail };
     }
   };
@@ -160,4 +160,4 @@ function api(state, log) {
   };
 }
 
-module.exports = { createTwilightAudio };
+module.exports = { createAudioEngine };

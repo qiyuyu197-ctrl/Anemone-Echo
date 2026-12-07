@@ -72,10 +72,10 @@ contextBridge.exposeInMainWorld('anemone', {
   },
   // 高保真音频引擎：WASAPI 共享/独占、ASIO、DSD/DoP、DSP 与音频分析。
   // 原生模块只在主进程里，这里按白名单转发，渲染层拿到的已经是解析好的对象。
-  twilight: {
-    overview: () => invoke('twilight:overview'),
-    analysis: () => invoke('twilight:analysis'),
-    call: (method, ...args) => invoke('twilight:call', { method: String(method), args }),
+  audio: {
+    overview: () => invoke('audio:overview'),
+    analysis: () => invoke('audio:analysis'),
+    call: (method, ...args) => invoke('audio:call', { method: String(method), args }),
   },
   // OPRA 耳机补偿目录：主进程下载并缓存，渲染层只发搜索/取详情。
   opra: {

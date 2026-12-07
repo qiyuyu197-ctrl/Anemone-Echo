@@ -34,7 +34,7 @@ const { migratePreferences } = require('./migrate.cjs');
 const { createWallpaperController } = require('./wallpaper.cjs');
 const { createShortcutManager } = require('./shortcuts.cjs');
 const { createDockWindow } = require('./dock.cjs');
-const { createTwilightAudio } = require('./twilight-audio.cjs');
+const { createAudioEngine } = require('./audio-engine.cjs');
 const { createOpraCatalog } = require('./opra-catalog.cjs');
 
 const ROOT = path.resolve(__dirname, '..', '..');
@@ -1273,16 +1273,16 @@ let dockQuerySeq = 0;
 const dockQueries = new Map();
 
 /* 高保真音频引擎：首次访问时才加载（26MB DLL，别拖慢启动）。 */
-let twilightAudio = null;
+let audioEngine = null;
 
-function ensureTwilightAudio() {
-  if (!twilightAudio) {
-    twilightAudio = createTwilightAudio({
+function ensureAudioEngine() {
+  if (!audioEngine) {
+    audioEngine = createAudioEngine({
       engineDir: path.join(process.resourcesPath || ROOT, 'audio-engine'),
       log: console,
     });
   }
-  return twilightAudio;
+  return audioEngine;
 }
 
 /* OPRA 耳机补偿目录：按需下载并缓存到数据目录。 */
@@ -1311,17 +1311,17 @@ function registerIpc() {
 
   /* ── 高保真音频引擎（WASAPI 独占 / ASIO / DSD / DSP） ────────────────
    * 引擎是原生 N-API 模块，只能在主进程加载；渲染层通过这里按白名单转发。 */
-  ipcMain.handle('twilight:overview', () => {
-    const engine = ensureTwilightAudio();
+  ipcMain.handle('audio:overview', () => {
+    const engine = ensureAudioEngine();
     return engine.overview();
   });
-  ipcMain.handle('twilight:call', (_event, payload = {}) => {
-    const engine = ensureTwilightAudio();
+  ipcMain.handle('audio:call', (_event, payload = {}) => {
+    const engine = ensureAudioEngine();
     const method = String(payload?.method || '');
     const args = Array.isArray(payload?.args) ? payload.args : [];
     return engine.run(method, args);
   });
-  ipcMain.handle('twilight:analysis', () => ensureTwilightAudio().analysis());
+  ipcMain.handle('audio:analysis', () => ensureAudioEngine().analysis());
 
   /* ── OPRA 耳机补偿目录 ─────────────────────────────────────────── */
   ipcMain.handle('opra:search', async (_event, payload = {}) => {
@@ -1674,6 +1674,20 @@ async function boot() {
   }
 }
 
+// ---- temporary boot trace (remove before shipping) ----
+try {
+  const traceFile = () => path.join(app.getPath('userData'), 'boot-trace.log');
+  const trace = (line) => { try { fs.appendFileSync(traceFile(), `${new Date().toISOString()} ${line}\n`); } catch { /* ignore */ } };
+  trace('--- new run ---');
+  process.on('uncaughtException', (error) => { trace('uncaught: ' + (error && (error.stack || error.message || error))); });
+  process.on('unhandledRejection', (reason) => { trace('unhandled: ' + String(reason && (reason.stack || reason.message) || reason)); });
+  process.on('exit', (code) => trace('exit ' + code));
+  app.on('before-quit', () => trace('before-quit'));
+  app.on('window-all-closed', () => trace('window-all-closed'));
+  app.on('render-process-gone', (_e, _wc, details) => trace('render-gone ' + JSON.stringify(details)));
+  app.on('child-process-gone', (_e, details) => trace('child-gone ' + JSON.stringify(details)));
+  app.whenReady().then(() => trace('ready'));
+} catch { /* ignore */ }
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -1684,6 +1698,6 @@ if (!gotLock) {
   app.on('activate', () => {
     focusOrCreateMainWindow();
   });
-  app.whenReady().then(boot);
+  app.whenReady().then(() => { try { require('node:fs').appendFileSync(require('node:path').join(app.getPath('userData'), 'boot-trace.log'), 'boot() start\n'); } catch {} return boot(); }).catch((error) => { try { require('node:fs').appendFileSync(require('node:path').join(app.getPath('userData'), 'boot-trace.log'), 'boot failed: ' + (error && (error.stack || error.message || error)) + '\n'); } catch {} });
   app.on('window-all-closed', () => { if (booted) app.quit(); });
 }
