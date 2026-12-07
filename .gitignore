@@ -43,3 +43,5 @@ resources/audio-engine/*.exp
 # AutoMix 的模型权重（beat-this / yamnet，约 24MB）：只有引擎的 AutoMix 才用，
 # Anemone 不暴露这个功能，不该进 Git；打包时若存在仍会随包复制。
 resources/audio-engine/automix-native/*.tamg
+# 随包带的 Node 运行时（89MB）与引擎 DLL 一样属于构建产物。
+resources/audio-engine/runtime/*.exe

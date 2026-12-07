@@ -27,7 +27,7 @@ if (process.env.ELECTRON_RUN_AS_NODE && process.env.ANEMONE_GUI_RELAUNCH !== '1'
  *   - a transparent, always-on-top Live2D pet window
  *   - an internal protocol for the bundled assets and library API
  */
-const { app, BrowserWindow, Menu, ipcMain, screen, shell, protocol, dialog, Tray, nativeImage } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, screen, shell, protocol, dialog, Tray, nativeImage, utilityProcess } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { migratePreferences } = require('./migrate.cjs');
@@ -1279,6 +1279,11 @@ function ensureAudioEngine() {
   if (!audioEngine) {
     audioEngine = createAudioEngine({
       engineDir: path.join(process.resourcesPath || ROOT, 'audio-engine'),
+      // 引擎的 N-API 模块在主进程里 require 会一直挂住（上游原版同样如此），
+      // 所以默认丢进 utilityProcess 里跑：子进程卡死也不影响界面，调用侧按超时降级。
+      hostPath: path.join(__dirname, 'audio-engine-host.cjs'),
+      utilityProcess,
+      mode: process.env.ANEMONE_AUDIO_ENGINE_INLINE === '1' ? 'inline' : 'process',
       log: console,
     });
   }
@@ -1606,6 +1611,7 @@ async function boot() {
       log: console,
     });
     app.on('will-quit', () => {
+      try { audioEngine?.dispose?.(); } catch { /* 已经在退出 */ }
       try { wallpaper?.dispose(); } catch { /* 已经在退出 */ }
       try { shortcuts?.dispose(); } catch { /* 已经在退出 */ }
     });
