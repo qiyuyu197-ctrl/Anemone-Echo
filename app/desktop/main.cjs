@@ -305,8 +305,12 @@ function wallpaperStoreFile() {
 const wallpaperStore = {
   data: {},
   load() {
-    try { this.data = JSON.parse(fs.readFileSync(wallpaperStoreFile(), 'utf8')) || {}; }
-    catch { this.data = {}; }
+    try {
+      // 带 BOM 的 JSON 会让 JSON.parse 直接抛，于是 wallpaper_mode 回落成 false ——
+      // 表现就是「上次明明开着壁纸模式，这次启动却出了个普通窗口」。
+      const raw = fs.readFileSync(wallpaperStoreFile(), 'utf8').replace(/^\uFEFF/, '');
+      this.data = JSON.parse(raw) || {};
+    } catch { this.data = {}; }
     return this;
   },
   get(key, fallback) {
