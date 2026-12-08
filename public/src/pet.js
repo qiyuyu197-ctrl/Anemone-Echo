@@ -1,7 +1,7 @@
 import { $, clamp, esc, fetchJson, restoreDesktopPreferences, Storage } from './util.js';
 import { Live2DActor } from './live2d.js';
 import { AudioBus } from './audio.js';
-import { bindPetDialogue } from './pet-dialogue.js';
+import { bindPetDialogue, PROACTIVE_INTERVAL_DEFAULT } from './pet-dialogue.js';
 import { sfx } from './sfx.js';
 import { normalizeVoiceLang, mypageVoiceUrl, characterHasUsVoice } from './voice-lang.js';
 import {
@@ -76,6 +76,8 @@ const els = {
   alwaysOnTop: $('#petAlwaysOnTop'),
   sfxToggle: $('#petSfx'),
   proactive: $('#petProactive'),
+  proactiveInterval: $('#petProactiveInterval'),
+  proactiveIntervalValue: $('#petProactiveIntervalValue'),
   backdrop: $('#petBackdrop'),
   openMain: $('#petOpenMain'),
   toast: $('#petToast'),
@@ -210,14 +212,20 @@ function shiftForBubble(talking) {
   if (typeof actor.setFraming === 'function') actor.setFraming({ anchorX: BUBBLE_ANCHOR.idle });
 }
 
-function showBubble(text, name = state.character?.name || '') {
+function showBubble(text, name = state.character?.name || '', { typing = false } = {}) {
   if (state.suspended) return;
   clearTimeout(state.greetingTimer);
-  clearTimeout(state.bubbleTimer);
+  /**
+   * 打字机每推进一个字都会调进来（typing: true）。
+   * 这种调用只管换字，不能重置"7 秒后收起"的计时器 —— 否则字多的句子永远收不起来；
+   * 句子出完后 hideBubbleSoon() 会重新起一个短计时。
+   */
+  if (!typing) clearTimeout(state.bubbleTimer);
   els.bubbleName.textContent = name;
   els.bubbleText.textContent = text;
   els.bubble.hidden = false;
   shiftForBubble(true);
+  if (typing) return;
   state.bubbleTimer = setTimeout(() => {
     els.bubble.hidden = true;
     shiftForBubble(false);
@@ -420,6 +428,7 @@ function openSheet(which) {
     els.alwaysOnTop.checked = state.settings.alwaysOnTop;
     els.sfxToggle.checked = state.settings.sfx;
     if (els.proactive) els.proactive.checked = state.dialogue?.proactive?.().enabled !== false;
+    syncProactiveIntervalUi();
     if (els.backdrop) els.backdrop.checked = state.settings.showBackdrop !== false;
     syncFontUi();
     syncVoiceLangUi();
@@ -429,6 +438,14 @@ function openSheet(which) {
     renderPicker();
     els.pickerSearch.focus();
   }
+}
+
+/** 让滑块与数字跟上当前的间隔（可能在主窗口里被改过）。 */
+function syncProactiveIntervalUi() {
+  const minutes = state.dialogue?.proactive?.().intervalMinutes ?? PROACTIVE_INTERVAL_DEFAULT;
+  if (els.proactiveInterval) els.proactiveInterval.value = String(minutes);
+  if (els.proactiveIntervalValue) els.proactiveIntervalValue.textContent = `${minutes} 分钟`;
+  return minutes;
 }
 
 function closeSheets() {
@@ -617,6 +634,19 @@ function bindUi() {
     state.dialogue?.setProactive?.({ enabled: els.proactive.checked });
     saveSettings();
   });
+  // 间隔滑块：拖动时只更新数字，松手才落盘（主窗口那份计时器靠 storage 事件跟上）。
+  els.proactiveInterval?.addEventListener('input', () => {
+    if (els.proactiveIntervalValue) {
+      els.proactiveIntervalValue.textContent = `${els.proactiveInterval.value} 分钟`;
+    }
+  });
+  els.proactiveInterval?.addEventListener('change', () => {
+    const minutes = state.dialogue?.setProactive?.({ intervalMinutes: Number(els.proactiveInterval.value) })
+      ?.intervalMinutes ?? Number(els.proactiveInterval.value);
+    if (els.proactiveIntervalValue) els.proactiveIntervalValue.textContent = `${minutes} 分钟`;
+    els.proactiveInterval.value = String(minutes);
+    toast(`她会安静 ${minutes} 分钟后自己开口。`, 2600);
+  });
   els.backdrop?.addEventListener('change', () => {
     state.settings.showBackdrop = els.backdrop.checked;
     state.actor?.setBackdropVisible(state.settings.showBackdrop);
@@ -646,6 +676,12 @@ function bindUi() {
     if (event.key === 'anemone.voiceLang' && event.newValue) {
       state.voiceLang = normalizeVoiceLang(JSON.parse(event.newValue || '"jp"'));
       syncVoiceLangUi();
+      return;
+    }
+    if (event.key === 'anemone.petProactive') {
+      // 主窗口里改了开关或间隔：这里的滑块和计时器都要跟上。
+      if (els.proactive) els.proactive.checked = state.dialogue?.proactive?.().enabled !== false;
+      syncProactiveIntervalUi();
       return;
     }
     if (event.key !== 'anemone.petCharacter' || !event.newValue) return;
@@ -699,6 +735,7 @@ async function boot() {
   });
   bindUi();
   bindDrag();
+  syncProactiveIntervalUi();
   syncVisibility();
   try {
     const bootstrap = await fetchJson('/api/bootstrap');

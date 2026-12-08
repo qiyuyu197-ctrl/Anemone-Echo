@@ -17,6 +17,12 @@ import { LocalMedia } from './local-media.js';
 import { PlayQueue, normalizePlayMode } from './play-queue.js';
 import { isPresentationActive, registerPresentationProvider } from './presentation.js';
 import { mountSettingsPanel } from './settings-panel.js';
+import {
+  applyBackdrop, activeBackdrop, importImage, removeImage, readImports,
+  readClarity, writeClarity, writeActiveId, readActiveId, BACKDROP_LIMITS,
+  readSlideshow, writeSlideshow, readInterval, writeInterval,
+  nextBackdropId, showBackdrop,
+} from './custom-backdrop.js';
 import { bindPersonaStudio } from './persona-studio.js';
 import {
   applyFontScale, normalizeFontScale, readFontScale,
@@ -80,6 +86,66 @@ const PAGE_META = {
 const PLAYLIST_STORE = 'customPlaylists';
 const PLAYLIST_ACTIVE_STORE = 'playlistId';
 
+/* 歌单条目令牌：`char:<编号>` 是角色曲，`local:<trackId>` 是本机导入的音频。
+ * 一张歌单里两种可以混排，顺序完全按 items 数组来；`songs` 只保留角色曲编号
+ * （壁纸歌单窗口和旧数据都还读它）。
+ * 这几个常量必须在 state 初始化之前就绪——state 里的 readPlaylists() 会用到。 */
+const ENTRY_CHAR = 'char';
+const ENTRY_LOCAL = 'local';
+
+const charEntry = (number) => `${ENTRY_CHAR}:${Number(number)}`;
+const localEntry = (id) => `${ENTRY_LOCAL}:${String(id || '')}`;
+
+function entryKindOf(token) {
+  return String(token || '').startsWith(`${ENTRY_LOCAL}:`) ? ENTRY_LOCAL : ENTRY_CHAR;
+}
+
+function entryIdOf(token) {
+  const text = String(token || '');
+  const cut = text.indexOf(':');
+  return cut >= 0 ? text.slice(cut + 1) : '';
+}
+
+function sanitizeEntries(raw) {
+  const list = Array.isArray(raw) ? raw : [];
+  const seen = new Set();
+  const out = [];
+  for (const value of list) {
+    const token = String(value || '');
+    if (!token.includes(':')) continue;
+    if (entryKindOf(token) === ENTRY_CHAR) {
+      const number = Number(entryIdOf(token));
+      if (!Number.isInteger(number) || number <= 0) continue;
+      const key = charEntry(number);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(key);
+    } else {
+      const id = entryIdOf(token).trim();
+      if (!id) continue;
+      const key = localEntry(id);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(key);
+    }
+  }
+  return out;
+}
+
+/** 老数据只有 songs:[number]，读的时候折成条目；新数据以 items 为准。 */
+function entriesOf(stored) {
+  const items = sanitizeEntries(stored?.items);
+  if (items.length) return items;
+  return sanitizeEntries((Array.isArray(stored?.songs) ? stored.songs : []).map(charEntry));
+}
+
+function charNumbersOf(entries) {
+  return entries
+    .filter((token) => entryKindOf(token) === ENTRY_CHAR)
+    .map((token) => Number(entryIdOf(token)))
+    .filter((value) => Number.isInteger(value) && value > 0);
+}
+
 // The old switch meant "keep rotating while presented"; the new one means the
 // opposite. Migrate once so an explicit old preference keeps its behavior.
 function readPresentationStop() {
@@ -133,6 +199,10 @@ const state = {
   playlistId: Storage.read('playlistId', '') || '',
   playlistAdding: '',
   playlistPickSong: 0,
+  /** 选择器的目标条目令牌（char:x / local:y），本地曲目也走这里。 */
+  playlistPickToken: '',
+  /** 歌单混排播放：{ playlistId, tokens:[char:x|local:y], index }。 */
+  mix: null,
   songStyles: Storage.read('songStyles', {}),
   stylePreference: Storage.read('stylePreference', []),
   styleEditSong: 0,
@@ -145,6 +215,8 @@ const state = {
   songQueue: null,
   queuePlaylistId: '',
   upNext: [],
+  /** 连续"没有音源"的在线曲目计数，防止整张歌单都是死轨时无限跳过。 */
+  deadOnlineSkip: null,
   songFilter: 'ja',
   archiveFilter: 'all',
   archiveQuery: '',
@@ -224,6 +296,27 @@ function syncQueue(queue, slot, items, currentKey, mode) {
 let localTracks = [];
 let lyricLoopTimer = 0;
 let scheduleRefresh = null;
+
+/* ── 歌单条目解析 ──────────────────────────────────────────
+ * 令牌本身（char:x / local:y）在文件顶部就能处理；这几个要读 state 和
+ * localTracks，所以放在这里。 */
+
+function entrySongOf(token) {
+  if (entryKindOf(token) !== ENTRY_CHAR) return null;
+  return state.songByNumber.get(entryIdOf(token)) || null;
+}
+
+function entryTrackOf(token) {
+  if (entryKindOf(token) !== ENTRY_LOCAL) return null;
+  const id = entryIdOf(token);
+  return localTracks.find((track) => String(track.id) === id) || null;
+}
+
+/** 这一条现在还能不能播（角色曲还在曲库 / 本地文件还在 IndexedDB）。 */
+function entryResolvable(token) {
+  return entryKindOf(token) === ENTRY_LOCAL ? Boolean(entryTrackOf(token)) : Boolean(entrySongOf(token));
+}
+
 
 function toast(message, ms = 3200) {
   const stack = $('#toastStack');
@@ -380,7 +473,44 @@ function replayCurrentSong() {
   audio.playSong().catch(() => {});
 }
 
+/* 播完自动切歌的兜底：
+ * 1) 个别音源（自定义协议流 / 某些解码器）播到末尾不再抛 ended，播放器就停在原地；
+ * 2) 队列里只剩一首时 next() 会返回同一首，看起来也像「没切歌」。
+ * 这里用 1s 的心跳补上第一种，用 endGuard 去重，避免 ended 与心跳各切一次。 */
+let endGuardKey = '';
+let endGuardAt = 0;
+let endWatchTimer = 0;
+
+function currentPlaybackKey() {
+  if (localPlayback?.track) return `local:${localPlayback.track.id}`;
+  if (onlinePlayback?.track) return `online:${onlinePlayback.track.id}`;
+  return `char:${state.songId}`;
+}
+
+function claimPlaybackEnd() {
+  const key = currentPlaybackKey();
+  const now = Date.now();
+  if (endGuardKey === key && now - endGuardAt < 3000) return false;
+  endGuardKey = key;
+  endGuardAt = now;
+  return true;
+}
+
+function watchPlaybackEnd() {
+  if (endWatchTimer) return;
+  endWatchTimer = setInterval(() => {
+    if (!audio || !audio.song) return;
+    const duration = Number(audio.songDuration) || 0;
+    if (duration <= 0) return;
+    if (audio.song.paused || audio.song.seeking) return;
+    const remain = duration - (Number(audio.songTime) || 0);
+    if (remain > 0.6) return;
+    void handleSongEnded();
+  }, 1000);
+}
+
 async function handleSongEnded() {
+  if (!claimPlaybackEnd()) return;
   // 这一首结束了：先解除“跟着歌曲闭嘴”的状态，下一首真正开播时会再按上。
   syncStageMouth();
   if (state.songMode === 'single') {
@@ -437,17 +567,24 @@ function updateActiveLyric(time) {
       const list = $('#lyricsList');
       if (list) highlightLyric(list, -1);
     }
+    // 没有歌词时字幕也要一起清掉，否则切歌后会一直挂着上一首那一句。
+    clearCinemaCaption();
     return;
   }
   let index = -1;
   for (let i = 0; i < state.lines.length; i += 1) {
-    if (state.lines[i].time <= time + 0.12) index = i;
+    // 以前这里留了 0.12s 的提前量，字会比唱到的那一句早一截冒出来。
+    // 现在按真实时间对齐，只有极小的容差用来吃掉 timeupdate 的抖动。
+    if (state.lines[i].time <= time + 0.02) index = i;
     else break;
   }
   if (index === state.activeLyric) return;
   state.activeLyric = index;
   const list = $('#lyricsList');
   if (list) highlightLyric(list, index);
+  // 封面模式的歌词是另一份容器，跟着同一句滚。
+  const coverList = $('#coverModeLyrics');
+  if (coverList) highlightLyric(coverList, index);
   // 字幕模式：把这一句送到画面中下方。
   if (lyricDisplayMode() === 'cinema') {
     const line = index >= 0 ? state.lines[index] : null;
@@ -625,6 +762,31 @@ function cinemaCaptionNode() {
   return $('#cinemaCaption');
 }
 
+/**
+ * 立刻清空字幕层。
+ *
+ * 切歌、歌词还没拉到手、这首歌干脆没歌词 —— 这几种情况都必须把它清掉，
+ * 否则画面上会继续挂着上一首的那一句，看着像"歌词串台"。
+ *
+ * 关键是要先把 renderCinemaCaption 排队的换句定时器取消掉：那句旧词是
+ * 延迟 CINEMA_SWAP_MS 之后才 paint 的，光 replaceChildren() 清不掉 ——
+ * 定时器一响就把旧句子重新写回来了（"切歌后还显示上一首歌词"就是这么来的）。
+ */
+function clearCinemaCaption() {
+  const node = cinemaCaptionNode();
+  if (!node) return;
+  // 代数 +1：任何还在排队的换句定时器到点都会发现"换代了"，直接放弃。
+  node.__captionGen = (node.__captionGen || 0) + 1;
+  clearTimeout(node.__swapTimer);
+  clearTimeout(node.__enterTimer);
+  node.__swapTimer = 0;
+  node.__enterTimer = 0;
+  node.classList.remove('is-swapping', 'is-entering');
+  node.replaceChildren();
+  delete node.dataset.signature;
+  node.hidden = true;
+}
+
 /** 把当前歌词行写进字幕层（只在字幕模式下真正显示）。 */
 function renderCinemaCaption(text, translation = '', { immediate = false } = {}) {
   const node = cinemaCaptionNode();
@@ -674,7 +836,11 @@ function renderCinemaCaption(text, translation = '', { immediate = false } = {})
   // 旧句先淡出，再换字，新句从下方轻轻浮上来。
   clearTimeout(node.__swapTimer);
   node.classList.add('is-swapping');
+  // 记下这一轮是第几代：如果这中间切了歌（clearCinemaCaption 会 +1），
+  // 定时器到点就不要再把旧句子写回去了。
+  const generation = node.__captionGen || 0;
   node.__swapTimer = setTimeout(() => {
+    if ((node.__captionGen || 0) !== generation) return;
     paint();
     enter();
   }, CINEMA_SWAP_MS);
@@ -693,13 +859,397 @@ function applyLyricDisplay() {
   if (!cinema) {
     const node = cinemaCaptionNode();
     if (node) { node.hidden = true; node.textContent = ''; }
+  } else {
+    // 切到字幕模式时立刻补上当前这句，不用等下一次时间更新。
+    const index = state.activeLyric;
+    const line = index >= 0 ? state.lines[index] : null;
+    renderCinemaCaption(line?.text || '', cinemaTranslationFor(line, index), { immediate: true });
+  }
+  // 两种版式互斥，统一在这里重排一次。
+  applyStageLayout();
+}
+
+/* ---- 播放面板 / 立绘开关 ------------------------------------------------
+ *
+ * 两件独立的显示偏好，都用 body 上的类切换，不改 DOM 结构：
+ *
+ *   is-lyrics-cover      方形封面 + 右侧滚动歌词（lucky-koi 主页那种读法）
+ *   is-stage-no-live2d   关掉立绘（只剩封面与歌词）
+ *
+ * 曾经还有一个「字幕模式左栏圆圈封面」的版式（is-cinema-split）：字幕模式下
+ * 单独显示一张圆形唱片封面、右边留给立绘。那套和播放面板重复，已经撤掉 ——
+ * 现在无论滚动歌词还是字幕模式，点「播放面板」都是同一个方形封面 + 右侧歌词。
+ */
+
+const COVER_MODE_KEY = 'coverMode';
+const NO_LIVE2D_KEY = 'stageNoLive2d';
+
+function coverModeOn() {
+  return Storage.read(COVER_MODE_KEY, false) === true;
+}
+
+function noLive2d() {
+  return Storage.read(NO_LIVE2D_KEY, false) === true;
+}
+
+/**
+ * 当前真正在放的是什么。
+ *
+ * 本地曲目、网易云 / QQ 在线曲目、本地导入的音频文件是三条独立的播放线，
+ * `currentSong()` 只认本地曲库（state.songId）。播在线歌时它仍然返回上一首本地曲，
+ * 所以封面会一直停在那个角色的图上 —— 这就是"放网易云的歌还是抒情诗的封面"。
+ * 这里按"在线 → 本地文件 → 曲库"的优先级问一遍真正在放的那条线。
+ */
+function nowPlayingInfo() {
+  if (onlinePlayback?.track) {
+    const track = onlinePlayback.track;
+    const platform = onlinePlayback.platform === 'qq' ? 'QQ 音乐' : '网易云';
+    return {
+      source: 'online',
+      rank: 0,
+      src: String(track.cover || track.pic || ''),
+      // 搜索结果用 name，详情接口用 title：两个都要认，否则标题会退成"网易云歌曲"。
+      title: String(track.title || track.name || `${platform}歌曲`),
+      meta: [track.artist, onlinePlayback.sourceName || platform].filter(Boolean).join(' · '),
+      key: `online:${track.id}`,
+    };
+  }
+  if (localPlayback?.track) {
+    const track = localPlayback.track;
+    return {
+      source: 'local',
+      rank: 1,
+      src: String(track.cover || track.thumb || ''),
+      title: String(track.title || track.name || '本地音频'),
+      meta: ['本地文件', track.artist].filter(Boolean).join(' · '),
+      key: `local:${track.id}`,
+    };
+  }
+  const song = currentSong();
+  if (!song) return { source: 'none', rank: 2, src: '', title: '', meta: '', key: '' };
+  const character = state.characterById.get(song.characterId) || null;
+  const title = typeof song.title === 'string'
+    ? song.title
+    : (song.title?.[state.language] || song.title?.ja || song.title?.en || song.name || '');
+  const artist = typeof song.artist === 'string'
+    ? song.artist
+    : (song.artist?.[state.language] || song.artist?.ja || song.artist?.en || '');
+  return {
+    source: 'library',
+    rank: 2,
+    // 曲库里没有封面素材，用演唱角色的缩略图。
+    src: thumbOf(character),
+    title: title || '未命名曲目',
+    meta: [character?.name, artist].filter(Boolean).join(' · '),
+    key: `song:${song.number}:${state.language}`,
+  };
+}
+
+/** 一首歌的封面。传入 song 时按曲库解析，否则跟随当前真正在放的那条线。 */
+function coverForSong(song) {
+  if (!song) return nowPlayingInfo();
+  const character = state.characterById.get(song.characterId) || null;
+  const title = typeof song.title === 'string'
+    ? song.title
+    : (song.title?.[state.language] || song.title?.ja || song.title?.en || song.name || '');
+  const artist = typeof song.artist === 'string'
+    ? song.artist
+    : (song.artist?.[state.language] || song.artist?.ja || song.artist?.en || '');
+  return {
+    src: thumbOf(character),
+    title: title || '未命名曲目',
+    meta: [character?.name, artist].filter(Boolean).join(' · '),
+    key: `song:${song.number}:${state.language}`,
+  };
+}
+
+/** 把当前曲目画到某个封面节点上（两个面板共用）。 */
+function paintCover(artId, titleId, metaId, song = undefined) {
+  const info = song === undefined ? nowPlayingInfo() : coverForSong(song);
+  const art = $(`#${artId}`);
+  if (art) {
+    if (info.src) {
+      // 在线封面地址带签名参数，每次可能不同：按 key 判断而不是按完整 URL，
+      // 否则同一次播放里会反复重设 src、重新解码。
+      if (art.dataset.coverKey !== info.key || art.getAttribute('src') !== info.src) {
+        art.dataset.coverKey = info.key || '';
+        art.src = info.src;
+      }
+      art.hidden = false;
+    } else {
+      art.removeAttribute('src');
+      art.dataset.coverKey = '';
+      art.hidden = true;
+    }
+  }
+  const title = $(`#${titleId}`);
+  if (title) title.textContent = info.title || '还没有在放的曲子';
+  const meta = $(`#${metaId}`);
+  if (meta) meta.textContent = info.meta || '';
+  return info;
+}
+
+/** 把滚动歌词搬进封面面板：两处共用同一份 lines 与同一个 activeIndex。 */
+function renderCoverModeLyrics() {
+  const list = $('#coverModeLyrics');
+  if (!list) return;
+  renderLyrics(list, state.lines || [], state.activeLyric, (time) => {
+    audio.seek(time);
+    if (audio.song.paused) audio.playSong().catch(() => {});
+  });
+}
+
+/**
+ * 换歌时刷新播放面板的封面。
+ *
+ * 之前只在渲染歌词时画一次封面，播在线歌（网易云 / QQ）时 currentSong() 还停在
+ * 上一首本地曲，封面就一直是那个角色的图。现在统一走 nowPlayingInfo()：
+ * 在线曲目用平台给的专辑图，本地文件用文件名，曲库才回落到角色缩略图。
+ */
+function refreshStageCovers() {
+  paintCover('coverModeArt', 'coverModeTitle', 'coverModeMeta');
+}
+
+/** 统一重排：哪些类生效、面板显隐、封面内容、歌词怎么排。 */
+function applyStageLayout() {
+  const cinema = lyricDisplayMode() === 'cinema';
+  const cover = coverModeOn();
+  const bare = noLive2d();
+  /**
+   * 播放面板：两种歌词显示方式下都是同一套版式（方形封面 + 右侧滚动歌词）。
+   *
+   * 以前字幕模式走的是另一套「左圆圈封面 / 右立绘」的卡片，和这里重复；
+   * 那套已经撤掉，字幕模式点「播放面板」也落到这个面板上。
+   */
+  const coverPanel = cover;
+  /**
+   * 立绘什么时候收起来：
+   *   - 滚动歌词 + 面板：收起。这就是 lucky-koi 那种纯封面歌词页，后面不该有人。
+   *   - 字幕模式 + 面板：**保留**。字幕模式的构图本来就是"左边一张封面、
+   *     右边她在画面里"，配上底部那一行字幕；关掉立绘则由「立绘」按钮自己控制。
+   */
+  const hideForCover = coverPanel && !cinema;
+  const effectiveBare = bare || hideForCover;
+  document.body.classList.toggle('is-lyrics-cover', coverPanel);
+  document.body.classList.toggle('is-stage-no-live2d', effectiveBare);
+  document.body.classList.toggle('is-cover-only', hideForCover);
+  // 字幕模式 + 面板：面板让出右半边给她，歌词列收窄靠左一点（见 echo.css）。
+  document.body.classList.toggle('is-cover-with-cinema', coverPanel && cinema);
+
+  const panel = $('#coverMode');
+  if (panel) panel.hidden = !coverPanel;
+
+  // 面板开着就把右侧那列歌词收起来，避免两份歌词同时出现。
+  if (coverPanel) {
+    document.body.classList.add('is-lyrics-off');
+  } else if (Storage.read('lyricsHidden', false) !== true) {
+    document.body.classList.remove('is-lyrics-off');
+  }
+
+  if (coverPanel) {
+    paintCover('coverModeArt', 'coverModeTitle', 'coverModeMeta');
+    renderCoverModeLyrics();
+    const list = $('#coverModeLyrics');
+    if (list) highlightLyric(list, state.activeLyric);
+  }
+
+  // 按钮态
+  const button = $('#btnCoverMode');
+  if (button) {
+    button.classList.toggle('is-on', cover);
+    button.setAttribute('aria-pressed', String(cover));
+    button.title = cover ? '关闭播放面板（C）' : '播放面板（C）';
+  }
+  const liveButton = $('#btnStageLive2d');
+  if (liveButton) {
+    liveButton.classList.toggle('is-off', bare);
+    liveButton.setAttribute('aria-pressed', String(!bare));
+    liveButton.title = hideForCover
+      ? '封面面板里不显示立绘（关掉封面面板即可恢复）'
+      : (bare ? '显示角色立绘' : '隐藏角色立绘');
+  }
+  // 立绘关掉时把画布停掉，省掉一份常驻开销；打开再唤醒。
+  // 注意顺序：先切 CSS（is-stage-no-live2d），再动 actor —— 反过来会让
+  // 画布先被 setActive(false) 清空，读到的 opacity 还是旧值，观感上是"闪一下才消失"。
+  const host = $('#live2dHost');
+  if (host) host.style.opacity = effectiveBare ? '0' : '';
+  if (host) host.style.visibility = effectiveBare ? 'hidden' : '';
+  try {
+    if (effectiveBare) stageActor?.setActive?.(false);
+    else if (state.route === 'stage') stageActor?.setActive?.(true);
+  } catch { /* actor 还没建好 */ }
+  // 版式变了，站位也可能要变（字幕模式 + 面板会把她推右）。
+  applyStagePan();
+}
+
+function setCoverMode(on) {
+  Storage.write(COVER_MODE_KEY, Boolean(on));
+  applyStageLayout();
+  return Boolean(on);
+}
+
+function toggleCoverMode() {
+  const next = setCoverMode(!coverModeOn());
+  toast(next ? '已打开播放面板。' : '已收起播放面板。', 2000);
+  return next;
+}
+
+function setStageLive2d(on) {
+  Storage.write(NO_LIVE2D_KEY, !on);
+  applyStageLayout();
+  return Boolean(on);
+}
+
+function toggleStageLive2d() {
+  const next = !noLive2d();
+  setStageLive2d(!next);
+  toast(next ? '已隐藏角色立绘。' : '已显示角色立绘。', 2000);
+  return next;
+}
+
+/* ---- 自定义背景 ---------------------------------------------------------
+ *
+ * 导入自己的图片铺在舞台最底层；支持清晰度与三张上限，没有内置图库。
+ * 实际的存储与烘焙在 custom-backdrop.js，这里只负责界面与提示。
+ */
+
+function setBackdropClarity(value) {
+  const clarity = writeClarity(value);
+  void applyBackdrop();
+  return clarity;
+}
+
+/* ---- 背景幻灯片轮播 ------------------------------------------------------
+ *
+ * 把导入的多张图当成一个合集循环播放。几个约定：
+ *   · 至少 2 张才转（1 张时开关没意义，直接不动）
+ *   · 窗口最小化/切到后台时跳过这一拍，不然后台白烧解码
+ *   · 每切一张就写回 activeId，重启之后从上次停的那张继续
+ *   · 淡入淡出由 custom-backdrop 的两层负责，这里只管节奏
+ */
+let slideshowTimer = 0;
+
+function stopBackdropSlideshow() {
+  if (slideshowTimer) clearInterval(slideshowTimer);
+  slideshowTimer = 0;
+}
+
+async function stepBackdropSlideshow() {
+  if (document.hidden) return;                 // 后台不转
+  if (!readSlideshow()) { stopBackdropSlideshow(); return; }
+  const list = readImports();
+  if (list.length < 2) return;
+  const nextId = nextBackdropId();
+  if (!nextId || nextId === readActiveId()) return;
+  writeActiveId(nextId);
+  await showBackdrop(nextId, { instant: false });
+  refreshBackdropSettings();
+}
+
+function applyBackdropSlideshow() {
+  stopBackdropSlideshow();
+  if (!readSlideshow()) return;
+  const list = readImports();
+  if (list.length < 2) return;
+  const seconds = readInterval();
+  slideshowTimer = setInterval(() => { void stepBackdropSlideshow(); }, seconds * 1000);
+}
+
+function setBackdropSlideshow(on) {
+  const enabled = writeSlideshow(on);
+  applyBackdropSlideshow();
+  return enabled;
+}
+
+function setBackdropInterval(value) {
+  const seconds = writeInterval(value);
+  applyBackdropSlideshow();
+  return seconds;
+}
+
+function refreshBackdropSettings() {
+  const list = document.querySelector('[data-backdrop-list]');
+  const note = document.querySelector('[data-backdrop-note]');
+  if (!list) return;
+  const items = readImports();
+  const active = activeBackdrop();
+  if (!items.length) {
+    list.replaceChildren();
+    if (note) {
+      note.hidden = false;
+      note.textContent = '还没有导入背景。支持 JPG / PNG / WebP / HEIC，最多 3 张。';
+    }
     return;
   }
-  // 切到字幕模式时立刻补上当前这句，不用等下一次时间更新。
-  const index = state.activeLyric;
-  const line = index >= 0 ? state.lines[index] : null;
-  renderCinemaCaption(line?.text || '', cinemaTranslationFor(line, index), { immediate: true });
+  if (note) {
+    note.hidden = false;
+    note.textContent = `已导入 ${items.length} / ${BACKDROP_LIMITS.MAX_IMPORTED} 张；点缩略图切换，点「恢复默认」清掉当前选择。`;
+  }
+  const fragment = document.createDocumentFragment();
+  for (const item of items) {
+    const card = document.createElement('div');
+    card.className = `settings-backdrop__item${active?.id === item.id ? ' is-active' : ''}`;
+    const thumb = document.createElement('button');
+    thumb.type = 'button';
+    thumb.className = 'settings-backdrop__thumb';
+    thumb.title = item.title || '使用这张背景';
+    thumb.style.backgroundImage = `url("${String(item.src).replace(/"/g, '%22')}")`;
+    thumb.setAttribute('aria-label', item.title || '使用这张背景');
+    thumb.addEventListener('click', () => {
+      writeActiveId(item.id);
+      void applyBackdrop();
+      refreshBackdropSettings();
+      toast('已切换背景。', 1800);
+    });
+    const drop = document.createElement('button');
+    drop.type = 'button';
+    drop.className = 'settings-backdrop__remove';
+    drop.title = '移除这张背景';
+    drop.setAttribute('aria-label', '移除这张背景');
+    drop.textContent = '×';
+    drop.addEventListener('click', () => {
+      removeImage(item.id);
+      void applyBackdrop();
+      refreshBackdropSettings();
+      // 删掉的可能是轮播里正在显示的那张，重排一次免得定时器停在旧序列上。
+      applyBackdropSlideshow();
+    });
+    card.append(thumb, drop);
+    fragment.append(card);
+  }
+  list.replaceChildren(fragment);
 }
+
+async function pickBackdropFile() {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/*';
+  input.addEventListener('change', async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const item = await importImage(file);
+      await applyBackdrop();
+      refreshBackdropSettings();
+      // 新图进合集后，轮播要按新的顺序重排（只导了 1 张时它不会启动）。
+      applyBackdropSlideshow();
+      toast(`已导入背景「${item.title}」。`, 2400);
+    } catch (error) {
+      toast(`导入失败：${error.message}`, 4200);
+    }
+  });
+  input.click();
+}
+
+function clearBackdrop() {
+  writeActiveId('');
+  void applyBackdrop();
+  refreshBackdropSettings();
+  // 没有选中的图了，轮播继续转也没有意义，先停掉。
+  stopBackdropSlideshow();
+  toast('已恢复默认背景。', 2000);
+}
+
 
 function renderLyricsIntoPanel({ scrollTop = false } = {}) {
   const song = currentSong();
@@ -708,17 +1258,16 @@ function renderLyricsIntoPanel({ scrollTop = false } = {}) {
   state.lines = song ? lyricBook.lines(song.number, state.language) : [];
   state.activeLyric = -1;
   // 换歌先把字幕清掉：新歌还没对上时间点，不能留着上一首的那句。
-  const captionNode = document.querySelector('#cinemaCaption');
-  if (captionNode) {
-    captionNode.replaceChildren();
-    delete captionNode.dataset.signature;
-  }
+  clearCinemaCaption();
   // 有缓存就同步套上，切歌瞬间译文也在（没缓存则等 loadCinemaTranslation）。
   pendingCinemaTranslation = song ? readCinemaTransCache(song) : null;
   renderLyrics(list, state.lines, -1, (time) => {
     audio.seek(time);
     if (audio.song.paused) audio.playSong().catch(() => {});
   });
+  // 播放面板的歌词跟着换（同一个 lyricBook，只是另一份 DOM）。
+  renderCoverModeLyrics();
+  paintCover('coverModeArt', 'coverModeTitle', 'coverModeMeta', song);
   if (scrollTop) {
     const scroll = $('#lyricsScroll');
     if (scroll) {
@@ -797,27 +1346,164 @@ function updateTimeDisplay() {
 }
 
 function updateActiveSongCard() {
+  const localId = localPlayback?.track?.id || '';
   $$('.song-card').forEach((card) => {
-    const active = card.dataset.song === state.songId && !onlinePlayback && !localPlayback;
+    // 本地曲目行有自己的 id，别用歌曲编号去比对。
+    const active = card.dataset.localSong
+      ? Boolean(localId) && card.dataset.localSong === localId
+      : card.dataset.song === state.songId && !onlinePlayback && !localPlayback;
     card.classList.toggle('is-active', active);
     card.classList.toggle('is-playing', active && audio?.songPlaying);
   });
+  // 播放列表面板开着的时候，跟着换歌同步（没开时这一步直接返回）。
+  renderNowQueue();
 }
 
-function renderCharacterRail() {
+/* ---- 角色收藏 --------------------------------------------------------------
+ * 每个角色右上角一颗星：☆ = 没收藏，★ = 已收藏。抽屉头部的 ★ 按钮切换
+ * "只看收藏"，方便在 138 个角色里直奔自己喜欢的那几位。
+ * 只存角色 id，换语言 / 换数据目录都不会丢。 */
+const FAVORITES_STORE = 'favoriteCharacters';
+const FAVORITES_ONLY_STORE = 'castFavoritesOnly';
+
+function readFavoriteCharacters() {
+  const raw = Storage.read(FAVORITES_STORE, []);
+  const list = Array.isArray(raw) ? raw : [];
+  return new Set(list.filter((id) => typeof id === 'string' && id));
+}
+
+let favoriteCharacters = readFavoriteCharacters();
+let castFavoritesOnly = Storage.read(FAVORITES_ONLY_STORE, false) === true;
+
+function castFavoriteCount() {
+  return favoriteCharacters.size;
+}
+
+/** 资料库换过（换配音语言 / 补角色 / 删角色）后，把已经不存在的 id 清掉，免得计数和列表对不上。 */
+function pruneFavoriteCharacters() {
+  if (!state.localCharacters?.length) return;
+  const known = new Set(state.localCharacters.map((character) => character.id));
+  let changed = false;
+  for (const id of [...favoriteCharacters]) {
+    if (known.has(id)) continue;
+    favoriteCharacters.delete(id);
+    changed = true;
+  }
+  if (changed) Storage.write(FAVORITES_STORE, [...favoriteCharacters]);
+  syncCastFavoritesUi();
+}
+
+function syncCastFavoritesUi() {
+  const button = $('#btnCastFavOnly');
+  if (button) {
+    button.classList.toggle('is-active', castFavoritesOnly);
+    button.setAttribute('aria-pressed', String(castFavoritesOnly));
+    button.title = castFavoritesOnly ? '显示全部角色' : '只看收藏的角色';
+  }
+  const count = $('#castFavCount');
+  if (count) {
+    const total = castFavoriteCount();
+    // "只看收藏"时计数行已经在报数了，徽标不用再重复一遍。
+    count.textContent = total ? String(total) : '';
+    count.hidden = total === 0 || castFavoritesOnly;
+  }
+}
+
+/** 收藏 / 取消收藏；给了按钮就只改这一颗星，不重建整个列表（免得列表跳位）。 */
+function toggleFavoriteCharacter(id, button = null) {
+  if (!id) return;
+  const next = !favoriteCharacters.has(id);
+  if (next) favoriteCharacters.add(id);
+  else favoriteCharacters.delete(id);
+  Storage.write(FAVORITES_STORE, [...favoriteCharacters]);
+  if (button) {
+    button.classList.toggle('is-on', next);
+    button.setAttribute('aria-pressed', String(next));
+    button.textContent = next ? '★' : '☆';
+    button.title = next ? '取消收藏' : '收藏';
+    button.setAttribute('aria-label', `${next ? '取消收藏' : '收藏'}${button.dataset.favName || ''}`);
+  }
+  syncCastFavoritesUi();
+  // 在"只看收藏"里取消收藏，那一行要真的消失。
+  if (castFavoritesOnly) renderCharacterRail({ revealActive: false });
+  else updateCastRailCounter();
+}
+
+function setCastFavoritesOnly(on) {
+  castFavoritesOnly = Boolean(on);
+  Storage.write(FAVORITES_ONLY_STORE, castFavoritesOnly);
+  syncCastFavoritesUi();
+  renderCharacterRail({ revealActive: false, resetScroll: true });
+}
+
+/** 抽屉头部的计数：普通视图报「第几位 / 总数」，收藏视图报收藏数。 */
+function updateCastRailCounter(matchCount = null) {
+  const counter = $('#railIndex');
+  if (!counter) return;
+  if (castFavoritesOnly) {
+    const total = castFavoriteCount();
+    counter.textContent = matchCount != null && matchCount !== total
+      ? `${matchCount} / ${total} 位收藏`
+      : `${total} 位收藏`;
+    return;
+  }
+  const index = state.localCharacters.findIndex((item) => item.id === state.characterId);
+  counter.textContent = `${index >= 0 ? index + 1 : '—'} / ${state.localCharacters.length}`;
+}
+
+/** 换人后只挪一下选中态，不重建列表（重建会让滚动位置和筛选状态抖动）。 */
+function syncCharacterRailSelection() {
+  const host = $('#characterRail');
+  if (host) {
+    $$('.rail-thumb[data-character]', host).forEach((node) => {
+      const active = node.dataset.character === state.characterId;
+      node.classList.toggle('is-active', active);
+      node.setAttribute('aria-current', String(active));
+    });
+    const activeNode = host.querySelector('.rail-thumb.is-active');
+    const query = ($('#castSearch')?.value || '').trim();
+    if (activeNode && !query && !$('#castDrawer')?.hidden) {
+      requestAnimationFrame(() => activeNode.scrollIntoView({ block: 'nearest', inline: 'center' }));
+    }
+  }
+  updateCastRailCounter();
+}
+
+function renderCharacterRail({ revealActive = true, resetScroll = false } = {}) {
   const host = $('#characterRail');
   if (!host) return;
   const query = ($('#castSearch')?.value || '').trim().toLocaleLowerCase();
-  const matches = state.localCharacters.filter((character) => !query || [character.name, character.number, character.id]
+  const base = castFavoritesOnly
+    ? state.localCharacters.filter((character) => favoriteCharacters.has(character.id))
+    : state.localCharacters;
+  const matches = base.filter((character) => !query || [character.name, character.number, character.id]
     .some((value) => String(value || '').toLocaleLowerCase().includes(query)));
-  host.innerHTML = matches.map((character) => `
-    <button type="button" class="rail-thumb${character.id === state.characterId ? ' is-active' : ''}" data-character="${esc(character.id)}" title="${esc(character.name)}" aria-current="${character.id === state.characterId}">
-      <img src="${esc(thumbOf(character))}" alt="${esc(character.name)}" loading="lazy" draggable="false">
-      <span>${esc(character.name)}</span>
-    </button>
-  `).join('') || '<p class="cast-empty">没有找到符合条件的角色。</p>';
+  if (resetScroll) host.scrollTop = 0;
+  if (!matches.length) {
+    const empty = castFavoritesOnly
+      ? (query ? '收藏里没有符合条件的角色。' : '还没有收藏的角色。把光标移到角色上，点右上角的 ☆ 收藏。')
+      : '没有找到符合条件的角色。';
+    host.innerHTML = `<p class="cast-empty">${empty}</p>`;
+  } else {
+    host.innerHTML = matches.map((character) => {
+      const active = character.id === state.characterId;
+      const favored = favoriteCharacters.has(character.id);
+      return `
+    <div class="rail-item">
+      <button type="button" class="rail-thumb${active ? ' is-active' : ''}" data-character="${esc(character.id)}" title="${esc(character.name)}" aria-current="${active}">
+        <img src="${esc(thumbOf(character))}" alt="${esc(character.name)}" loading="lazy" draggable="false">
+        <span>${esc(character.name)}</span>
+      </button>
+      <button type="button" class="rail-fav${favored ? ' is-on' : ''}" data-fav-character="${esc(character.id)}" data-fav-name="${esc(character.name)}" aria-pressed="${favored}" aria-label="${favored ? '取消收藏' : '收藏'}${esc(character.name)}" title="${favored ? '取消收藏' : '收藏'}">${favored ? '★' : '☆'}</button>
+    </div>`;
+    }).join('');
+  }
+  updateCastRailCounter(matches.length);
+  syncCastFavoritesUi();
   const first = host.querySelector('.rail-thumb.is-active');
-  if (!query && !$('#castDrawer').hidden) requestAnimationFrame(() => first?.scrollIntoView({ block: 'nearest', inline: 'center' }));
+  if (revealActive && !query && !$('#castDrawer')?.hidden) {
+    requestAnimationFrame(() => first?.scrollIntoView({ block: 'nearest', inline: 'center' }));
+  }
 }
 
 function renderLedger(character) {
@@ -879,12 +1565,10 @@ function renderTheatreMeta(character) {
     captionAvatar.src = thumbOf(character);
     captionAvatar.alt = character.name || '';
   }
-  const railCounter = $('#railIndex');
-  if (railCounter) {
-    const index = state.localCharacters.findIndex((item) => item.id === character.id);
-    railCounter.textContent = `${index >= 0 ? index + 1 : '—'} / ${state.localCharacters.length}`;
-  }
+  // 角色名与计数：计数和列表选中态由 syncCharacterRailSelection 统一维护
+  // （因为要跟着"只看收藏"切换，这里再自己算一遍就对不上了）。
   $('#captionName').textContent = character.name || '';
+  syncCharacterRailSelection();
 }
 
 function setStageLoading(on, message = '正在展开她的记忆…') {
@@ -1078,7 +1762,19 @@ function saveStagePan(pan, characterId) {
 function applyStagePan() {
   if (!stageActor?.setFocus) return;
   const pan = stagePanValue();
-  stageActor.setFocus({ ...(stageActor.focus || {}), x: pan.x, y: pan.y });
+  /**
+   * 字幕模式 + 播放面板：左封面占左栏、正中间留给那行字幕，所以要把她往右推。
+   *
+   * 两个杠杆一起用：focus.x 被 normalizeFocus 限幅在 ±0.25（推到底也只有那么多），
+   * 再叠加 setFraming 的构图锚点（0.5 是默认，可到 0.7）。只在这个组合生效，
+   * 不改用户存的站位；退出时锚点恢复默认值。
+   */
+  const withCinema = document.body.classList.contains('is-cover-with-cinema');
+  const layoutShift = withCinema ? 0.25 : 0;
+  try {
+    stageActor.setFraming?.({ anchorX: withCinema ? 0.7 : 0.5 });
+  } catch { /* 老版本没有这个方法 */ }
+  stageActor.setFocus({ ...(stageActor.focus || {}), x: pan.x + layoutShift, y: pan.y });
 }
 
 let stagePanMoved = false;
@@ -1199,11 +1895,10 @@ function bindStagePan() {
   }, true);
   frame.addEventListener('dblclick', (event) => {
     if (blocked(event.target)) return;
-    // 壁纸模式锁定站位，双击不回中也不弹提示。
+    // 壁纸模式锁定站位，双击不回中。
     if (document.body.classList.contains('is-wallpaper')) return;
     saveStagePan({ x: 0, y: 0 });
     stageActor?.setFocus({ ...(stageActor.focus || {}), x: 0, y: 0 });
-    toast('画面已回到中央。', 1600);
   });
 }
 
@@ -1366,6 +2061,16 @@ function stageTapCandidate(event) {
   if (target?.closest?.('button, input, textarea, select, a, [role=button], [role=menu], .sheet, .stage-actions, .stage-wheel, .cast-drawer, .ledger-drawer, .playerbar, .topbar, .game-footer, .stage-lyrics, .stage__caption, .stage__tools, .stage-chat, #petChat')) return false;
   if (state.route !== 'stage') return false;
   if (!stageActor?.ready) return false;
+  /**
+   * 立绘隐藏时不能再响应点击。
+   *
+   * 隐藏用的是 opacity + visibility，画布还在、hitTest 用的还是同一个包围盒，
+   * 所以点她原来站的位置照样会触发语音 —— 看不见的人不该被点到。
+   * 封面面板打开、或者用户手动关掉立绘，都会带上 is-stage-no-live2d。
+   */
+  if (document.body.classList.contains('is-stage-no-live2d')) return false;
+  const host = $('#live2dHost');
+  if (host && getComputedStyle(host).visibility === 'hidden') return false;
   return true;
 }
 
@@ -1419,6 +2124,9 @@ function tapGuard(event) {
 
 function playTapVoice(actor = stageActor) {
   const character = actor?.character;
+  // 立绘被隐藏时不许出声。model.visible 这个标志在「用 CSS 隐藏 + setActive(false)」
+  // 之后仍然是 true，光靠它拦不住，所以这里再认一次版式状态。
+  if (document.body.classList.contains('is-stage-no-live2d')) return;
   if (!actor?.ready || !actor.model?.visible || actor !== stageActor || character?.id !== state.characterId) return;
   // 聊天面板开着的时候，点她不要冒出原声台词——那会盖掉 AI 的回复。
   if (stageChat?.isOpen?.()) return;
@@ -1456,16 +2164,19 @@ function playTapVoice(actor = stageActor) {
   }
 }
 
-function showStageCaption(character, text) {
+function showStageCaption(character, text, { typing = false } = {}) {
   const box = $('#theatreCaption');
   if (!box) return;
-  $('#captionName').textContent = character?.name || '';
-  $('#captionText').textContent = text;
-  const avatar = $('#captionAvatar');
-  if (avatar && character) {
-    avatar.src = thumbOf(character);
-    avatar.alt = character.name || '';
+  // 打字机逐字推进时不要反复重设头像，只换字。
+  if (!typing) {
+    $('#captionName').textContent = character?.name || '';
+    const avatar = $('#captionAvatar');
+    if (avatar && character) {
+      avatar.src = thumbOf(character);
+      avatar.alt = character.name || '';
+    }
   }
+  $('#captionText').textContent = text;
   box.classList.add('is-on');
 }
 
@@ -1510,12 +2221,18 @@ function stopStageChatVoice() {
   syncStageMouth();
 }
 
-function showStageChatBubble(text) {
+function showStageChatBubble(text, name, { typing = false } = {}) {
   const character = currentCharacter();
   if (!character) return;
-  clearTimeout(stageCaptionTimer);
-  showStageCaption(character, text);
-  stageCaptionTimer = setTimeout(clearStageSpeech, 7000);
+  /**
+   * 打字机每推进一个字都会调进来（typing: true）：这时只换字，
+   * 不能重置"7 秒后收起"的计时器，否则长句永远收不起来。
+   */
+  if (!typing) {
+    clearTimeout(stageCaptionTimer);
+    stageCaptionTimer = setTimeout(clearStageSpeech, 7000);
+  }
+  showStageCaption(character, text, { typing });
 }
 
 function bindStageChat() {
@@ -1601,7 +2318,80 @@ function setLanguage(language, { autoplay = false } = {}) {
   renderSongsPage();
 }
 
+/* 歌单混排播放：歌单里角色曲和本地曲目可以混在一起，
+ * 上下首要在两种引擎之间接力。state.mix 记住"正在按条目播放哪个歌单"，
+ * 一旦用户从别处起播就清空（mixInternalPlay 用来避免自己触发的清空）。 */
+let mixInternalPlay = false;
+
+function clearMixPlayback() {
+  if (mixInternalPlay) return;
+  state.mix = null;
+}
+
+function mixActive() {
+  return Boolean(state.mix && state.mix.tokens.length);
+}
+
+function startMixPlayback(playlist, startIndex = 0, { autoplay = true } = {}) {
+  const tokens = playlistPlayableTokens(playlist);
+  if (!tokens.length) {
+    toast('这张歌单里还没有能播放的曲目。', 2200);
+    return false;
+  }
+  const index = Math.max(0, Math.min(Number(startIndex) || 0, tokens.length - 1));
+  state.mix = { playlistId: playlist?.id || '', tokens, index };
+  return playMixAt(index, { autoplay });
+}
+
+async function playMixAt(index, { autoplay = true } = {}) {
+  if (!mixActive()) return false;
+  const mix = state.mix;
+  const token = mix.tokens[index];
+  if (!token) return false;
+  mix.index = index;
+  mixInternalPlay = true;
+  try {
+    if (entryKindOf(token) === ENTRY_LOCAL) {
+      const track = entryTrackOf(token);
+      if (!track) return false;
+      return await playLocalTrack(track, [track]);
+    }
+    const song = entrySongOf(token);
+    if (!song) return false;
+    playSongEntry(song, { autoplay, queue: null, playlistId: mix.playlistId });
+    return true;
+  } finally {
+    mixInternalPlay = false;
+  }
+}
+
+/** 上下首：单曲循环原地重播，随机挑一条别的，其余按歌单顺序。 */
+function stepMixPlayback(direction = 1, { autoplay = true } = {}) {
+  if (!mixActive()) return false;
+  const mix = state.mix;
+  const total = mix.tokens.length;
+  let nextIndex = mix.index;
+  if (state.songMode === 'single' && direction > 0) {
+    nextIndex = mix.index;
+  } else if (state.songMode === 'shuffle' && total > 1) {
+    let candidate = mix.index;
+    for (let attempt = 0; attempt < 12 && candidate === mix.index; attempt += 1) {
+      candidate = Math.floor(Math.random() * total);
+    }
+    nextIndex = candidate;
+  } else {
+    nextIndex = (mix.index + direction + total) % total;
+  }
+  void playMixAt(nextIndex, { autoplay });
+  return true;
+}
+
+
 function nextSong(direction = 1, { autoplay = true } = {}) {
+  // 歌单混排播放优先：本地曲目和角色曲在同一个条目队列里接力。
+  if (mixActive() && !state.upNext.length) {
+    if (stepMixPlayback(direction, { autoplay })) return;
+  }
   // "Play next" outranks the normal queue (including shuffle) for one track.
   if (direction > 0 && state.upNext.length) {
     const number = state.upNext.shift();
@@ -1623,11 +2413,14 @@ function nextSong(direction = 1, { autoplay = true } = {}) {
   }
   if (localPlayback) {
     const queue = localPlayback.queue || [];
-    if (!queue.length) return;
-    syncQueue(localQueue, 'local', queue, localPlayback.track?.id, state.songMode);
-    const next = localQueue.next(direction);
-    if (next) void playLocalTrack(next, queue);
-    return;
+    // 只有一个本地曲目时 next() 会返回它自己：继续往角色曲库走，别原地循环。
+    if (queue.length > 1) {
+      syncQueue(localQueue, 'local', queue, localPlayback.track?.id, state.songMode);
+      const next = localQueue.next(direction);
+      if (next) void playLocalTrack(next, queue);
+      return;
+    }
+    if (!state.songs.length) return;
   }
   if (onlinePlayback) {
     const queue = onlinePlayback.queue || [];
@@ -1647,6 +2440,8 @@ function nextSong(direction = 1, { autoplay = true } = {}) {
 
 function playSongEntry(song, { autoplay = true, queue, playlistId = '' } = {}) {
   if (!song) return;
+  // 从别处点播（不是混排自己接力）就退出歌单混排。
+  if (!mixInternalPlay) clearMixPlayback();
   // queue 显式传入 null 才是"切回整个曲库"；缺省时保留当前队列（next/prev 用）。
   if (queue !== undefined) setSongQueue(queue, playlistId);
   const previousPlaying = audio?.songPlaying;
@@ -1717,6 +2512,7 @@ function updateOnlinePlayerUi(track, sourceName) {
   updateOnlineLyricButton();
   document.title = `${track.title || `${platformLabel}歌曲`} · Anemone Echo`;
   updateTimeDisplay();
+  refreshStageCovers();
 }
 
 function mergeOnlineLyric(lrc, tlyric) {
@@ -1762,6 +2558,10 @@ function paintOnlineLyrics(lines) {
   if (!list) return;
   if (!lines.length) {
     list.innerHTML = '<div class="lyric-empty">这首歌暂时没有可显示的歌词，点播放器右侧的笔形按钮可以自己写。</div>';
+    // 没歌词就别留着上一首那一句。
+    clearCinemaCaption();
+    const coverList = $('#coverModeLyrics');
+    if (coverList) coverList.replaceChildren();
     return;
   }
   renderLyrics(list, lines, -1, (time) => {
@@ -1779,6 +2579,10 @@ async function loadOnlineLyrics(track) {
   state.onlineLines = [];
   state.onlineLyricsLoaded = false;
   state.activeLyric = -1;
+  // 这里就是"切歌后还挂着上一首歌词"的源头：lines 清了，字幕层却没清。
+  clearCinemaCaption();
+  const coverList = $('#coverModeLyrics');
+  if (coverList) coverList.replaceChildren();
   const platformLabel = onlinePlatformOf(track) === 'qq' ? 'QQ 音乐' : '网易云';
   if (list) list.innerHTML = `<div class="lyric-empty">正在读取${platformLabel}歌词…</div>`;
   if (!track?.id) return;
@@ -1801,6 +2605,38 @@ async function loadOnlineLyrics(track) {
   }
 }
 
+/* ---- 在线曲目没有可播地址时的处理 --------------------------------------
+ * 网易云偶尔会对某一首彻底不给地址（风控 / 下架）。服务端已经先试过
+ * 同账号的 weapi 传输，仍然拿不到才是真的没有。这里只负责说清楚并继续往后走，
+ * **绝不换平台、绝不拿同名不同版本凑数**。 */
+const CROSS_SOURCE_SKIP_LIMIT = 5;
+
+/** 一首在线曲目彻底没有音源：说明原因，并在队列里继续往下走。 */
+function handleDeadOnlineTrack(track, list, index, sourceName) {
+  const platformLabel = onlinePlatformOf(track) === 'qq' ? 'QQ 音乐' : '网易云';
+  const hasNext = Array.isArray(list) && list.length > 1;
+  toast(
+    `《${track?.title || '这一首'}》暂时拿不到${platformLabel}的播放地址（可能被风控，稍后会自己恢复）`
+    + (hasNext ? '，先跳过这一首。' : '；可以稍后重试，或把文件放进「本地曲目」。'),
+    hasNext ? 4200 : 6000,
+  );
+  if (!hasNext) return;
+  const now = Date.now();
+  if (!state.deadOnlineSkip || now - state.deadOnlineSkip.at > 15000) {
+    state.deadOnlineSkip = { count: 0, at: now };
+  }
+  state.deadOnlineSkip.count += 1;
+  if (state.deadOnlineSkip.count > CROSS_SOURCE_SKIP_LIMIT) {
+    toast('连续多首都没有可用音源，先停在这里。', 4200);
+    return;
+  }
+  const next = list[(index + 1) % list.length];
+  if (!next || String(next.id) === String(track?.id)) return;
+  setTimeout(() => {
+    void playOnlineTrack(next, list, sourceName);
+  }, 260);
+}
+
 async function playOnlineTrack(track, queue = [], sourceName = '网易云歌单') {
   if (!track?.id) return false;
   const token = ++onlineToken;
@@ -1820,7 +2656,7 @@ async function playOnlineTrack(track, queue = [], sourceName = '网易云歌单'
     }
   } catch (error) {
     if (token !== onlineToken) return false;
-    toast(`${label}音源不可用：${error.message}`, 4800);
+    handleDeadOnlineTrack(track, list, index, sourceName);
     return false;
   }
   if (token !== onlineToken) return false;
@@ -1828,7 +2664,7 @@ async function playOnlineTrack(track, queue = [], sourceName = '网易云歌单'
     // 详情接口没给曲子本身，但音频代理仍可能给出音源；这里只在两者都空时报错。
     const probe = await fetch(Qq.audioUrl(track.id), { method: 'HEAD' }).catch(() => null);
     if (probe && !probe.ok) {
-      toast(`QQ 音乐音源不可用：${(await probe.json().catch(() => ({}))).error || `HTTP ${probe.status}`}`, 4800);
+      handleDeadOnlineTrack(track, list, index, sourceName, null);
       return false;
     }
   }
@@ -1901,6 +2737,8 @@ function renderLocalLyrics({ scrollTop = false } = {}) {
 
 async function playLocalTrack(track, queue = []) {
   if (!track?.id) return false;
+  // 从别处点播就退出歌单混排（混排接力时不打断）。
+  if (!mixInternalPlay) clearMixPlayback();
   let url = '';
   try {
     url = await LocalMedia.getUrl(track.id);
@@ -2007,9 +2845,9 @@ function bindPlatformSwitch() {
   });
 }
 
-/* ---- custom playlists (bundled character songs) -------------------------- */
+/* ---- custom playlists (character songs + imported local audio) ----------- */
 
-/** localStorage 里只存 { id, name, songs:[number], createdAt, updatedAt }。 */
+/** localStorage 里存 { id, name, items:[token], songs:[number], createdAt, updatedAt }。 */
 function readPlaylists() {
   const raw = Storage.read(PLAYLIST_STORE, []);
   if (!Array.isArray(raw)) return [];
@@ -2019,13 +2857,12 @@ function readPlaylists() {
       const id = String(item.id || '').trim();
       const name = String(item.name || '').trim().slice(0, 40);
       if (!id || !name) return null;
-      const songs = [...new Set((Array.isArray(item.songs) ? item.songs : [])
-        .map((value) => Number(value))
-        .filter((value) => Number.isInteger(value) && value > 0))];
+      const items = entriesOf(item);
       return {
         id,
         name,
-        songs,
+        items,
+        songs: charNumbersOf(items),
         createdAt: Number(item.createdAt) || Date.now(),
         updatedAt: Number(item.updatedAt) || Date.now(),
       };
@@ -2037,47 +2874,109 @@ function savePlaylists() {
   Storage.write(PLAYLIST_STORE, state.playlists);
 }
 
+/** 老数据只有 songs:[number]：把它们真正升级成 items 并写回，别只改内存。
+ *  返回是否写盘。 */
+function migratePlaylists() {
+  const raw = Storage.read(PLAYLIST_STORE, []);
+  if (!Array.isArray(raw) || !raw.length) return false;
+  const stale = raw.some((item) => item && typeof item === 'object' && !Array.isArray(item.items));
+  if (!stale) return false;
+  state.playlists = readPlaylists();
+  savePlaylists();
+  return true;
+}
+
 function playlistById(id) {
   return state.playlists.find((playlist) => playlist.id === id) || null;
 }
 
+/** 歌单里的角色曲（只挑还在曲库里的，顺序按歌单）。 */
 function playlistSongs(playlist) {
   if (!playlist) return [];
-  return playlist.songs
+  return charNumbersOf(playlist.items || [])
     .map((number) => state.songByNumber.get(String(number)))
     .filter(Boolean);
 }
 
+/** 歌单逐条解析成可渲染的行：角色曲给 song，本地曲目给 track。 */
+function playlistEntries(playlist) {
+  if (!playlist) return [];
+  return (playlist.items || []).map((token) => {
+    if (entryKindOf(token) === ENTRY_LOCAL) {
+      return { token, kind: ENTRY_LOCAL, track: entryTrackOf(token), song: null };
+    }
+    return { token, kind: ENTRY_CHAR, song: entrySongOf(token), track: null };
+  });
+}
+
 function playlistHasSong(playlist, number) {
-  return Boolean(playlist?.songs.includes(Number(number)));
+  return Boolean(playlist?.songs?.includes(Number(number)));
+}
+
+function playlistHasEntry(playlist, token) {
+  return Boolean(playlist?.items?.includes(String(token)));
+}
+
+/** 歌单里有没有这一首本地曲目。 */
+function playlistHasTrack(playlist, trackId) {
+  return Boolean(playlist?.items?.includes(localEntry(trackId)));
+}
+
+function playlistEntryCount(playlist) {
+  return playlist?.items?.length || 0;
 }
 
 function playlistCover(playlist) {
-  const song = playlistSongs(playlist)[0];
-  return song ? thumbOf(characterForSong(song)) : '';
+  const first = playlistEntries(playlist).find((entry) => entry.kind === ENTRY_CHAR && entry.song)
+    || playlistEntries(playlist).find((entry) => entry.kind === ENTRY_LOCAL && entry.track);
+  if (!first) return '';
+  return first.kind === ENTRY_CHAR
+    ? thumbOf(characterForSong(first.song))
+    : '/assets/gameui/music_player.png';
 }
 
 function playlistDuration(playlist) {
-  return playlistSongs(playlist).reduce((total, song) => total + (Number(song.duration) || 0), 0);
+  return playlistEntries(playlist).reduce((total, entry) => {
+    const seconds = entry.kind === ENTRY_LOCAL
+      ? Number(entry.track?.duration) || 0
+      : Number(entry.song?.duration) || 0;
+    return total + seconds;
+  }, 0);
 }
 
+/** 队列里能播的角色曲编号（旧接口，配 playSongEntry 用）。 */
 function playlistQueueNumbers(playlist) {
-  return playlist ? playlist.songs.filter((number) => state.songByNumber.has(String(number))) : [];
+  return playlist ? charNumbersOf(playlist.items || []).filter((number) => state.songByNumber.has(String(number))) : [];
 }
 
-function createPlaylist(name, songs = []) {
+/** 歌单真正能播的令牌队列（角色曲 + 本地曲目），跳过的条目会被略过。 */
+function playlistPlayableTokens(playlist) {
+  return (playlist?.items || []).filter((token) => entryResolvable(token));
+}
+
+function createPlaylist(name, tokens = []) {
   const clean = String(name || '').trim().slice(0, 40);
   if (!clean) return null;
+  // 兼容旧调用：传数字编号时按角色曲收。
+  const items = sanitizeEntries(tokens.map((value) => (typeof value === 'number' ? charEntry(value) : value)));
   const playlist = {
     id: `pl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
     name: clean,
-    songs: [...new Set(songs.map(Number).filter((value) => Number.isInteger(value) && value > 0))],
+    items,
+    songs: charNumbersOf(items),
     createdAt: Date.now(),
     updatedAt: Date.now(),
   };
   state.playlists = [playlist, ...state.playlists];
   savePlaylists();
   return playlist;
+}
+
+function syncPlaylistQueueIds(id) {
+  if (state.queuePlaylistId === id) {
+    const playlist = playlistById(id);
+    state.songQueue = playlist ? playlistQueueNumbers(playlist) : null;
+  }
 }
 
 function patchPlaylist(id, patch = {}) {
@@ -2088,12 +2987,16 @@ function patchPlaylist(id, patch = {}) {
     if (!name) return null;
     playlist.name = name;
   }
-  if (Array.isArray(patch.songs)) {
-    playlist.songs = [...new Set(patch.songs.map(Number).filter((value) => Number.isInteger(value) && value > 0))];
+  if (Array.isArray(patch.items)) {
+    playlist.items = sanitizeEntries(patch.items);
+    playlist.songs = charNumbersOf(playlist.items);
+  } else if (Array.isArray(patch.songs)) {
+    playlist.items = sanitizeEntries(patch.songs.map(charEntry));
+    playlist.songs = charNumbersOf(playlist.items);
   }
   playlist.updatedAt = Date.now();
   savePlaylists();
-  if (state.queuePlaylistId === id) state.songQueue = [...playlist.songs];
+  syncPlaylistQueueIds(id);
   return playlist;
 }
 
@@ -2118,20 +3021,33 @@ function addSongToPlaylist(id, number) {
   const value = Number(number);
   if (!playlist || !Number.isInteger(value) || value <= 0) return false;
   if (playlist.songs.includes(value)) return false;
-  playlist.songs.push(value);
-  playlist.updatedAt = Date.now();
-  savePlaylists();
-  if (state.queuePlaylistId === id) state.songQueue = [...playlist.songs];
-  return true;
+  return Boolean(patchPlaylist(id, { items: [...(playlist.items || []), charEntry(value)] }));
+}
+
+/** 把一首本地曲目收进歌单。 */
+function addTrackToPlaylist(id, trackId) {
+  const playlist = playlistById(id);
+  const token = localEntry(trackId);
+  if (!playlist || !entryIdOf(token)) return false;
+  if (playlistHasEntry(playlist, token)) return false;
+  return Boolean(patchPlaylist(id, { items: [...(playlist.items || []), token] }));
 }
 
 function removeSongFromPlaylist(id, number) {
   const playlist = playlistById(id);
   const value = Number(number);
   if (!playlist) return false;
-  const next = playlist.songs.filter((item) => item !== value);
-  if (next.length === playlist.songs.length) return false;
-  return Boolean(patchPlaylist(id, { songs: next }));
+  const token = charEntry(value);
+  if (!playlistHasEntry(playlist, token)) return false;
+  return Boolean(patchPlaylist(id, { items: playlist.items.filter((item) => item !== token) }));
+}
+
+/** 把一条本地曲目移出歌单。 */
+function removeTrackFromPlaylist(id, trackId) {
+  const playlist = playlistById(id);
+  const token = localEntry(trackId);
+  if (!playlist || !playlistHasEntry(playlist, token)) return false;
+  return Boolean(patchPlaylist(id, { items: playlist.items.filter((item) => item !== token) }));
 }
 
 function setSongQueue(numbers, playlistId = '') {
@@ -2205,7 +3121,7 @@ function renderPlaylistRail() {
       return `
         <button type="button" class="playlist-row${active ? ' is-active' : ''}" data-playlist-id="${esc(playlist.id)}" aria-current="${active}">
           <span class="playlist-row__cover">${cover ? `<img src="${esc(cover)}" alt="" loading="lazy" draggable="false">` : '<span class="playlist-row__note">♪</span>'}</span>
-          <span class="playlist-row__copy"><strong>${esc(playlist.name)}</strong><em>${playlist.songs.length} 首</em></span>
+          <span class="playlist-row__copy"><strong>${esc(playlist.name)}</strong><em>${playlistEntryCount(playlist)} 首</em></span>
           <span class="playlist-row__play" aria-hidden="true">›</span>
         </button>
       `;
@@ -2224,6 +3140,7 @@ function renderPlaylistHead(playlist) {
   }
   const songs = playlistSongs(playlist);
   const singers = new Set(songs.map((song) => song.characterId)).size;
+  const localCount = playlistEntries(playlist).filter((entry) => entry.kind === ENTRY_LOCAL).length;
   const cover = playlistCover(playlist);
   const coverHost = $('#playlistHeadCover');
   if (coverHost) {
@@ -2235,11 +3152,14 @@ function renderPlaylistHead(playlist) {
   if (nameNode) nameNode.textContent = playlist.name;
   const meta = $('#playlistHeadMeta');
   if (meta) {
-    const queueHint = state.queuePlaylistId === playlist.id ? ' · 正在作为播放队列' : '';
-    meta.textContent = `${playlist.songs.length} 首 · ${singers} 位演唱者 · ${fmtTime(playlistDuration(playlist))}${queueHint}`;
+    const queueHint = state.queuePlaylistId === playlist.id || state.mix?.playlistId === playlist.id
+      ? ' · 正在作为播放队列' : '';
+    const localHint = localCount ? ` · ${localCount} 首本地` : '';
+    const singHint = singers ? ` · ${singers} 位演唱者` : '';
+    meta.textContent = `${playlistEntryCount(playlist)} 首${localHint}${singHint} · ${fmtTime(playlistDuration(playlist))}${queueHint}`;
   }
   const playButton = $('#btnPlaylistPlay');
-  if (playButton) playButton.disabled = !songs.length;
+  if (playButton) playButton.disabled = !playlistPlayableTokens(playlist).length;
   const renameForm = $('#playlistRenameForm');
   if (renameForm) renameForm.hidden = true;
   const deleteButton = $('#btnPlaylistDelete');
@@ -2268,6 +3188,21 @@ function renderSongResults() {
   const language = state.language;
   const source = playlistView ? playlistSongs(playlist) : state.songs;
   const filtered = source.filter((song) => songMatchesQuery(song, query));
+  // 歌单里还要不要显示本地曲目：有就说明这张歌单是混排的。
+  const localCount = playlistView
+    ? playlistEntries(playlist).filter((entry) => entry.kind === ENTRY_LOCAL && entry.track).length
+    : 0;
+  // 有没有能显示的行，用同一套判断，别让空态和列表打架。
+  const visibleCount = playlistView
+    ? (playlist.items || []).filter((token) => {
+      if (entryKindOf(token) === ENTRY_LOCAL) {
+        const track = entryTrackOf(token);
+        return Boolean(track) && (!query || `${track.title} ${track.name}`.toLowerCase().includes(query));
+      }
+      const song = entrySongOf(token);
+      return Boolean(song) && songMatchesQuery(song, query);
+    }).length
+    : filtered.length;
   const eyebrow = $('#view-songs .section-head .eyebrow');
   if (eyebrow) eyebrow.textContent = `CHARACTER SONGS · ${state.songs.length} TRACKS`;
   host.classList.toggle('is-playlist', playlistView);
@@ -2277,15 +3212,16 @@ function renderSongResults() {
     if (playlistView) {
       const singers = new Set(playlistSongs(playlist).map((song) => song.characterId)).size;
       summary.innerHTML = `
-        <span><b>${playlist.songs.length}</b> 首 · ${singers} 位演唱者</span>
+        <span><b>${playlistEntryCount(playlist)}</b> 首${localCount ? ` · 含 ${localCount} 首本地` : ''}</span>
+        ${singers ? `<span>${singers} 位演唱者</span>` : ''}
         <span>总时长 <b>${fmtTime(playlistDuration(playlist))}</b></span>
         <span>拖动排序 · 双击播放 · 右键管理</span>
-        ${query ? `<span>筛选出 <b>${filtered.length}</b> 首</span>` : ''}
+        ${query ? `<span>筛选出 <b>${visibleCount}</b> 首</span>` : ''}
       `;
     } else if (addingTo) {
       summary.innerHTML = `
         <span>正在为 <b>${esc(addingTo.name)}</b> 选歌 · 点右侧 ＋ 加入</span>
-        <span>已有 <b>${addingTo.songs.length}</b> 首</span>
+        <span>已有 <b>${playlistEntryCount(addingTo)}</b> 首</span>
       `;
     } else {
       summary.innerHTML = `
@@ -2295,18 +3231,26 @@ function renderSongResults() {
       `;
     }
   }
-  if (!filtered.length) {
+  if (!visibleCount) {
+    // 空歌单给一条能直接走的路：不用先找「添加歌曲」，也别让人以为歌单坏了。
     host.innerHTML = playlistView
-      ? `<div class="missing-empty">${query ? '这张歌单里没有匹配的歌。' : '歌单还没有歌曲。点「添加歌曲」把喜欢的曲目收进来。'}</div>`
+      ? (query
+        ? '<div class="missing-empty">这张歌单里没有匹配的歌。</div>'
+        : `<div class="missing-empty missing-empty--action">
+             这张歌单还是空的。<br>
+             回到「全部曲目」点歌右侧的 ＋，或在「本地曲目」里点「＋ 歌单」。
+             <button type="button" class="soft-btn missing-empty__btn" data-playlist-empty-add>去挑歌</button>
+           </div>`)
       : '<div class="missing-empty">没有找到符合条件的曲目。</div>';
     return;
   }
-  host.innerHTML = filtered.map((song, index) => {
+  // 一行角色曲。position 是它在歌单里的真实位置（曲库视图直接给编号）。
+  const charRow = (song, position, label) => {
     const char = characterForSong(song);
     const number = String(song.number);
     const active = number === state.songId && !onlinePlayback && !localPlayback;
     const added = inPlaylist(song);
-    const selected = playlistView && String(song.number) === String(selectedSongNumber);
+    const selected = playlistView && number === String(selectedSongNumber);
     const tools = playlistView
       ? ''
       : `<span class="song-card__tools">
@@ -2314,7 +3258,7 @@ function renderSongResults() {
          </span>`;
     return `
       <article class="song-card${active ? ' is-active' : ''}${playlistView ? ' is-queue' : ''}${selected ? ' is-selected' : ''}" data-song="${number}" tabindex="0" role="button" aria-label="播放 ${esc(songTitle(song, language))}">
-        <span class="song-card__index">${playlistView ? String(index + 1).padStart(2, '0') : String(song.number).padStart(3, '0')}</span>
+        <span class="song-card__index">${label}</span>
         <span class="song-card__cover"><img src="${esc(thumbOf(char))}" alt="" loading="lazy" draggable="false"></span>
         <div class="song-card__info">
           <strong title="${esc(songTitle(song, language))}">${esc(songTitle(song, language))}</strong>
@@ -2324,29 +3268,79 @@ function renderSongResults() {
         ${playlistView ? '' : '<span class="song-card__beat" aria-hidden="true"><i></i><i></i><i></i></span>'}
       </article>
     `;
-  }).join('');
+  };
+  // 一行本地曲目：跟角色曲同一套行样式，靠 data-local-song 区分播放路径。
+  const localRow = (track, label) => {
+    const active = localPlayback?.track?.id === track.id;
+    const kind = String(track.type || '').replace(/^audio\//, '').toUpperCase() || 'AUDIO';
+    return `
+      <article class="song-card song-card--local${active ? ' is-active' : ''} is-queue" data-local-song="${esc(track.id)}" tabindex="0" role="button" aria-label="播放 ${esc(track.title)}">
+        <span class="song-card__index">${label}</span>
+        <span class="song-card__cover"><img src="/assets/gameui/music_player.png" alt="" loading="lazy" draggable="false"></span>
+        <div class="song-card__info">
+          <strong title="${esc(track.title)}">${esc(track.title)}</strong>
+          <span>本地导入 · ${esc(kind)} · ${esc(fmtTime(track.duration))}</span>
+        </div>
+      </article>
+    `;
+  };
+  if (!playlistView) {
+    host.innerHTML = filtered
+      .map((song) => charRow(song, song.number, String(song.number).padStart(3, '0')))
+      .join('');
+  } else {
+    // 歌单视图：严格按 items 顺序，角色曲和本地曲目交替也不会乱。
+    host.innerHTML = (playlist.items || []).map((token, index) => {
+      const label = String(index + 1).padStart(2, '0');
+      if (entryKindOf(token) === ENTRY_LOCAL) {
+        const track = entryTrackOf(token);
+        if (!track) return '';
+        if (query && !`${track.title} ${track.name}`.toLowerCase().includes(query)) return '';
+        return localRow(track, label);
+      }
+      const song = entrySongOf(token);
+      if (!song) return '';
+      if (!songMatchesQuery(song, query)) return '';
+      return charRow(song, song.number, label);
+    }).join('');
+  }
   updateActiveSongCard();
 }
 
-function renderPlaylistPicker() {
-  const number = Number(state.playlistPickSong);
-  const song = state.songByNumber.get(String(number));
-  const title = $('#playlistPickSong');
-  if (title) {
-    title.textContent = song
-      ? `${songTitle(song)} · ${songArtist(song)} · ${characterForSong(song)?.name || song.characterId}`
-      : '—';
+/** 选择器当前针对的目标条目令牌（角色曲或本地曲目）。 */
+function pickerToken() {
+  if (state.playlistPickToken) return String(state.playlistPickToken);
+  const number = Number(state.playlistPickSong) || 0;
+  return number > 0 ? charEntry(number) : '';
+}
+
+function pickerLabel() {
+  const token = pickerToken();
+  if (!token) return '—';
+  if (entryKindOf(token) === ENTRY_LOCAL) {
+    const track = entryTrackOf(token);
+    return track ? `${track.title} · 本地导入 · ${fmtTime(track.duration)}` : '本地曲目';
   }
+  const song = entrySongOf(token);
+  return song
+    ? `${songTitle(song)} · ${songArtist(song)} · ${characterForSong(song)?.name || song.characterId}`
+    : '—';
+}
+
+function renderPlaylistPicker() {
+  const token = pickerToken();
+  const title = $('#playlistPickSong');
+  if (title) title.textContent = pickerLabel();
   const host = $('#playlistPickList');
   if (!host) return;
   host.innerHTML = state.playlists.length
     ? state.playlists.map((playlist) => {
-      const has = playlistHasSong(playlist, number);
+      const has = playlistHasEntry(playlist, token);
       const cover = playlistCover(playlist);
       return `
         <button type="button" class="playlist-pick${has ? ' is-added' : ''}" data-pick-playlist="${esc(playlist.id)}" ${has ? 'aria-disabled="true"' : ''}>
           <span class="playlist-pick__cover">${cover ? `<img src="${esc(cover)}" alt="" loading="lazy" draggable="false">` : '<span class="playlist-pick__note">♪</span>'}</span>
-          <span class="playlist-pick__copy"><strong>${esc(playlist.name)}</strong><em>${playlist.songs.length} 首</em></span>
+          <span class="playlist-pick__copy"><strong>${esc(playlist.name)}</strong><em>${playlistEntryCount(playlist)} 首</em></span>
           <span class="playlist-pick__action">${has ? '已在' : '加入'}</span>
         </button>
       `;
@@ -2358,6 +3352,16 @@ function renderPlaylistPicker() {
 
 function openPlaylistPicker(number) {
   state.playlistPickSong = Number(number) || 0;
+  state.playlistPickToken = Number(number) > 0 ? charEntry(number) : '';
+  renderPlaylistPicker();
+  openSheet('playlistPickSheet');
+  requestAnimationFrame(() => $('#playlistPickList button')?.focus?.({ preventScroll: true }));
+}
+
+/** 本地曲目也能直接收进歌单。 */
+function openPlaylistPickerForTrack(trackId) {
+  state.playlistPickSong = 0;
+  state.playlistPickToken = localEntry(trackId);
   renderPlaylistPicker();
   openSheet('playlistPickSheet');
   requestAnimationFrame(() => $('#playlistPickList button')?.focus?.({ preventScroll: true }));
@@ -2386,8 +3390,25 @@ function handleSongAdd(number) {
   const summary = $('#songSummary');
   if (summary) {
     const spans = summary.querySelectorAll('span');
-    if (spans[1]) spans[1].innerHTML = `已有 <b>${adding.songs.length}</b> 首`;
+    if (spans[1]) spans[1].innerHTML = `已有 <b>${playlistEntryCount(adding)}</b> 首`;
   }
+}
+
+/** 把本地曲目加进"正在为…选歌"的那张歌单。 */
+function handleTrackAdd(trackId) {
+  const adding = playlistById(state.playlistAdding);
+  if (!adding) {
+    openPlaylistPickerForTrack(trackId);
+    return;
+  }
+  if (!addTrackToPlaylist(adding.id, trackId)) {
+    toast(`「${adding.name}」里已经有这一首了`, 1800);
+    return;
+  }
+  toast(`已加入「${adding.name}」`, 1400);
+  renderLocalMedia();
+  renderPlaylistRail();
+  renderPlaylistHead(adding);
 }
 
 /* ---- 风格标签与随机偏好 ------------------------------------------------ */
@@ -2577,18 +3598,23 @@ function updateSongSelection() {
   });
 }
 
-function movePlaylistSongTo(id, number, finalIndex) {
+/** 按条目令牌把歌单里的一条移到 finalIndex（角色曲和本地曲目都走这条）。 */
+function movePlaylistEntryTo(id, token, finalIndex) {
   const playlist = playlistById(id);
-  const value = Number(number);
   if (!playlist) return false;
-  const from = playlist.songs.indexOf(value);
+  const items = [...(playlist.items || [])];
+  const from = items.indexOf(String(token));
   if (from < 0) return false;
-  const songs = [...playlist.songs];
-  const [item] = songs.splice(from, 1);
-  const target = Math.max(0, Math.min(Number(finalIndex) || 0, songs.length));
-  songs.splice(target, 0, item);
-  if (songs.every((entry, index) => entry === playlist.songs[index])) return false;
-  return Boolean(patchPlaylist(id, { songs }));
+  const [item] = items.splice(from, 1);
+  const target = Math.max(0, Math.min(Number(finalIndex) || 0, items.length));
+  items.splice(target, 0, item);
+  if (items.every((entry, index) => entry === playlist.items[index])) return false;
+  return Boolean(patchPlaylist(id, { items }));
+}
+
+/** 兼容旧调用：按角色曲编号移动。 */
+function movePlaylistSongTo(id, number, finalIndex) {
+  return movePlaylistEntryTo(id, charEntry(number), finalIndex);
 }
 
 function playlistDragSource(event) {
@@ -2596,9 +3622,18 @@ function playlistDragSource(event) {
   if (!playlist || playlistById(state.playlistAdding)) return null;
   // 有搜索过滤时，屏幕上的顺序不代表歌单顺序，先不允许拖拽。
   if (($('#songSearch')?.value || '').trim()) return null;
-  const card = event.target.closest?.('.song-card[data-song]');
+  const card = event.target.closest?.('.song-card[data-song], .song-card[data-local-song]');
   if (!card || event.target.closest('.song-tool')) return null;
-  return { playlist, card, number: Number(card.dataset.song) };
+  const token = card.dataset.localSong
+    ? localEntry(card.dataset.localSong)
+    : charEntry(Number(card.dataset.song));
+  return {
+    playlist,
+    card,
+    token,
+    number: card.dataset.song ? Number(card.dataset.song) : 0,
+    localId: card.dataset.localSong || '',
+  };
 }
 
 function clearSongDragVisuals(drag = songDrag) {
@@ -2642,7 +3677,7 @@ function updateSongDrag(event) {
   const margin = 70;
   if (event.clientY < margin) window.scrollBy(0, -14);
   else if (event.clientY > window.innerHeight - margin) window.scrollBy(0, 14);
-  const cards = [...document.querySelectorAll('#songGrid .song-card[data-song]')];
+  const cards = [...document.querySelectorAll('#songGrid .song-card[data-song], #songGrid .song-card[data-local-song]')];
   const entries = cards.map((card) => ({ card, rect: card.getBoundingClientRect() }));
   const rows = [];
   for (const entry of entries) {
@@ -2688,8 +3723,8 @@ function finishSongDrag() {
   suppressSongClickUntil = Date.now() + 400;
   const playlist = playlistById(drag.playlistId);
   if (!playlist || drag.insertIndex === null) return;
-  if (movePlaylistSongTo(playlist.id, drag.number, drag.insertIndex)) {
-    selectedSongNumber = String(drag.number);
+  if (movePlaylistEntryTo(playlist.id, drag.token, drag.insertIndex)) {
+    if (drag.number) selectedSongNumber = String(drag.number);
     renderSongResults();
     renderPlaylistHead(currentPlaylist());
   }
@@ -2717,25 +3752,28 @@ function ensureSongMenu() {
     const button = event.target.closest('[data-song-menu]');
     if (!button) return;
     const action = button.dataset.songMenu;
-    const number = songMenuNumber;
     closeSongMenu();
-    runSongMenuAction(action, number);
+    runSongMenuAction(action);
   });
   return menu;
 }
 
-function openSongMenu(event, number) {
-  if (!state.songByNumber.get(String(number))) return;
+/** 打开右键菜单。target 是 { token, number }，token 必填。 */
+function openSongMenuFor(event, target) {
+  const token = String(target?.token || '');
+  if (!token) return;
   const menu = ensureSongMenu();
-  songMenuNumber = number;
+  songMenuToken = token;
+  songMenuNumber = Number(target?.number) || 0;
   const playlist = currentPlaylist();
   const inPlaylist = Boolean(playlist && !playlistById(state.playlistAdding));
+  const isLocal = entryKindOf(token) === ENTRY_LOCAL;
   const items = [
     ['play', '播放'],
     ['next', '下一首播放'],
-    ['style', '编辑风格标签'],
-    ['add', '加入其他歌单'],
   ];
+  if (!isLocal) items.push(['style', '编辑风格标签']);
+  items.push(['add', '加入其他歌单']);
   if (inPlaylist) items.push(['top', '移到顶部'], ['bottom', '移到底部'], ['remove', '移出歌单']);
   menu.innerHTML = items.map(([action, label]) => (
     `<button type="button" class="context-menu__item${action === 'remove' ? ' context-menu__item--danger' : ''}" data-song-menu="${action}" role="menuitem">${label}</button>`
@@ -2746,6 +3784,11 @@ function openSongMenu(event, number) {
   const y = Math.min(Math.max(8, event.clientY), window.innerHeight - rect.height - 8);
   menu.style.left = `${x}px`;
   menu.style.top = `${y}px`;
+}
+
+function openSongMenu(event, number) {
+  if (!state.songByNumber.get(String(number))) return;
+  openSongMenuFor(event, { token: charEntry(number), number });
 }
 
 function closeSongMenu() {
@@ -2762,46 +3805,67 @@ function queuePlayNext(number) {
   return true;
 }
 
-function runSongMenuAction(action, number) {
-  const song = state.songByNumber.get(String(number));
-  if (!song) return;
+/** 歌单里点第 index 条就从这个位置起播（角色曲和本地曲目都算）。 */
+function playPlaylistFrom(playlist, index) {
+  if (!playlist) return;
+  return startMixPlayback(playlist, index);
+}
+
+function runSongMenuAction(action) {
+  const token = songMenuToken;
+  const number = songMenuNumber;
+  if (!token) return;
   const playlist = currentPlaylist();
   const inPlaylist = Boolean(playlist && !playlistById(state.playlistAdding));
+  const isLocal = entryKindOf(token) === ENTRY_LOCAL;
   if (action === 'play') {
     if (inPlaylist) {
-      const songs = playlistSongs(playlist);
-      const index = songs.findIndex((item) => String(item.number) === String(number));
-      playPlaylist(playlist, Math.max(0, index));
+      const index = (playlist.items || []).indexOf(token);
+      playPlaylistFrom(playlist, Math.max(0, index));
+    } else if (isLocal) {
+      const track = entryTrackOf(token);
+      if (track) void playLocalTrack(track, [track]);
     } else {
-      playSongEntry(song, { autoplay: true, queue: null });
+      const song = entrySongOf(token);
+      if (song) playSongEntry(song, { autoplay: true, queue: null });
     }
     return;
   }
   if (action === 'next') {
+    if (isLocal) {
+      const track = entryTrackOf(token);
+      if (track) toast(`下一首播放：${track.title}（本机曲目暂不支持插队）`, 2400);
+      return;
+    }
     queuePlayNext(number);
     return;
   }
   if (action === 'style') {
-    openStyleSheet(number);
+    if (!isLocal) openStyleSheet(number);
     return;
   }
   if (action === 'add') {
-    openPlaylistPicker(number);
+    if (isLocal) openPlaylistPickerForTrack(entryIdOf(token));
+    else openPlaylistPicker(number);
     return;
   }
   if (!inPlaylist) return;
   if (action === 'remove') {
-    if (removeSongFromPlaylist(playlist.id, number)) {
+    const removed = isLocal
+      ? removeTrackFromPlaylist(playlist.id, entryIdOf(token))
+      : removeSongFromPlaylist(playlist.id, number);
+    if (removed) {
       toast('已移出歌单', 1500);
       renderSongResults();
       renderPlaylistHead(currentPlaylist());
+      renderLocalMedia();
     }
     return;
   }
   if (action === 'top' || action === 'bottom') {
-    const finalIndex = action === 'top' ? 0 : playlist.songs.length - 1;
-    if (movePlaylistSongTo(playlist.id, number, finalIndex)) {
-      selectedSongNumber = String(number);
+    const finalIndex = action === 'top' ? 0 : (playlist.items || []).length - 1;
+    if (movePlaylistEntryTo(playlist.id, token, finalIndex)) {
+      if (number) selectedSongNumber = String(number);
       renderSongResults();
       renderPlaylistHead(currentPlaylist());
     }
@@ -2819,6 +3883,8 @@ function bindSongInteractions() {
       pointerId: event.pointerId,
       playlistId: source.playlist.id,
       number: source.number,
+      token: source.token,
+      localId: source.localId,
       card: source.card,
       startX: event.clientX,
       startY: event.clientY,
@@ -2837,6 +3903,12 @@ function bindSongInteractions() {
   host.addEventListener('pointerup', finishSongDrag);
   host.addEventListener('pointercancel', cancelSongDrag);
   host.addEventListener('contextmenu', (event) => {
+    const localCard = event.target.closest('.song-card[data-local-song]');
+    if (localCard) {
+      event.preventDefault();
+      openSongMenuFor(event, { token: localEntry(localCard.dataset.localSong) });
+      return;
+    }
     const card = event.target.closest('.song-card[data-song]');
     if (!card) return;
     event.preventDefault();
@@ -2855,18 +3927,13 @@ function bindSongInteractions() {
 
 function playPlaylist(playlist, start = 0, { announce = false } = {}) {
   if (!playlist) return;
-  const songs = playlistSongs(playlist);
-  if (!songs.length) {
-    toast('歌单还没有歌曲。', 1800);
+  const playable = playlistPlayableTokens(playlist);
+  if (!playable.length) {
+    toast('这张歌单里还没有能播放的曲目。', 2000);
     return;
   }
-  const index = Math.max(0, Math.min(Number(start) || 0, songs.length - 1));
-  playSongEntry(songs[index], {
-    autoplay: true,
-    queue: playlistQueueNumbers(playlist),
-    playlistId: playlist.id,
-  });
-  if (announce) toast(`播放歌单「${playlist.name}」· ${songs.length} 首`, 2000);
+  startMixPlayback(playlist, start);
+  if (announce) toast(`播放歌单「${playlist.name}」· ${playable.length} 首`, 2000);
 }
 
 let playlistDeleteTimer = 0;
@@ -2875,19 +3942,28 @@ let songDrag = null;
 let songDragPending = null;
 let suppressSongClickUntil = 0;
 let songMenuNumber = 0;
+let songMenuToken = '';
 
 function handlePlaylistPick(id) {
   const playlist = playlistById(id);
-  const number = Number(state.playlistPickSong);
-  if (!playlist) return;
-  if (playlistHasSong(playlist, number)) {
+  const token = pickerToken();
+  if (!playlist || !token) return;
+  if (playlistHasEntry(playlist, token)) {
     toast(`「${playlist.name}」里已经有这一首了`, 2200);
     return;
   }
-  addSongToPlaylist(playlist.id, number);
-  toast(`已加入「${playlist.name}」`, 2000);
+  if (entryKindOf(token) === ENTRY_LOCAL) addTrackToPlaylist(playlist.id, entryIdOf(token));
+  else addSongToPlaylist(playlist.id, Number(entryIdOf(token)));
   closeSheets();
   renderSongsPage();
+  renderLocalMedia();
+}
+
+/** 选择器下方"新建并加入"：同样是条目，不是只认角色曲。 */
+function createPlaylistWithPickerToken(name) {
+  const token = pickerToken();
+  const playlist = createPlaylist(name, token ? [token] : []);
+  return playlist;
 }
 
 function currentSongNumber() {
@@ -3738,15 +4814,18 @@ function renderLocalMedia() {
       const theme = track.id === localThemeId;
       const current = localPlayback?.track?.id === track.id;
       const kind = String(track.type || '').replace(/^audio\//, '').toUpperCase() || 'AUDIO';
+      // 这张曲目已经进了哪些歌单：用来把按钮文字说清楚，也顺手告诉用户收藏过。
+      const holders = state.playlists.filter((playlist) => playlistHasEntry(playlist, localEntry(track.id)));
       return `
         <div class="local-track${current ? ' is-current' : ''}${theme ? ' is-theme' : ''}" data-local-id="${esc(track.id)}">
           <button type="button" class="local-track__play" data-local-action="play" aria-label="播放 ${esc(track.title)}"><img src="/assets/gameui/music_play.png" alt=""></button>
           <span class="local-track__main">
             <strong>${esc(track.title)}</strong>
-            <em>${esc(fmtTime(track.duration))} · ${esc(track.sizeLabel)} · ${esc(kind)}${theme ? ' · 开场主题曲' : ''}</em>
+            <em>${esc(fmtTime(track.duration))} · ${esc(track.sizeLabel)} · ${esc(kind)}${theme ? ' · 开场主题曲' : ''}${holders.length ? ` · 在 ${holders.length} 个歌单里` : ''}</em>
           </span>
           <span class="local-track__beat" aria-hidden="true"><i></i><i></i><i></i></span>
           <span class="local-track__acts">
+            <button type="button" class="soft-btn" data-local-action="add" title="${holders.length ? `已在「${esc(holders[0].name)}」等 ${holders.length} 个歌单` : '加入歌单'}">＋ 歌单</button>
             <button type="button" class="soft-btn${theme ? ' is-on' : ''}" data-local-action="theme">${theme ? '开场主题曲' : '设为开场曲'}</button>
             <button type="button" class="local-track__del" data-local-action="remove" aria-label="删除 ${esc(track.title)}">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M9 7V4.8h6V7M7.2 7l.8 12.2h8L16.8 7M10 10.5v5.5M14 10.5v5.5"/></svg>
@@ -3767,6 +4846,34 @@ async function refreshLocalMedia() {
   localTracks = await LocalMedia.list().catch(() => []);
   localThemeId = await LocalMedia.themeId().catch(() => '');
   renderLocalMedia();
+}
+
+/* 歌单里可能引用了本地曲目：开机就把索引读进来，否则歌单视图会把它们当成失效条目。 */
+async function primeLocalTracks() {
+  try {
+    localTracks = await LocalMedia.list();
+  } catch {
+    localTracks = [];
+  }
+  prunePlaylistEntries();
+  if (state.route === 'songs') renderSongResults();
+}
+
+/** 本地索引到位之后，把指向已删除音频的条目清掉。 */
+function prunePlaylistEntries() {
+  if (!state.playlists.length) return;
+  let changed = false;
+  for (const playlist of state.playlists) {
+    const before = (playlist.items || []).length;
+    const kept = (playlist.items || []).filter((token) => (
+      entryKindOf(token) === ENTRY_LOCAL ? Boolean(entryTrackOf(token)) : state.songByNumber.has(entryIdOf(token))
+    ));
+    if (kept.length === before) continue;
+    playlist.items = kept;
+    playlist.songs = charNumbersOf(kept);
+    changed = true;
+  }
+  if (changed) savePlaylists();
 }
 
 async function openLocalMedia() {
@@ -3819,7 +4926,19 @@ async function removeLocalTrack(track) {
       localThemeId = '';
       bootIntro.setThemeSource('');
     }
+    // 音频没了，歌单里指向它的条目也要一起清掉，否则下次打开歌单会出现死行。
+    const token = localEntry(track.id);
+    for (const playlist of state.playlists) {
+      if (!playlistHasEntry(playlist, token)) continue;
+      patchPlaylist(playlist.id, { items: playlist.items.filter((item) => item !== token) });
+    }
+    if (state.mix) {
+      state.mix.tokens = state.mix.tokens.filter((item) => item !== token);
+      state.mix.index = Math.min(state.mix.index, Math.max(0, state.mix.tokens.length - 1));
+      if (!state.mix.tokens.length) state.mix = null;
+    }
     await refreshLocalMedia();
+    if (state.route === 'songs') renderSongsPage();
     toast(`已删除《${track.title}》`, 2200);
   } catch (error) {
     toast(`删除失败：${error.message || error}`, 4200);
@@ -3843,6 +4962,7 @@ function bindLocalMedia() {
     if (!track) return;
     const action = button.dataset.localAction;
     if (action === 'play') void playLocalTrack(track, localTracks);
+    else if (action === 'add') openPlaylistPickerForTrack(track.id);
     else if (action === 'theme') void setOpeningTheme(track);
     else if (action === 'remove') void removeLocalTrack(track);
   });
@@ -4028,7 +5148,8 @@ function toggleBare(force) {
     stageChat?.closeChat();
   }
   app.classList.toggle('is-bare', on);
-  toast(on ? '已隐藏界面 · 按 H 或双击画面退出' : '界面已恢复', 1800);
+  // 隐藏 / 恢复界面都不弹提示：界面上东西一消失（或回来）本身就够明显了，
+  // 再来一个 toast 反而挡在画面上。H 键和双击退出的用法写在设置里有说明。
 }
 
 function applyLowMode() {
@@ -4173,6 +5294,194 @@ function openMotionPreview() {
   openSheet('motionSheet');
 }
 
+/* ---- 正在播放列表（播放条上的队列面板） --------------------------------- */
+
+/** 当前这一轮播放的内容：{ source, title, items:[{ key, title, sub, duration, active }] } */
+function currentPlaybackQueue() {
+  if (state.mix && state.mix.tokens.length) {
+    const playlist = playlistById(state.mix.playlistId);
+    const items = state.mix.tokens.map((token, index) => {
+      if (entryKindOf(token) === ENTRY_LOCAL) {
+        const track = entryTrackOf(token);
+        return track && {
+          key: `mix:${index}`,
+          title: track.title,
+          sub: `本地导入 · ${String(track.type || '').replace(/^audio\//, '').toUpperCase() || 'AUDIO'}`,
+          duration: Number(track.duration) || 0,
+          active: index === state.mix.index,
+        };
+      }
+      const song = entrySongOf(token);
+      const character = characterForSong(song);
+      return song && {
+        key: `mix:${index}`,
+        title: songTitle(song),
+        sub: `${songArtist(song)}${character?.name ? ` · ${character.name}` : ''}`,
+        duration: Number(song.duration) || 0,
+        active: index === state.mix.index,
+      };
+    }).filter(Boolean);
+    return { source: 'mix', title: playlist?.name || '歌单', items };
+  }
+  if (localPlayback) {
+    const list = localPlayback.queue || [];
+    return {
+      source: 'local',
+      title: '本地曲目',
+      items: list.map((track, index) => ({
+        key: `local:${index}`,
+        title: track.title,
+        sub: `本地导入 · ${String(track.type || '').replace(/^audio\//, '').toUpperCase() || 'AUDIO'}`,
+        duration: Number(track.duration) || 0,
+        active: String(track.id) === String(localPlayback.track?.id),
+      })),
+    };
+  }
+  if (onlinePlayback) {
+    const list = onlinePlayback.queue || [];
+    return {
+      source: 'online',
+      title: onlinePlayback.sourceName || '在线曲目',
+      items: list.map((track, index) => ({
+        key: `online:${index}`,
+        title: track.title || '在线曲目',
+        sub: track.artist || '',
+        duration: Number(track.duration) || 0,
+        active: String(track.id) === String(onlinePlayback.track?.id),
+      })),
+    };
+  }
+  const list = queueSongList() || state.songs;
+  return {
+    source: 'char',
+    title: state.queuePlaylistId ? (playlistById(state.queuePlaylistId)?.name || '歌单') : '全部曲目',
+    items: list.map((song, index) => {
+      const character = characterForSong(song);
+      return {
+        key: `char:${index}`,
+        title: songTitle(song),
+        sub: `${songArtist(song)}${character?.name ? ` · ${character.name}` : ''}`,
+        duration: Number(song.duration) || 0,
+        active: String(song.number) === String(state.songId) && !onlinePlayback && !localPlayback,
+      };
+    }),
+  };
+}
+
+function renderNowQueue() {
+  const panel = $('#nowQueuePanel');
+  if (!panel || panel.hidden) return;
+  const list = $('#nowQueueList');
+  if (!list) return;
+  const queue = currentPlaybackQueue();
+  const source = $('#nowQueueSource');
+  if (source) source.textContent = `${queue.title} · ${queue.items.length} 首`;
+  if (!queue.items.length) {
+    list.innerHTML = '<p class="now-queue__empty">这一轮还没有可播放的曲目。</p>';
+    return;
+  }
+  list.innerHTML = queue.items.map((item, index) => `
+    <button type="button" class="now-queue__row${item.active ? ' is-active' : ''}" data-now-queue="${index}" role="listitem" aria-current="${item.active}" aria-label="播放 ${esc(item.title)}">
+      <span class="now-queue__index">${String(index + 1).padStart(2, '0')}</span>
+      <span class="now-queue__copy"><strong>${esc(item.title)}</strong><small>${esc(item.sub)}</small></span>
+      <span class="now-queue__time">${fmtTime(item.duration)}</span>
+    </button>
+  `).join('');
+  const active = list.querySelector('.now-queue__row.is-active');
+  if (active) requestAnimationFrame(() => active.scrollIntoView({ block: 'nearest' }));
+}
+
+function nowQueueOpen() {
+  return !$('#nowQueuePanel')?.hidden;
+}
+
+function setNowQueueOpen(open) {
+  const panel = $('#nowQueuePanel');
+  const button = $('#btnNowQueue');
+  if (!panel || !button) return;
+  panel.hidden = !open;
+  button.setAttribute('aria-expanded', String(open));
+  button.classList.toggle('is-on', open);
+  if (!open) return;
+  positionNowQueue();
+  // 播放条展开是带动画的：等它落位后再量一次，否则面板会压住它。
+  requestAnimationFrame(positionNowQueue);
+  setTimeout(() => { if (nowQueueOpen()) positionNowQueue(); }, 240);
+  setTimeout(() => { if (nowQueueOpen()) positionNowQueue(); }, 480);
+  renderNowQueue();
+  requestAnimationFrame(() => $('#nowQueueList .now-queue__row.is-active, #nowQueueList button')?.focus?.({ preventScroll: true }));
+}
+
+/** 面板贴在播放条正上方、右边缘对齐：播放条会随窗口宽度换行，不能写死像素。 */
+function positionNowQueue() {
+  const panel = $('#nowQueuePanel');
+  const bar = $('#playerPanel');
+  if (!panel || !bar || panel.hidden) return;
+  const box = bar.getBoundingClientRect();
+  if (!box.width) return;
+  const gap = 10;
+  const bottom = Math.max(12, Math.round(window.innerHeight - box.top + gap));
+  const right = Math.max(12, Math.round(window.innerWidth - box.right));
+  panel.style.bottom = `${bottom}px`;
+  panel.style.right = `${right}px`;
+  panel.style.left = 'auto';
+  // 播放条没展开（inert）时也别把面板顶到屏幕外。
+  const maxHeight = Math.max(160, Math.round(box.top - gap - 24));
+  panel.style.maxHeight = `${Math.min(maxHeight, 430)}px`;
+}
+
+/** 点队列里的第 index 条：按当前播放来源走对应引擎，接上整段队列。 */
+function playNowQueueItem(index) {
+  const queue = currentPlaybackQueue();
+  const item = queue.items[index];
+  if (!item) return;
+  if (queue.source === 'mix') {
+    playMixAt(index);
+    return;
+  }
+  if (queue.source === 'local') {
+    const track = (localPlayback?.queue || [])[index];
+    if (track) void playLocalTrack(track, localPlayback.queue);
+    return;
+  }
+  if (queue.source === 'online') {
+    const track = (onlinePlayback?.queue || [])[index];
+    if (track) void playOnlineTrack(track, onlinePlayback.queue, onlinePlayback.sourceName);
+    return;
+  }
+  const list = queueSongList() || state.songs;
+  const song = list[index];
+  if (song) playSongEntry(song, { autoplay: true, queue: list.map((entry) => Number(entry.number)), playlistId: state.queuePlaylistId || '' });
+}
+
+function bindNowQueue() {
+  $('#btnNowQueue')?.addEventListener('click', (event) => {
+    event.stopPropagation();
+    setNowQueueOpen(!nowQueueOpen());
+  });
+  $('#btnNowQueueClose')?.addEventListener('click', () => setNowQueueOpen(false));
+  $('#nowQueueList')?.addEventListener('click', (event) => {
+    const row = event.target.closest('[data-now-queue]');
+    if (!row) return;
+    // 切歌会重绘列表，被点的那一行随即从 DOM 摘下来；不拦住冒泡的话，
+    // 外面的"点空白处收起"判断会因为找不到父节点而把面板关掉。
+    event.stopPropagation();
+    playNowQueueItem(Number(row.dataset.nowQueue) || 0);
+  });
+  document.addEventListener('click', (event) => {
+    if (!nowQueueOpen()) return;
+    if (event.target.closest('#nowQueuePanel, #btnNowQueue')) return;
+    setNowQueueOpen(false);
+  });
+  window.addEventListener('resize', () => { if (nowQueueOpen()) positionNowQueue(); });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && nowQueueOpen()) {
+      setNowQueueOpen(false);
+      $('#btnNowQueue')?.focus({ preventScroll: true });
+    }
+  });
+}
+
 function playerOpen() {
   return $('#playerCover')?.ariaExpanded === 'true';
 }
@@ -4186,6 +5495,7 @@ function setPlayerOpen(open, { moveFocus = false } = {}) {
   cover.ariaLabel = label;
   cover.title = label;
   if (!open && (moveFocus || panel.contains(document.activeElement))) cover.focus({ preventScroll: true });
+  if (!open) setNowQueueOpen(false);
   panel.inert = !open;
   panel.classList.toggle('is-open', open);
   if (open && moveFocus) $('#btnPlay')?.focus({ preventScroll: true });
@@ -4545,6 +5855,33 @@ function renderLocalTracks(playlistId, name, songs) {
   }).join('');
 }
 
+/** 二级列表：按歌单条目原顺序，角色曲和本地曲目都能点。 */
+function renderPlaylistEntries(playlist) {
+  const rail = $('#playlistRail');
+  if (!rail) return;
+  const entries = playlistEntries(playlist);
+  localTrackView = null;
+  const index = $('#playlistDrawerIndex');
+  if (index) index.textContent = entries.length + ' 首';
+  const head = $('#playlistDrawer h2');
+  if (head) head.textContent = String(playlist.name || '歌单').slice(0, 12);
+  $('#btnPlaylistBack')?.removeAttribute('hidden');
+  if (!entries.length) {
+    rail.innerHTML = '<p class="playlist-empty">这张歌单还没有歌。</p>';
+    return;
+  }
+  rail.innerHTML = entries.map((entry, i) => {
+    const label = entry.kind === ENTRY_LOCAL
+      ? String(entry.track?.title || '本地曲目')
+      : String(entry.song?.title?.ja || entry.song?.title?.en || entry.song?.number || '未命名');
+    const note = entry.kind === ENTRY_LOCAL ? '♪' : String(i + 1);
+    return '<button type="button" class="rail-thumb rail-thumb--track" data-playlist-entry="' + i + '" data-playlist-id-for-play="' + esc(playlist.id) + '">'
+      + '<span class="rail-thumb__note">' + esc(note) + '</span>'
+      + '<span>' + esc(label) + '</span>'
+      + '</button>';
+  }).join('');
+}
+
 function backToPlaylistGroups() {
   remoteTrackView = null;
   localTrackView = null;
@@ -4553,6 +5890,7 @@ function backToPlaylistGroups() {
   $('#btnPlaylistBack')?.setAttribute('hidden', '');
   renderPlaylistDrawer();
 }
+
 function openPlaylistDrawer() {
   const drawer = $('#playlistDrawer');
   if (!drawer) return;
@@ -4609,13 +5947,26 @@ function bindWallpaperControls() {
       closePlaylistDrawer();
       return;
     }
+    // 混排歌单：点第几条就从那条起播（角色曲 / 本地曲目都能接力）。
+    const entryNode = event.target.closest('[data-playlist-entry]');
+    if (entryNode) {
+      const playlist = playlistById(entryNode.dataset.playlistIdForPlay || '');
+      if (!playlist) return;
+      const index = Number(entryNode.dataset.playlistEntry) || 0;
+      if (playPlaylistFrom(playlist, index) !== false) closePlaylistDrawer();
+      return;
+    }
     const item = event.target.closest('[data-playlist-id]');
     if (!item) return;
     // 抒情诗的歌单也进二级：先看歌，再决定播哪首。
     const id = item.dataset.playlistId || '';
     const playlist = id ? (state.playlists || []).find((p) => p.id === id) : null;
-    const songs = playlist ? playlistSongs(playlist) : (state.songs || []);
-    renderLocalTracks(id, playlist ? playlist.name : '全部歌曲', songs);
+    if (!playlist) {
+      renderLocalTracks('', '全部歌曲', state.songs || []);
+      return;
+    }
+    // 歌单可能混着本地曲目，二级列表直接按条目走。
+    renderPlaylistEntries(playlist);
   });
   $('#btnPlaylistBack')?.addEventListener('click', () => backToPlaylistGroups());
   $('#btnPlaylistDrawerClose')?.addEventListener('click', () => closePlaylistDrawer());
@@ -4649,6 +6000,17 @@ function bindWallpaperControls() {
     } else if (key === 'sfx') {
       state.sfx = Storage.read('sfx', true) !== false;
       sfx.setEnabled(state.sfx);
+    } else if (key === 'favoriteCharacters') {
+      // 壁纸面板（dock）也能点星：那边写的是同一份 localStorage，这里跟着更新。
+      favoriteCharacters = readFavoriteCharacters();
+      syncCastFavoritesUi();
+      if (!$('#castDrawer')?.hidden) renderCharacterRail({ revealActive: false });
+      else updateCastRailCounter();
+    } else if (key === 'castFavoritesOnly') {
+      castFavoritesOnly = Storage.read(FAVORITES_ONLY_STORE, false) === true;
+      syncCastFavoritesUi();
+      if (!$('#castDrawer')?.hidden) renderCharacterRail({ revealActive: false, resetScroll: true });
+      else updateCastRailCounter();
     } else if (key === 'scale') {
       setScale(Number(Storage.read('scale', state.scale)) || state.scale);
     } else if (key === 'fontScale') {
@@ -4665,7 +6027,16 @@ function bindWallpaperControls() {
     } else if (key === 'voiceLang') {
       void setVoiceLanguage(Storage.read('voiceLang', state.voiceLang));
     } else if (key === 'proactive') {
+      // 旧版本的开关键：读到就迁到 petProactive，免得老用户关掉的开关又弹回来。
       stageChat?.setProactive?.({ enabled: Storage.read('proactive', true) !== false });
+    } else if (key === 'petProactive') {
+      // 开关和间隔都存在这一个键里；桌宠窗口改了这里跟着重排。
+      const next = Storage.read('petProactive', {}) || {};
+      const interval = Number(next.intervalMinutes ?? next.minMinutes);
+      stageChat?.setProactive?.({
+        enabled: next.enabled !== false,
+        ...(Number.isFinite(interval) ? { intervalMinutes: interval } : {}),
+      });
     } else if (key === 'uiScaleMode' || key === 'uiScale') {
       // 独立设置窗里改了界面缩放：主进程会把倍率广播过来，这里只需同步本地状态。
       state.uiScaleMode = normalizeUiScaleMode(Storage.read('uiScaleMode', state.uiScaleMode));
@@ -4688,7 +6059,7 @@ function bindWallpaperControls() {
       return (state.playlists || []).map((playlist) => ({
         id: playlist.id,
         name: playlist.name,
-        count: playlist.songs?.length || 0,
+        count: playlistEntryCount(playlist),
       }));
     }
     if (message.type === 'playlist-songs') {
@@ -4723,8 +6094,8 @@ function bindWallpaperControls() {
       if (!song) return;
       const playlist = playlistId ? playlistById(playlistId) : null;
       if (playlist) {
-        const index = playlistSongs(playlist)
-          .findIndex((item) => String(item.number) === String(number));
+        // 混排歌单要按条目位置起播，不能用"第几首角色曲"。
+        const index = (playlist.items || []).indexOf(charEntry(Number(number)));
         playPlaylist(playlist, Math.max(0, index));
       } else {
         playSongEntry(song, { autoplay: true, queue: null });
@@ -5047,9 +6418,8 @@ function bindPlaylists() {
   });
   $('#playlistPickForm')?.addEventListener('submit', (event) => {
     event.preventDefault();
-    const number = Number(state.playlistPickSong);
     const input = $('#playlistPickName');
-    const playlist = createPlaylist(input?.value || '', [number]);
+    const playlist = createPlaylistWithPickerToken(input?.value || '');
     if (!playlist) {
       toast('先给新歌单起个名字。', 1800);
       input?.focus({ preventScroll: true });
@@ -5061,6 +6431,7 @@ function bindPlaylists() {
     state.playlistAdding = '';
     Storage.write(PLAYLIST_ACTIVE_STORE, playlist.id);
     renderSongsPage();
+    renderLocalMedia();
     toast(`已新建「${playlist.name}」并加入这一首`, 2400);
   });
 }
@@ -5068,7 +6439,7 @@ function bindPlaylists() {
 function bindEvents() {
   document.addEventListener('click', (event) => {
     if (!$('#castDrawer')?.hidden && !event.target.closest('#castDrawer, #btnCast')) closeCastDrawer();
-    if (!event.target.closest('#playerPanel, #playerbar')) setPlayerOpen(false);
+    if (!event.target.closest('#playerPanel, #playerbar, #nowQueuePanel, #btnNowQueue')) setPlayerOpen(false);
     const route = event.target.closest('[data-route]');
     if (route && !route.closest('.sheet')) {
       routeTo(route.dataset.route);
@@ -5114,6 +6485,30 @@ function bindEvents() {
       handleSongAdd(Number(songAdd.dataset.songAdd));
       return;
     }
+    if (event.target.closest('[data-playlist-empty-add]')) {
+      $('#btnPlaylistAddSongs')?.click();
+      return;
+    }
+    const localAdd = event.target.closest('[data-local-add]');
+    if (localAdd) {
+      handleTrackAdd(localAdd.dataset.localAdd);
+      return;
+    }
+    // 歌单里的本地曲目行（混排列表）：单击只选中，双击播放。
+    const localCard = event.target.closest('.song-card[data-local-song]');
+    if (localCard) {
+      if (Date.now() < suppressSongClickUntil) return;
+      const playlist = currentPlaylist();
+      const addingTo = playlistById(state.playlistAdding);
+      if (playlist && !addingTo) {
+        selectedSongNumber = '';
+        updateSongSelection();
+      } else {
+        const track = localTracks.find((item) => String(item.id) === localCard.dataset.localSong);
+        if (track) void playLocalTrack(track, localTracks);
+      }
+      return;
+    }
     const songCard = event.target.closest('.song-card[data-song]');
     if (songCard) {
       if (event.target.closest('.song-tool')) return;
@@ -5133,34 +6528,49 @@ function bindEvents() {
     }
   });
 
-  // 歌单视图：双击播放整张歌单，并在当前曲目处入队。
+  // 歌单视图：双击播放整张歌单，并从这一条开始（角色曲 / 本地曲目都算）。
   document.addEventListener('dblclick', (event) => {
     if (Date.now() < suppressSongClickUntil) return;
-    const card = event.target.closest?.('.song-card[data-song]');
-    if (!card) return;
     const playlist = currentPlaylist();
     if (!playlist || playlistById(state.playlistAdding)) return;
-    const songs = playlistSongs(playlist);
-    const index = songs.findIndex((item) => String(item.number) === String(card.dataset.song));
+    const localCard = event.target.closest?.('.song-card[data-local-song]');
+    const charCard = event.target.closest?.('.song-card[data-song]');
+    if (!localCard && !charCard) return;
+    const token = localCard
+      ? localEntry(localCard.dataset.localSong)
+      : charEntry(Number(charCard.dataset.song));
+    const index = (playlist.items || []).indexOf(token);
     if (index < 0) return;
-    selectedSongNumber = String(card.dataset.song);
-    updateSongSelection();
+    if (charCard) {
+      selectedSongNumber = String(charCard.dataset.song);
+      updateSongSelection();
+    }
     playPlaylist(playlist, index);
   });
 
   // 歌曲行是 role="button" 的 <article>，键盘要能回车/空格播放。
   document.addEventListener('keydown', (event) => {
     if (event.code !== 'Enter' && event.code !== 'Space') return;
+    const localCard = event.target.closest?.('.song-card[data-local-song]');
     const card = event.target.closest?.('.song-card[data-song]');
-    if (!card || event.target.closest('.song-tool')) return;
+    if ((!localCard && !card) || event.target.closest('.song-tool')) return;
     event.preventDefault();
-    const song = state.songByNumber.get(String(card.dataset.song));
-    if (!song) return;
     const playlist = currentPlaylist();
     const addingTo = playlistById(state.playlistAdding);
+    if (localCard) {
+      if (playlist && !addingTo) {
+        const index = (playlist.items || []).indexOf(localEntry(localCard.dataset.localSong));
+        if (index >= 0) playPlaylist(playlist, index);
+        return;
+      }
+      const track = localTracks.find((item) => String(item.id) === localCard.dataset.localSong);
+      if (track) void playLocalTrack(track, localTracks);
+      return;
+    }
+    const song = state.songByNumber.get(String(card.dataset.song));
+    if (!song) return;
     if (playlist && !addingTo) {
-      const songs = playlistSongs(playlist);
-      const index = songs.findIndex((item) => String(item.number) === String(song.number));
+      const index = (playlist.items || []).indexOf(charEntry(song.number));
       playPlaylist(playlist, Math.max(0, index));
     } else {
       playSongEntry(song, { autoplay: true, queue: null });
@@ -5324,7 +6734,7 @@ function bindEvents() {
       if (!song) return;
       const playlist = message.playlistId ? playlistById(String(message.playlistId)) : null;
       if (playlist) {
-        const index = playlistSongs(playlist).findIndex((item) => String(item.number) === String(song.number));
+        const index = (playlist.items || []).indexOf(charEntry(Number(song.number)));
         playPlaylist(playlist, Math.max(0, index));
       } else if (type === 'play-all') {
         playSongEntry(song, { autoplay: true, queue: state.songs.map((item) => Number(item.number)) });
@@ -5340,6 +6750,7 @@ function bindEvents() {
   $('#btnPlayerLyrics')?.addEventListener('click', openLyricsEditor);
   bindLocalMedia();
   bindPlaylists();
+  bindNowQueue();
   bindStyleControls();
   bindSongInteractions();
   $('#btnPoem')?.addEventListener('click', () => openPoem());
@@ -5347,6 +6758,19 @@ function bindEvents() {
   $('#btnCast')?.addEventListener('click', () => toggleCastDrawer());
   $('#btnCastClose')?.addEventListener('click', () => { closeCastDrawer(); $('#btnStageActions')?.focus(); });
   $('#castSearch')?.addEventListener('input', renderCharacterRail);
+  // 收藏：列表里每颗 ★ 单独切换（不冒泡到换人逻辑），头部那颗切换"只看收藏"。
+  $('#characterRail')?.addEventListener('click', (event) => {
+    const star = event.target.closest('[data-fav-character]');
+    if (!star) return;
+    event.preventDefault();
+    event.stopPropagation();
+    toggleFavoriteCharacter(star.dataset.favCharacter, star);
+  });
+  $('#btnCastFavOnly')?.addEventListener('click', (event) => {
+    event.stopPropagation();
+    setCastFavoritesOnly(!castFavoritesOnly);
+  });
+  syncCastFavoritesUi();
   $('#btnMotionPreview')?.addEventListener('click', openMotionPreview);
   $('#motionList')?.addEventListener('click', async (event) => {
     const button = event.target.closest('[data-motion]');
@@ -5431,6 +6855,12 @@ function bindEvents() {
     });
   }
   $('#btnStageExpand')?.addEventListener('click', () => toggleBare());
+  // 封面播放面板 / 字幕左封面：同一个按钮，按当前歌词显示方式决定画哪块。
+  $('#btnCoverMode')?.addEventListener('click', () => toggleCoverMode());
+  $('#btnStageLive2d')?.addEventListener('click', () => toggleStageLive2d());
+  // 封面面板里的歌词也要能拖动浏览（和右侧那份同样的跟随策略）。
+  bindLyricBrowse($('#coverModeScroll'), () => state.activeLyric);
+  applyStageLayout();
   $('#theatreFrame')?.addEventListener('dblclick', (event) => {
     if (!event.target.closest('button, a, [role=button], #stageActions, #stageLyrics, #castDrawer')) toggleBare();
   });
@@ -5478,6 +6908,12 @@ function bindEvents() {
         else if (key === 'memoryLang') state.memoryLang = value;
         else if (key === 'voiceLang') void setVoiceLanguage(value);
         else if (key === 'proactive') stageChat?.setProactive?.({ enabled: value });
+        else if (key === 'proactiveInterval') stageChat?.setProactive?.({ intervalMinutes: value });
+        else if (key === 'coverMode') setCoverMode(value);
+        else if (key === 'stageLive2d') setStageLive2d(value);
+        else if (key === 'backdropClarity') setBackdropClarity(value);
+        else if (key === 'backdropSlideshow') setBackdropSlideshow(value);
+        else if (key === 'backdropInterval') setBackdropInterval(value);
         else if (key === 'characterMusicBound') {
           state.characterMusicBound = value;
           if (value) {
@@ -5512,6 +6948,20 @@ function bindEvents() {
       },
     });
   }
+
+  // 自定义背景：选图 / 恢复默认 / 缩略图列表（设置面板里的按钮与图墙）。
+  document.addEventListener('click', (event) => {
+    if (event.target.closest('[data-backdrop-import]')) { void pickBackdropFile(); return; }
+    if (event.target.closest('[data-backdrop-clear]')) { clearBackdrop(); }
+  });
+  refreshBackdropSettings();
+  void applyBackdrop();
+  // 开机就按上次的设置在后台转起来（多张图才会真的启动）。
+  applyBackdropSlideshow();
+  // 从后台回到前台时补一拍：定时器在后台被跳过的那些不会攒着补，这里让它接着转。
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && readSlideshow()) applyBackdropSlideshow();
+  });
 
   $('#archiveSearch')?.addEventListener('input', (event) => {
     state.archiveQuery = event.target.value;
@@ -5639,6 +7089,17 @@ function handleGlobalKey(event) {
     toggleBare();
     return;
   }
+  // C 切封面面板；L 切立绘显示。都在舞台/壁纸上才有意义。
+  if (event.code === 'KeyC' && $('#memoryTheater')?.hidden) {
+    event.preventDefault();
+    if (!event.repeat) toggleCoverMode();
+    return;
+  }
+  if (event.code === 'KeyL' && $('#memoryTheater')?.hidden) {
+    event.preventDefault();
+    if (!event.repeat) toggleStageLive2d();
+    return;
+  }
   if (event.code === 'Space' && !event.target.closest?.('button, a, [role="button"]') && $('#memoryTheater')?.hidden) {
     if (!$$('.sheet').some((sheet) => !sheet.hidden)) {
       event.preventDefault();
@@ -5732,6 +7193,8 @@ function applyBootstrap(bootstrap, { preserveView = false } = {}) {
     art: character.hasModel ? (normalizeAssetPath(character.art) || `/assets/memento/art/${character.id}.png`) : '',
   }));
   mergeCharacters();
+  // 资料库换过之后收藏里可能留着不存在的 id，先清一遍，计数才和列表一致。
+  pruneFavoriteCharacters();
   const songManifest = bootstrap.songs?.songs || {};
   state.songs = Object.values(songManifest)
     .filter((song) => song && song.number != null)
@@ -5747,13 +7210,20 @@ function applyBootstrap(bootstrap, { preserveView = false } = {}) {
     lyricBook.overrides = bootstrap.lyrics?.songs || lyricBook.overrides;
     lyricBook.cache.clear();
   }
-  // 曲库变化时把歌单里已经不存在的编号清掉，再确认当前选中的歌单还在。
+  // 曲库变化时把歌单里已经不存在的条目清掉，再确认当前选中的歌单还在。
+  // 本地曲目这一侧先不动：IndexedDB 索引是异步读的，prunePlaylistEntries 会在那之后补一次。
   if (state.playlists.length) {
     let changed = false;
     for (const playlist of state.playlists) {
-      const before = playlist.songs.length;
-      playlist.songs = playlist.songs.filter((number) => state.songByNumber.has(String(number)));
-      if (playlist.songs.length !== before) changed = true;
+      const before = (playlist.items || []).length;
+      const kept = (playlist.items || []).filter((token) => (
+        entryKindOf(token) === ENTRY_LOCAL ? true : state.songByNumber.has(entryIdOf(token))
+      ));
+      if (kept.length !== before) {
+        playlist.items = kept;
+        playlist.songs = charNumbersOf(kept);
+        changed = true;
+      }
     }
     if (changed) savePlaylists();
   }
@@ -5798,6 +7268,7 @@ async function boot() {
   state.assetAudit = bootstrap.audit || null;
   lyricBook = new LyricBook(bootstrap);
   initAudio();
+  watchPlaybackEnd();
   applyBootstrap(bootstrap);
   mark('anemone:applied');
   // Wallpaper state is needed before the first route; the stage effect layer
@@ -5960,6 +7431,10 @@ async function boot() {
     playSongEntry(song);
   };
   window.anemone?.pet?.onSong?.(playPetSong);
+  // 歌单里可能收着本地曲目：索引读进来，歌单视图才不会把条目当成失效。
+  // 顺手把只有 songs 数组的老歌单升级成条目模型。
+  migratePlaylists();
+  void primeLocalTracks();
   window.addEventListener('storage', (event) => {
     if (event.key !== 'anemone.petSong' || !event.newValue) return;
     try { playPetSong(JSON.parse(event.newValue)); } catch { /* invalid storage event */ }
@@ -6004,6 +7479,9 @@ window.__anemone = {
   playOnlineTrack,
   openLocalMedia,
   get actor() { return stageActor; },
+  // 当前真正在放的是哪条线（在线 / 本地文件 / 曲库）以及它的封面信息，
+  // 排查"封面不跟着换"时直接读这里。
+  get nowPlaying() { return nowPlayingInfo(); },
   get stageFx() { return stageFx; },
   get audio() { return audio; },
   get memoryTheater() { return memoryTheater; },
@@ -6015,6 +7493,14 @@ window.__anemone = {
   get localMedia() { return LocalMedia; },
   get lyricBook() { return lyricBook; },
   get editor() { return editor; },
+  // 歌单内部状态：自测脚本与手写运维脚本都要看一眼条目队列有没有解析对。
+  get playlists() { return state.playlists; },
+  get mix() { return state.mix; },
+  playlistEntries,
+  playlistPlayableTokens,
+  startMixPlayback,
+  playMixAt,
+  stepMixPlayback,
 };
 
 boot().catch((error) => {
@@ -6023,3 +7509,4 @@ boot().catch((error) => {
   const log = $('#bootLog');
   if (log) log.textContent = `启动失败：${error.message}`;
 });
+

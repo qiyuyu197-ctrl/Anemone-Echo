@@ -247,6 +247,12 @@ export class Live2DActor {
     this.lastBusyAt = performance.now();
     this.idleFps = 50;
     this.coverFps = 0;
+    /** 当前已生效的目标帧率 / 上次切换时刻（见 applyIdleFps 的迟滞说明）。 */
+    this.fpsTarget = 0;
+    this.fpsChangedAt = 0;
+    /** 纯特效部件（EF_Front / EF_Weapon / EF_Back …）的稳定器状态，见 collectEffectParts。 */
+    this.effectParts = [];
+    this.effectCore = null;
     /**
      * 静止冻结：桌面壁纸层每帧都要和图标层重新合成，1920×1080 的透明画面
      * 一秒合成几十次，是整台机器上最不值的那份开销。所以长时间没人碰她时
@@ -277,6 +283,23 @@ export class Live2DActor {
       'ef_b_black',
     ]);
     this.onTap = null;
+    /**
+     * 动作交叉淡入淡出的"收尾"定时器（键 = 动作实例，见 scheduleFadeSettle）。
+     *
+     * MementoMori 的 MyPage 动作把背景装饰（落叶 / 树影 / 地面）的可见度绑在一对
+     * 互相反向的锯齿波参数上：参数从 +30 扫到 −30，而部件只在参数靠近 0 时可见。
+     * 引擎在**循环回到起点**时会用同一个淡入值再插值一次，那一小段正好穿过可见
+     * 区间 —— 桌面上看到的就是背景整块闪一下（实测每 8 秒一次，主页和壁纸都有，
+     * 与放歌、切动作都无关）。所以过渡结束之后把 fade 归零：循环接缝直接跳变，
+     * 中途那些"可见"的中间值一帧都不会被画出来。
+     */
+    this.fadeSettleTimers = new WeakMap();
+    /** 上一次真正下发的渲染尺寸（避免 fit() 每次都调 renderer.resize 把画布清空）。 */
+    this.appliedSizeKey = '';
+    this.contextLost = false;
+    this._onContextLost = null;
+    this._onContextRestored = null;
+    this._onVisibility = null;
     this._tapStart = null;
     this._hostPointerDown = (event) => {
       // 只有左键才是"点她"的候选；右键会在 pointerdown 后不产生 click，
@@ -361,11 +384,16 @@ export class Live2DActor {
      * 肉眼看就是一顿一顿。取 144.9 的整数分之一（72.45 / 48.3 / 29.0 …）才均匀。
      */
     app.ticker.maxFPS = this.paceFps(this.maxFPS);
+    // 记下来：applyIdleFps 靠它判断"档位是否真的变了"，避免重复写 maxFPS。
+    this.fpsTarget = app.ticker.maxFPS;
+    this.fpsChangedAt = performance.now();
     this.renderEveryN = 1;
     app.canvas.className = 'anemone-live2d-canvas';
     app.canvas.setAttribute('aria-hidden', 'true');
     this.host.append(app.canvas);
     this.app = app;
+    this.appliedSizeKey = '';
+    this.attachContextGuards(app);
     this.resizeObserver = new ResizeObserver(() => this.scheduleFit());
     this.resizeObserver.observe(this.host);
     this.host.addEventListener('pointerdown', this._hostPointerDown, { passive: true });
@@ -391,9 +419,40 @@ export class Live2DActor {
     if (Math.abs((app.renderer.resolution || 1) - next) < 0.01) return;
     try {
       app.renderer.resolution = next;
-      app.renderer.resize(this.host.clientWidth || 1, this.host.clientHeight || 1);
+      // 倍率变了，之前记下的尺寸键就失效了，下一次 fit() 必须真的重新下发尺寸。
+      this.appliedSizeKey = '';
       this.fit();
     } catch { /* renderer 还没准备好 */ }
+  }
+
+  /**
+   * WebGL 上下文丢失 / 恢复，以及窗口重新可见。
+   *
+   * 透明窗口挂在桌面层上时，显卡驱动重置（换分辨率、睡眠唤醒、显存回收）会让
+   * 上下文短暂丢失：这段时间画布是一张空贴图，桌面会"闪"出底下的东西。
+   * 这里接管默认行为，恢复后立刻按当前尺寸重画一帧，不等下一次 ticker 心跳。
+   */
+  attachContextGuards(app) {
+    const canvas = app?.canvas;
+    if (!canvas || typeof canvas.addEventListener !== 'function') return;
+    this._onContextLost = (event) => {
+      event.preventDefault();
+      this.contextLost = true;
+    };
+    this._onContextRestored = () => {
+      this.contextLost = false;
+      this.appliedSizeKey = '';
+      try { this.fit(); } catch { /* model may be gone */ }
+      try { this.app?.render(); } catch { /* renderer not ready */ }
+    };
+    this._onVisibility = () => {
+      if (document.hidden || this.contextLost) return;
+      // 重新可见时 Chromium 可能已经丢掉了画布内容，补一帧。
+      try { if (this.frozenNow) this.app?.render(); } catch { /* noop */ }
+    };
+    canvas.addEventListener('webglcontextlost', this._onContextLost, false);
+    canvas.addEventListener('webglcontextrestored', this._onContextRestored, false);
+    document.addEventListener('visibilitychange', this._onVisibility);
   }
 
   setActive(active) {
@@ -658,8 +717,29 @@ export class Live2DActor {
     if (!this.app || !this.model) return;
     const width = Math.max(1, this.host.clientWidth);
     const height = Math.max(1, this.host.clientHeight);
-    if (this.app.renderer.width !== width || this.app.renderer.height !== height) {
-      try { this.app.renderer.resize(width, height); } catch { /* retry next frame */ }
+    /**
+     * 只在"真实尺寸"变化时才下发 resize，并且下发之后立刻补一帧。
+     *
+     * 两个坑：
+     * 1. 以前拿 `renderer.width`（它是逻辑尺寸 = 像素 / resolution）和 CSS 尺寸比，
+     *    壁纸档位的 resolution 是 0.85，1254 × 0.85 再除回来是 1254.1176，
+     *    永远不等于 1254 —— 于是每次 fit() 都白调一次 resize。
+     * 2. renderer.resize() 会重建交换链 / 把画布清空。如果这次 resize 发生在
+     *    ticker 已经画完这一帧之后（ResizeObserver → rAF 正是这个时序），
+     *    合成器拿到的就是一张刚被清空的画布：屏幕上闪一下空白，下一帧才回来。
+     *    所以 resize 之后必须在同一个任务里再画一帧。
+     */
+    const resolution = Math.max(0.1, Number(this.app.renderer.resolution) || 1);
+    const sizeKey = `${width}|${height}|${Math.round(resolution * 1000)}`;
+    if (this.appliedSizeKey !== sizeKey) {
+      this.appliedSizeKey = sizeKey;
+      try {
+        this.app.renderer.resize(width, height);
+        this.app.render();
+      } catch {
+        // 尺寸没下发成功就别记账，下一次 fit() 再试。
+        this.appliedSizeKey = '';
+      }
     }
     // The Memory stage uses the game's own Memory layout (position / scale /
     // rotation), which is authored to leave the left third free for captions.
@@ -986,6 +1066,9 @@ export class Live2DActor {
     this.backdropPartOriginals = null;
     this.installOverlay(model);
     this.hideBackdropDrawables();
+    this.effectCore = null;
+    this.effectParts = [];
+    this.collectEffectParts();
     model.internalModel?.on?.('afterMotionUpdate', () => {
       if (model !== this.model) return;
       this.hideBackdropDrawables();
@@ -1096,7 +1179,13 @@ export class Live2DActor {
     if (epoch !== this.layerEpoch || manager !== this.parallelManagers()[index]) return false;
     // Layers use the fade the game authored for that motion (0.2–0.3 s).
     const seconds = Number.isFinite(fade) ? fade : this.fadeFor(group)[0];
-    this.applyMotionFade(group, 0, [seconds, seconds]);
+    /**
+     * 注意：fade 必须设在**这一层自己的**动作实例上。
+     * 以前走 applyMotionFade(group, 0, …)，它查的是主管理器的 motionGroups——
+     * 并行层各自缓存实例，那一份永远没被设过 fade，于是循环回到起点时用的是
+     * 模型自带的 FadeInTime，把背景装饰那对锯齿波参数一路插过去（背景闪一下）。
+     */
+    this.applyLayerMotionFade(manager, group, seconds);
     try { manager.state?.reset?.(); } catch { /* optional */ }
     try {
       const started = await manager.startMotion(group, 0, 3, { loop: true, ignoreParamIds: ignore });
@@ -1105,6 +1194,24 @@ export class Live2DActor {
       console.warn(`[live2d] layer ${group}`, error);
       return false;
     }
+  }
+
+  /** 在某个并行层的动作实例上设 fade，并在过渡结束后归零（见 scheduleFadeSettle）。 */
+  applyLayerMotionFade(manager, group, seconds) {
+    const value = Number.isFinite(seconds) ? seconds : this.fadeFor(group)[0];
+    let motion = null;
+    try { motion = manager?.manager?.motionGroups?.[group]?.[0] || null; } catch { motion = null; }
+    if (!motion) {
+      // 层实例拿不到就退回主管理器的缓存（两者通常共享同一份 URL 缓存）。
+      this.applyMotionFade(group, 0, [value, value]);
+      return;
+    }
+    try {
+      motion.setFadeInTime?.(value);
+      motion.setFadeOutTime?.(value);
+      motion.setLoopFadeIn?.(false);
+    } catch { /* motion instance shapes differ */ }
+    this.scheduleFadeSettle(motion, value);
   }
 
   /** Parameter ids animated by a motion group (needs the motion to be loaded). */
@@ -1187,6 +1294,9 @@ export class Live2DActor {
     if (!next || next === this.homeLayerGroup) return;
     const epoch = this.layerEpoch;
     const index = this.layerIndex.home;
+    // 交叉淡入保持 0.8s：实测把它改成瞬切反而更糟（新循环的锯齿波参数会一次性
+    // 跳到起点值，背景直接亮一下）。真正要压的是"循环回到起点时再插值一次"，
+    // 那件事由 applyMotionFade 里的 scheduleFadeSettle 负责。
     if (index >= 0 && await this.startLayer(index, next, { fade: 0.8 })) this.homeLayerGroup = next;
     if (epoch === this.layerEpoch) this.scheduleLayerRotation();
   }
@@ -1197,7 +1307,30 @@ export class Live2DActor {
     try {
       if (typeof motion.setFadeInTime === 'function') motion.setFadeInTime(fadeIn);
       if (typeof motion.setFadeOutTime === 'function') motion.setFadeOutTime(fadeOut);
+      // 循环回到起点时不要再拿这个 fade 插值一次（见构造函数里的说明）。
+      if (typeof motion.setLoopFadeIn === 'function') motion.setLoopFadeIn(false);
     } catch { /* motion instance shapes differ between runtime builds */ }
+    this.scheduleFadeSettle(motion, Math.max(Number(fadeIn) || 0, Number(fadeOut) || 0));
+  }
+
+  /**
+   * 过渡用的 fade 只在这一轮切换里有意义：等它跑完就把这个动作实例的 fade 归零。
+   * 动作实例是按 group 缓存复用的，不清掉的话每次循环回起点都会重新插值一遍。
+   */
+  scheduleFadeSettle(motion, seconds) {
+    if (!motion?.setFadeInTime || !this.fadeSettleTimers) return;
+    const pending = this.fadeSettleTimers.get(motion);
+    if (pending) clearTimeout(pending);
+    const delay = Math.max(0, (Number(seconds) || 0) * 1000) + 140;
+    const timer = setTimeout(() => {
+      this.fadeSettleTimers.delete(motion);
+      try {
+        motion.setFadeInTime(0);
+        if (typeof motion.setFadeOutTime === 'function') motion.setFadeOutTime(0);
+      } catch { /* motion may be released */ }
+    }, delay);
+    timer.unref?.();
+    this.fadeSettleTimers.set(motion, timer);
   }
 
   fadeFor(group) {
@@ -1807,6 +1940,106 @@ export class Live2DActor {
     this.backdropPartOriginals = null;
   }
 
+  /**
+   * 找出"纯特效部件"：整个部件里所有 drawable 都以 EF_ 开头（EF_Front / EF_Weapon /
+   * EF_Back / Skill_EF_G …）。它们不是她身体的一部分，而是模型里烤着的场景特效，
+   * 游戏里只在技能演出时露出来。
+   *
+   * 这些部件的可见度绑在动作曲线上、并且是"整块"翻转的：实测 CHR_000002 的
+   * EF_Front 一次有 68~80 个 drawable 同时从 0 跳到 0.9（moya 雾气、Wp_ 武器光效），
+   * 一帧就整片亮起来 —— 那就是肉眼看到的"背景闪一下"。
+   *
+   * 注意：必须按**父部件**分组，不能只按名字前缀猜。这些层里有大量 `_1` 副本
+   * （EF_F_LU3_1、EF_Wp_A2_1 …），按名字挑会漏掉一半，剩下的照样闪。
+   */
+  collectEffectParts() {
+    const core = this.model?.internalModel?.coreModel;
+    this.effectCore = core || null;
+    this.effectParts = [];
+    this.patchCoreUpdate(core);
+    if (!core?.getDrawableCount || !core?.getPartCount) return;
+    const nameOf = (raw) => String(raw?.getString?.()?.s || raw?._id?.s || raw || '');
+    const partCount = Number(core.getPartCount()) || 0;
+    const drawableCount = Number(core.getDrawableCount()) || 0;
+    const partIsEffect = new Map();
+    for (let part = 0; part < partCount; part += 1) {
+      let id = '';
+      try { id = nameOf(core.getPartId(part)); } catch { id = ''; }
+      // Skill_EF_G 这类也是纯特效（技能光效），一并算进来。
+      partIsEffect.set(part, /^EF_/i.test(id) || /^Skill_EF/i.test(id));
+    }
+    const buckets = new Map();
+    for (let index = 0; index < drawableCount; index += 1) {
+      let part = -1;
+      try { part = Number(core.getDrawableParentPartIndex(index)); } catch { part = -1; }
+      if (part < 0 || !partIsEffect.get(part)) continue;
+      let bucket = buckets.get(part);
+      if (!bucket) {
+        bucket = { part, members: [], snapshot: null, drawnMean: null, heldFrames: 0 };
+        buckets.set(part, bucket);
+      }
+      bucket.members.push(index);
+    }
+    // 少于 2 个 drawable 的部件不参与：单个 drawable 的变化通常是有意的细节动作。
+    this.effectParts = [...buckets.values()].filter((bucket) => bucket.members.length >= 2);
+  }
+
+  /**
+   * 在 `coreModel.update()` 之后压制特效部件的整块突跳。
+   *
+   * 必须挂在 update 之后：drawable 的可见度每帧都由参数重新算出来，写在 update
+   * 之前的任何值都会被覆盖（beforeModelUpdate / afterMotionUpdate 都拦不住）。
+   * update 之后到渲染之间是唯一能改它的窗口。
+   */
+  patchCoreUpdate(core) {
+    if (!core || typeof core.update !== 'function' || core.__anemoneEffectGuard) return;
+    const original = core.update.bind(core);
+    core.update = (...args) => {
+      const result = original(...args);
+      try { this.stabilizeEffectParts(); } catch { /* model may be closing */ }
+      return result;
+    };
+    core.__anemoneEffectGuard = true;
+  }
+
+  /**
+   * 逐帧给特效部件的可见度**限速**。
+   *
+   * 为什么不做"按住再释放"：上一版是发现突跳就把整块钉在上一帧值、8 帧后再放开。
+   * 实测这本身会制造新的闪 —— 放开那一帧把累积的差值一次性倒出来，跨度比原来的
+   * 突跳还大（真实应用里局部跳变从 4.67 涨到 29.03）。
+   *
+   * 现在的做法是纯粹的限速：每个成员每帧最多变化 MAX_STEP。突跳会被摊成几帧的
+   * 平滑过渡，永远不存在"攒着一起放"的那一下。动作本身的渐变每帧本来就小于
+   * MAX_STEP，完全不受影响。
+   */
+  stabilizeEffectParts() {
+    // 运行时可关：用 __anemoneEffectGuard = false 做 A/B 对照测量，不影响正常使用。
+    if (typeof window !== 'undefined' && window.__anemoneEffectGuard === false) return;
+    const core = this.model?.internalModel?.coreModel;
+    if (!core || core !== this.effectCore || !this.effectParts.length) return;
+    const data = core._model?.drawables;
+    if (!data?.opacities) return;
+    // 每帧最多走 0.10：60fps 下 0.6 的满幅翻转约 6 帧（100ms）走完。
+    // 实测依据（真实 Electron、四只角色、同进程 A/B）：0.10 把整块翻转从 70 次降到 11 次；
+    // 收紧到 0.06 反而升到 20 次 —— 限制太严会让"被压住的差值"越积越多，
+    // 松手那一刻又成一次跳。0.10 是实测的均衡点。
+    const MAX_STEP = 0.10;
+    for (const entry of this.effectParts) {
+      const count = entry.members.length;
+      if (!entry.snapshot || entry.snapshot.length !== count) entry.snapshot = new Float32Array(count);
+      for (let k = 0; k < count; k += 1) {
+        const index = entry.members[k];
+        const value = Number(data.opacities[index]) || 0;
+        const previous = entry.snapshot[k];
+        const delta = value - previous;
+        if (delta > MAX_STEP) data.opacities[index] = previous + MAX_STEP;
+        else if (delta < -MAX_STEP) data.opacities[index] = previous - MAX_STEP;
+        entry.snapshot[k] = Number(data.opacities[index]) || 0;
+      }
+    }
+  }
+
   hideBackdropDrawables() {
     const core = this.model?.internalModel?.coreModel;
     const data = core?._model?.drawables;
@@ -2020,7 +2253,8 @@ export class Live2DActor {
   shouldFreeze(now = performance.now()) {
     if (!this.active || !this.app) return false;
     if (!this.freezeAfterMs) return false;
-    if (this.frozenNow) return true;
+    // 注意：这里**不能**因为 frozenNow 就直接返回 true。
+    // 否则看门狗永远认为"该冻着"，放歌、点她、切动作都解不开冻。
     if (this.coverFps) return false;          // 已被遮挡降帧接管，别再叠一层
     if (this.audioActive) return false;       // 正在出声：口型要跟着动
     if (this.playingProbe?.()) return false;  // 正在放歌：同样要动
@@ -2035,6 +2269,9 @@ export class Live2DActor {
   freeze() {
     if (this.frozenNow || !this.app) return;
     this.frozenNow = true;
+    // 停 ticker 之前先把这个状态画出来：停帧之后屏幕上留的就是这一帧，
+    // 绝不能让合成器停在"刚清空、还没画"的那一帧上。
+    try { this.app.render(); } catch { /* renderer not ready */ }
     try { this.app.ticker.stop(); } catch { /* not ready */ }
     this.startFreezeWatchdog();
   }
@@ -2043,7 +2280,14 @@ export class Live2DActor {
     if (!this.frozenNow) return;
     this.frozenNow = false;
     this.stopFreezeWatchdog();
-    try { if (this.active && this.app) this.app.ticker.start(); } catch { /* not ready */ }
+    try {
+      if (this.active && this.app) {
+        this.app.ticker.start();
+        // 解冻后的第一帧立刻补上，别等 ticker 的下一个节拍——否则屏幕上会先
+        // 空一帧（这张画布在冻结期间可能已经被合成器回收）。
+        this.app.render();
+      }
+    } catch { /* not ready */ }
   }
 
   /**
@@ -2089,6 +2333,27 @@ export class Live2DActor {
     // 被别的窗口盖住时（coverFps 有值）优先降到最低，用户反正看不见。
     // 帧率吸附到刷新率的整数分频，出帧才均匀（见 initRenderer 里的说明）。
     const target = this.paceFps(this.coverFps || (idle ? this.idleFps : this.maxFPS));
+    /**
+     * 只有"档位真的变了"才写 maxFPS。
+     *
+     * Pixi 的 Ticker 在 maxFPS 变化时会重算节流相位：`currentTime - (delta % minElapsedMS)`
+     * 那一项一变，下一次 tick 的 delta 就被放大或吞掉一帧。实测抖动模式下帧间隔
+     * p90 = 143ms、最大 175ms（正常 ~44ms），观感就是背景一顿一亮。
+     *
+     * 所以：
+     *   1. 目标帧率和当前一致时立刻返回，绝不重复赋值（以前是原地赋同一个值也照写）；
+     *   2. 加一个迟滞：满帧→低帧要等 idle 持续够久，低帧→满帧要真的有事发生，
+     *      避免在阈值附近来回抖（60↔30↔60 一次就够闪两下）。
+     */
+    if (target === this.fpsTarget) return;
+    const rising = target > this.fpsTarget;
+    const nowMs = Number(now) || 0;
+    // 往上跳（回到满帧）要有一点冷却：交互会连续触发 markBusy，别每一帧都升一次。
+    if (rising && nowMs - (this.fpsChangedAt || 0) < 320) return;
+    // 往下跳（降帧）也要有冷却，避免 idle 判定在临界点反复横跳。
+    if (!rising && nowMs - (this.fpsChangedAt || 0) < 900) return;
+    this.fpsTarget = target;
+    this.fpsChangedAt = nowMs;
     if (ticker.maxFPS !== target) ticker.maxFPS = target;
   }
 
@@ -2199,6 +2464,19 @@ export class Live2DActor {
     this.host.removeEventListener('pointermove', this._pointerMove);
     this.host.removeEventListener('pointerleave', this._pointerLeave);
     this.host.removeEventListener('click', this._hostClick);
+    const canvas = this.app?.canvas;
+    if (canvas && this._onContextLost) canvas.removeEventListener('webglcontextlost', this._onContextLost);
+    if (canvas && this._onContextRestored) canvas.removeEventListener('webglcontextrestored', this._onContextRestored);
+    if (this._onVisibility) document.removeEventListener('visibilitychange', this._onVisibility);
+    this._onContextLost = null;
+    this._onContextRestored = null;
+    this._onVisibility = null;
+    this.appliedSizeKey = '';
+    this.effectParts = [];
+    this.effectCore = null;
+    if (this.fadeSettleTimers) {
+      this.fadeSettleTimers = new WeakMap();
+    }
     const models = new Set([this.model, this.presentedModel]);
     this.model = null;
     this.presentedModel = null;

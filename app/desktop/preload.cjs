@@ -116,6 +116,22 @@ contextBridge.exposeInMainWorld('anemone', {
   app: {
     version: () => invoke('app:version'),
   },
+  updates: {
+    check: () => invoke('updates:check'),
+    pick: () => invoke('updates:pick'),
+    inspect: (file) => invoke('updates:inspect', String(file || '')),
+    download: (pkg) => invoke('updates:download', pkg && typeof pkg === 'object' ? pkg : {}),
+    apply: (file, options) => invoke('updates:apply', { file: String(file || ''), allowSame: options?.allowSame === true }),
+    relaunch: () => invoke('updates:relaunch'),
+    onProgress: (fn) => {
+      if (typeof fn !== 'function') return () => {};
+      const listener = (_event, progress) => {
+        try { fn(progress || {}); } catch { /* window gone */ }
+      };
+      ipcRenderer.on('updates:progress', listener);
+      return () => ipcRenderer.removeListener('updates:progress', listener);
+    },
+  },
   settings: {
     open: () => ipcRenderer.send('settings:open'),
     close: () => ipcRenderer.send('settings:close'),

@@ -140,6 +140,11 @@
           <span>主动搭话</span>
           <input type="checkbox" id="petProactive" class="pet-check" checked>
         </label>
+        <label class="pet-field">
+          <span>搭话间隔 <output id="petProactiveIntervalValue">22 分钟</output></span>
+          <input type="range" id="petProactiveInterval" min="1" max="180" step="1" value="22">
+        </label>
+        <p class="pet-sheet__note" id="petProactiveNote">安静这么久之后她会自己开口；点她、跟她说话都会重新计时。</p>
         <button type="button" class="pet-main-btn" id="petOpenMain">回到 Anemone Echo</button>
         <p class="pet-sheet__note">桌宠会跟随主播放器最近一次选择的角色。透明与置顶在桌面版中生效；浏览器窗口中会以纸面卡片显示。</p>
         </div>

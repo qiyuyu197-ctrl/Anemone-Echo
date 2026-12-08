@@ -2412,3 +2412,50 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: .9em; color
 
 
 /* Memory theatre visuals are fully replaced by styles/game-ui.css. */
+
+/* ═══════════════════════ 自定义背景 ═══════════════════════
+ *
+ * 自己导入的图铺在最底层（.world__custom），上面的纸纹 / 水彩雾 / 光斑照旧盖着，
+ * 所以换背景不会破坏这套纸面上的观感。
+ * 压实一层压暗渐变，保证白字和立绘在任何图上都读得清。
+ */
+.world__custom {
+  position: absolute;
+  inset: 0;
+  /* 图不再画在这一层上，而是画在下面两张 .world__custom-slide 上，
+     这样才能交叉淡入（一层没法同时既显示旧图又淡入新图）。 */
+  overflow: hidden;
+}
+.world__custom[hidden] { display: none; }
+/* 幻灯片的两张图：叠在一起，靠 opacity 交叉淡入 */
+.world__custom-slide {
+  position: absolute;
+  inset: 0;
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  opacity: 0;
+  will-change: opacity;
+  transition: opacity 1.2s var(--ease, ease);
+  pointer-events: none;
+}
+/* 系统开了「减少动态效果」时不做淡入，直接切 */
+@media (prefers-reduced-motion: reduce) {
+  .world__custom-slide { transition: none; }
+}
+/* 自定义背景之上压一层暖色薄雾 + 四边压暗，和默认水彩的调子对齐 */
+.world__custom::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(180deg, rgba(250, 244, 234, .34), rgba(250, 244, 234, .1) 38%, rgba(48, 33, 28, .18)),
+    radial-gradient(88% 82% at 50% 44%, transparent 52%, rgba(52, 36, 30, .24) 100%);
+  pointer-events: none;
+}
+/* 有自定义背景时，把默认那张水彩插画和光斑压到很淡（不删，换人过渡还要用） */
+body.has-custom-backdrop .world__artwrap { opacity: .18; }
+body.has-custom-backdrop .world__bokeh { opacity: .5; }
+body.has-custom-backdrop .world__mist { opacity: .08; }
+body.has-custom-backdrop .world__clouds { opacity: .35; }
+body.has-custom-backdrop .world__rays { opacity: .16; }

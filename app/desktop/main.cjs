@@ -27,7 +27,7 @@ if (process.env.ELECTRON_RUN_AS_NODE && process.env.ANEMONE_GUI_RELAUNCH !== '1'
  *   - a transparent, always-on-top Live2D pet window
  *   - an internal protocol for the bundled assets and library API
  */
-const { app, BrowserWindow, Menu, ipcMain, screen, shell, protocol, dialog, Tray, nativeImage, utilityProcess } = require('electron');
+const { app, BrowserWindow, Menu, ipcMain, screen, shell, protocol, dialog, Tray, nativeImage, utilityProcess, powerMonitor } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const { migratePreferences } = require('./migrate.cjs');
@@ -36,6 +36,15 @@ const { createShortcutManager } = require('./shortcuts.cjs');
 const { createDockWindow } = require('./dock.cjs');
 const { createAudioEngine } = require('./audio-engine.cjs');
 const { createOpraCatalog } = require('./opra-catalog.cjs');
+// 更新器是可选的：哪怕这个模块缺失或被安全软件拦掉，应用也必须能正常启动。
+const updaterModule = (() => {
+  try {
+    return require('./updater.cjs');
+  } catch (error) {
+    console.warn('[updater] 模块不可用，更新功能关闭：', error?.message || error);
+    return null;
+  }
+})();
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const VERSION = require(path.join(ROOT, 'package.json')).version;
@@ -87,6 +96,7 @@ let pendingPetSong = null;
 let petStateTimer = 0;
 let booted = false;
 let wallpaper = null;
+let updater = null;
 let tray = null;
 let dockWindow = null;
 let settingsWindow = null;
@@ -293,7 +303,115 @@ function scheduleUiScaleReapply() {
 function watchDisplays() {
   for (const event of ['display-metrics-changed', 'display-added', 'display-removed']) {
     screen.on(event, scheduleUiScaleReapply);
+    screen.on(event, scheduleDisplayRecovery);
   }
+}
+
+/* ── 切屏 / 唤醒 / GPU 掉线后的白屏恢复 ───────────────────────────────────
+ * 壁纸模式下窗口挂在 WorkerW 里，改分辨率、换缩放、插拔外接屏或休眠唤醒时，
+ * 旧的那层合成表面会失效，页面就整片发白；退出壁纸也白，因为同一个渲染进程
+ * 已经不再往新表面出帧。这里做三件事：
+ *   1. 每次显示拓扑变化后强制重绘一次（invalidate + bounds 轻推）；
+ *   2. 壁纸挂着时重挂一次（不改变用户意图、不写 wallpaper_mode）；
+ *   3. 渲染进程真的挂了 / 无响应时直接重载该窗口。 */
+let displayRecoveryTimer = null;
+/** 每个渲染进程各自的恢复记录：用来去重，也用来兜住"反复崩溃"的窗口。 */
+const recoverHistory = new Map();
+
+function nudgeWindow(win) {
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
+  try { win.webContents.invalidate(); } catch { /* 还没加载好 */ }
+}
+
+function reloadWindowContents(win, reason) {
+  if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return false;
+  const wc = win.webContents;
+  const now = Date.now();
+  const history = (recoverHistory.get(wc) || []).filter((at) => now - at < 60_000);
+  if (history.length >= 5) {
+    // 一分钟内已经重载 5 次还在崩：别把整台机器拖进无限重载。
+    recoverHistory.set(wc, history);
+    console.warn('[recovery] too many reloads, giving up', reason);
+    return false;
+  }
+  if (history.length && now - history[history.length - 1] < 1500) return false;
+  history.push(now);
+  recoverHistory.set(wc, history);
+  console.warn('[recovery] reload renderer', reason);
+  try { wc.reloadIgnoringCache(); } catch { /* 正在销毁 */ }
+  return true;
+}
+
+/** bounds 轻推一格再推回来：让 Chromium 重建 swap chain（换屏后白屏的常见解）。 */
+function kickSurface(win) {
+  if (!win || win.isDestroyed()) return;
+  nudgeWindow(win);
+  if (win.isFullScreen() || win.isMaximized()) return;
+  try {
+    const box = win.getBounds();
+    win.setBounds({ ...box, width: box.width + 1 });
+    setTimeout(() => {
+      if (!win.isDestroyed()) win.setBounds(box);
+    }, 40);
+  } catch { /* 窗口正在销毁 */ }
+}
+
+function scheduleDisplayRecovery() {
+  if (displayRecoveryTimer) clearTimeout(displayRecoveryTimer);
+  displayRecoveryTimer = setTimeout(async () => {
+    displayRecoveryTimer = null;
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    // 壁纸窗口贴的是"选定屏幕"的工作区：拓扑变了要按新尺寸重贴一次，
+    // 顺便把新的目标矩形推给 helper（分辨率 / 缩放 / 插拔屏都会走到这里）。
+    if (wallpaper?.isAttached?.()) {
+      applyWallpaperWindowMode(true);
+      wallpaper?.setTargetRect?.();
+      kickSurface(mainWindow);
+      try { await wallpaper.reattach?.(); } catch { /* 重挂失败会走 degrade */ }
+    } else {
+      kickSurface(mainWindow);
+    }
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (win === mainWindow) continue;
+      nudgeWindow(win);
+    }
+  }, 700);
+  displayRecoveryTimer.unref?.();
+}
+
+/** 所有窗口统一装看门狗：渲染进程挂掉或长时间无响应 → 重载。 */
+function watchRenderers() {
+  app.on('web-contents-created', (_event, contents) => {
+    contents.on('render-process-gone', (_e, details) => {
+      const reason = details?.reason || 'unknown';
+      if (reason === 'clean-exit') return;
+      console.warn('[recovery] render process gone', reason);
+      const win = BrowserWindow.fromWebContents(contents);
+      // 进程已经没了，reloadIgnoringCache 会拉起一个新的。
+      setTimeout(() => reloadWindowContents(win, `render-gone:${reason}`), 500);
+    });
+    contents.on('unresponsive', () => {
+      const win = BrowserWindow.fromWebContents(contents);
+      reloadWindowContents(win, 'unresponsive');
+    });
+    contents.on('did-finish-load', () => nudgeWindow(BrowserWindow.fromWebContents(contents)));
+  });
+  app.on('child-process-gone', (_event, details) => {
+    if (details?.type !== 'GPU') return;
+    console.warn('[recovery] gpu process gone, reloading windows');
+    for (const win of BrowserWindow.getAllWindows()) {
+      reloadWindowContents(win, 'gpu-gone');
+    }
+  });
+  // 休眠唤醒：换成独显 / 驱动重建后也常见白屏。
+  powerMonitor.on('resume', () => {
+    for (const win of BrowserWindow.getAllWindows()) nudgeWindow(win);
+    setTimeout(() => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      kickSurface(mainWindow);
+      if (wallpaper?.isAttached?.()) void wallpaper.reattach?.().catch?.(() => {});
+    }, 1200);
+  });
 }
 
 /* ── 壁纸模式的偏好（wallpaper_mode / wallpaper_forward_mouse） ───────── */
@@ -378,6 +496,94 @@ function startCoverWatch() {
   coverTimer.unref?.();
 }
 
+/* ── 壁纸屏幕：多显示器只占一块 ────────────────────────────────────────
+ * 桌面层（WorkerW）的客户区横跨所有显示器，helper 以前按它铺满，
+ * 结果界面被摊成"两块屏宽"，人物正好卡在接缝上。现在由主进程指定一块屏幕：
+ *   · 优先用用户显式选过的那块（托盘菜单 / 上次记住的）；
+ *   · 没有就跟着主窗口走（拖动窗口到哪块屏，壁纸就放哪块）；
+ *   · 都没有就用主显示器。 */
+function wallpaperDisplayId() {
+  return String(wallpaperStore.get('wallpaper_display_id', '') || '');
+}
+
+function pickWallpaperDisplay() {
+  const displays = screen.getAllDisplays();
+  const savedId = wallpaperDisplayId();
+  if (savedId) {
+    const saved = displays.find((display) => String(display.id) === savedId);
+    if (saved) return saved;
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try { return screen.getDisplayMatching(mainWindow.getBounds()); } catch { /* 正在销毁 */ }
+  }
+  return screen.getPrimaryDisplay();
+}
+
+/** 壁纸目标矩形：workArea 的物理像素坐标（force-device-scale-factor=1 下就是屏幕像素）。 */
+function wallpaperTargetRect() {
+  // 调试口子：把壁纸锁到一个固定矩形，用来在没有多屏的机器上验证摆放逻辑。
+  const override = String(process.env.ANEMONE_WALLPAPER_RECT || '').trim();
+  if (override) {
+    const parts = override.split(',').map((value) => Number(value.trim()));
+    if (parts.length === 4 && parts.every((value) => Number.isFinite(value)) && parts[2] > 0 && parts[3] > 0) {
+      return { x: parts[0], y: parts[1], width: parts[2], height: parts[3], displayId: 'override' };
+    }
+  }
+  const display = pickWallpaperDisplay();
+  const area = display.workArea || display.bounds;
+  return {
+    x: Math.round(area.x),
+    y: Math.round(area.y),
+    width: Math.round(area.width),
+    height: Math.round(area.height),
+    displayId: String(display.id),
+  };
+}
+
+/** 壁纸目标屏幕的工作区：附属窗口（面板 / 播放条 / 歌单 / 设置）都跟着它走，
+ *  否则壁纸在第二块屏、面板却弹在第一块屏上，看着就是"跨屏"。 */
+function auxArea() {
+  try {
+    const display = pickWallpaperDisplay();
+    return display.workArea || display.bounds;
+  } catch {
+    return screen.getPrimaryDisplay().workArea;
+  }
+}
+
+/** 把窗口挪到目标屏幕并把矩形同步给 helper（已挂着时就是就地重摆）。 */
+function syncWallpaperScreen() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!wallpaper?.isAttached?.()) return;
+  applyWallpaperWindowMode(true);
+  wallpaper?.setTargetRect?.();
+}
+
+function setWallpaperDisplay(displayId) {
+  const id = String(displayId || '');
+  if (!id) return;
+  wallpaperStore.set('wallpaper_display_id', id);
+  syncWallpaperScreen();
+  refreshTrayMenu();
+}
+
+/** 窗口被拖到另一块屏又没进壁纸模式时，把这块屏记成壁纸屏幕。 */
+let wallpaperDisplayTimer = null;
+function rememberDisplayUnderWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (wallpaper?.isAttached?.() || wallpaper?.desired?.()) return;
+  clearTimeout(wallpaperDisplayTimer);
+  wallpaperDisplayTimer = setTimeout(() => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    try {
+      const display = screen.getDisplayMatching(mainWindow.getBounds());
+      const id = String(display?.id ?? '');
+      if (id && id !== wallpaperDisplayId()) wallpaperStore.set('wallpaper_display_id', id);
+    } catch { /* 窗口正在销毁 */ }
+  }, 600);
+  wallpaperDisplayTimer.unref?.();
+}
+
 function applyWallpaperWindowMode(on) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (on) {
@@ -385,7 +591,9 @@ function applyWallpaperWindowMode(on) {
     mainWindow.setAlwaysOnTop(false);
     if (mainWindow.isFullScreen()) mainWindow.setFullScreen(false);
     if (mainWindow.isMaximized()) mainWindow.unmaximize();
-    const area = dipWorkArea(screen.getDisplayMatching(mainWindow.getBounds()));
+    // 用"壁纸屏幕"而不是窗口当前所在屏幕：两者在换屏时可能不一致。
+    const display = pickWallpaperDisplay();
+    const area = dipWorkArea(display);
     mainWindow.setBounds({
       x: Math.round(area.x), y: Math.round(area.y),
       width: Math.round(area.width), height: Math.round(area.height),
@@ -551,6 +759,8 @@ function createMainWindow() {
   mainWindow.webContents.on('did-finish-load', () => applyZoomToWindow(mainWindow));
   // 窗口被拖到另一块屏幕上时（自动模式）重算一次倍率。
   mainWindow.on('moved', scheduleUiScaleReapply);
+  // 拖到另一块屏幕 = 用户想在那块屏上看壁纸：记住它。
+  mainWindow.on('moved', rememberDisplayUnderWindow);
   mainWindow.on('maximize', scheduleUiScaleReapply);
   perf('窗口已创建，请求加载页面');
   mainWindow.loadURL(`${APP_URL}/`).catch(console.error);
@@ -646,6 +856,9 @@ function createPetWindow() {
       sandbox: true,
       backgroundThrottling: false,
       spellcheck: false,
+      // 桌宠会主动搭话：那次播放没有任何用户手势（用户可能正在别的窗口里），
+      // 不给这个策略的话 Chromium 会直接拒绝 voice.play()，表现就是"只有文字没有声音"。
+      autoplayPolicy: 'no-user-gesture-required',
     },
   });
   petWindow.setAlwaysOnTop(true, 'floating');
@@ -840,7 +1053,27 @@ function refreshTrayMenu() {
         refreshTrayMenu();
       },
     },
+    {
+      // 多显示器：明确指定壁纸放在哪块屏幕上，比"跟着窗口跑"更可控。
+      label: '壁纸屏幕',
+      enabled: screen.getAllDisplays().length > 1,
+      submenu: screen.getAllDisplays().map((display, index) => ({
+        label: `显示器 ${index + 1}${display.label ? `（${display.label}）` : ''} · ${display.size.width}×${display.size.height}`,
+        type: 'radio',
+        checked: String(display.id) === wallpaperTargetRect().displayId,
+        click: () => setWallpaperDisplay(String(display.id)),
+      })),
+    },
     { type: 'separator' },
+    {
+      label: '重新加载界面（白屏时用）',
+      click: () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        // 手动点的这次不受自动恢复的去重限制。
+        if (!mainWindow.webContents.isDestroyed()) recoverHistory.delete(mainWindow.webContents);
+        try { mainWindow.webContents.reloadIgnoringCache(); } catch { /* 正在销毁 */ }
+      },
+    },
     {
       label: '设置',
       click: () => openSettingsSurface(),
@@ -885,6 +1118,8 @@ function ensureDockWindow() {
     url: `${APP_URL}/dock.html`,
     // 面板是固定尺寸的置顶小窗：跟着界面缩放把外框一起放大。
     getUiScale: () => uiScaleApplied,
+    // 贴在壁纸那块屏的右上角（多显示器时不要跑到另一块屏上）。
+    getArea: () => auxArea(),
     onAction: (action) => {
       // 壁纸里的「设置」「播放」「歌单」由主进程开自己的窗口；其余动作交给主窗口。
       if (action === 'settings') {
@@ -951,8 +1186,8 @@ function ensureSettingsWindow() {
     settingsWindow.focus();
     return settingsWindow;
   }
-  const display = screen.getPrimaryDisplay();
-  const area = display.workArea;
+  const display = pickWallpaperDisplay();
+  const area = display.workArea || display.bounds;
   const width = Math.min(SETTINGS_SIZE.width, area.width - 40);
   const height = Math.min(SETTINGS_SIZE.height, area.height - 40);
   const x = Math.round(area.x + (area.width - width) / 2);
@@ -979,6 +1214,7 @@ function ensureSettingsWindow() {
       sandbox: true,
       backgroundThrottling: false,
       spellcheck: false,
+      autoplayPolicy: 'no-user-gesture-required',
     },
   });
   settingsWindow.setAlwaysOnTop(true, 'screen-saver');
@@ -1005,7 +1241,7 @@ function destroySettingsWindow() {
 const PLAYER_WINDOW_SIZE = { width: 1040, height: 116 };
 
 function playerWindowBounds() {
-  const area = screen.getPrimaryDisplay().workArea;
+  const area = auxArea();
   const width = Math.min(PLAYER_WINDOW_SIZE.width, Math.max(720, area.width - 40));
   const height = PLAYER_WINDOW_SIZE.height;
   return {
@@ -1102,6 +1338,7 @@ function ensurePlayerWindow() {
       sandbox: true,
       backgroundThrottling: false,
       spellcheck: false,
+      autoplayPolicy: 'no-user-gesture-required',
     },
   });
   playerWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -1153,7 +1390,7 @@ function destroyPlayerWindow() {
 const PLAYLIST_WINDOW_RATIO = 4 / 3;
 
 function playlistWindowBounds() {
-  const area = screen.getPrimaryDisplay().workArea;
+  const area = auxArea();
   let height = Math.min(760, area.height - 80);
   let width = Math.round(height * PLAYLIST_WINDOW_RATIO);
   if (width > area.width - 80) {
@@ -1195,6 +1432,7 @@ function ensurePlaylistWindow() {
       sandbox: true,
       backgroundThrottling: false,
       spellcheck: false,
+      autoplayPolicy: 'no-user-gesture-required',
     },
   });
   guardNavigation(playlistWindow);
@@ -1313,6 +1551,28 @@ function registerIpc() {
   ipcMain.handle('presentation:foreground', () => (wallpaper?.probeForeground ? wallpaper.probeForeground() : null));
   ipcMain.handle('presentation:covered', () => (wallpaper?.probeCover ? wallpaper.probeCover() : null));
   ipcMain.handle('app:version', () => VERSION);
+
+  /* ── 更新：在线检查 + 离线补丁包 ────────────────────────────────────── */
+  const noUpdater = { ok: false, error: '这个版本没有带上更新模块（updater.cjs），请用完整安装包覆盖安装。' };
+  ipcMain.handle('updates:check', () => (updater ? updater.check() : noUpdater));
+  ipcMain.handle('updates:pick', () => (updater ? updater.pick() : noUpdater));
+  ipcMain.handle('updates:inspect', (_event, file) => (updater ? updater.inspect(String(file || '')) : noUpdater));
+  ipcMain.handle('updates:download', async (event, pkg = {}) => {
+    if (!updater) return noUpdater;
+    const sender = event.sender;
+    return updater.download(pkg, {
+      onProgress: (progress) => {
+        if (sender.isDestroyed()) return;
+        try { sender.send('updates:progress', progress); } catch { /* 窗口已关 */ }
+      },
+    });
+  });
+  ipcMain.handle('updates:apply', (_event, payload = {}) => {
+    if (!updater) return noUpdater;
+    const file = String(payload?.file || '');
+    return updater.apply(file, { allowSame: payload?.allowSame === true });
+  });
+  ipcMain.handle('updates:relaunch', () => (updater ? updater.relaunch() : noUpdater));
 
   /* ── 高保真音频引擎（WASAPI 独占 / ASIO / DSD / DSP） ────────────────
    * 引擎是原生 N-API 模块，只能在主进程加载；渲染层通过这里按白名单转发。 */
@@ -1589,6 +1849,9 @@ async function boot() {
       console.warn('[preferences]', error);
       return {};
     });
+    updater = updaterModule
+      ? updaterModule.createUpdater({ app, dialog, getWindow: () => mainWindow, log: console, version: VERSION })
+      : null;
     registerIpc();
     shortcuts = createShortcutManager({
       send: (action) => {
@@ -1608,6 +1871,8 @@ async function boot() {
       helperDir: path.join(DATA_DIR, 'tools', 'wallpaper'),
       // 壁纸窗口也吃界面缩放：鼠标转发要把物理像素换算回页面坐标。
       getUiScale: () => uiScaleApplied,
+      // 多显示器：只占一块屏，绝不横跨整个虚拟桌面。
+      getTargetRect: () => wallpaperTargetRect(),
       log: console,
     });
     app.on('will-quit', () => {
@@ -1650,6 +1915,7 @@ async function boot() {
     loadUiScalePref();
     uiScaleApplied = effectiveUiScalePercent(screen.getPrimaryDisplay());
     watchDisplays();
+    watchRenderers();
     booted = true;
     createMainWindow();
     createTray();
@@ -1707,3 +1973,4 @@ if (!gotLock) {
   app.whenReady().then(() => { try { require('node:fs').appendFileSync(require('node:path').join(app.getPath('userData'), 'boot-trace.log'), 'boot() start\n'); } catch {} return boot(); }).catch((error) => { try { require('node:fs').appendFileSync(require('node:path').join(app.getPath('userData'), 'boot-trace.log'), 'boot failed: ' + (error && (error.stack || error.message || error)) + '\n'); } catch {} });
   app.on('window-all-closed', () => { if (booted) app.quit(); });
 }
+

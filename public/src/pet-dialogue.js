@@ -1,4 +1,69 @@
 import { $ } from './util.js';
+import { typeText, audioDuration, countSpeechUnits } from './typewriter.js';
+
+/**
+ * 主动搭话的间隔范围（分钟）。
+ * 设置面板和桌宠窗口共用这三个数，改一处两边都变。
+ */
+export const PROACTIVE_INTERVAL_MIN = 1;
+export const PROACTIVE_INTERVAL_MAX = 180;
+export const PROACTIVE_INTERVAL_DEFAULT = 22;
+
+/** 把任意输入收成 1–180 的整数分钟。 */
+export function normalizeProactiveInterval(value) {
+  const minutes = Number(value);
+  if (!Number.isFinite(minutes)) return PROACTIVE_INTERVAL_DEFAULT;
+  return Math.max(PROACTIVE_INTERVAL_MIN, Math.min(PROACTIVE_INTERVAL_MAX, Math.round(minutes)));
+}
+
+/** 主动搭话的偏好存在 `anemone.petProactive`：{ enabled, intervalMinutes, minMinutes }。 */
+export const PROACTIVE_STORE_KEY = 'petProactive';
+
+function readProactiveStoreRaw() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(`anemone.${PROACTIVE_STORE_KEY}`) || '{}');
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeProactiveStore(patch) {
+  const merged = { ...readProactiveStoreRaw(), ...patch };
+  try {
+    localStorage.setItem(`anemone.${PROACTIVE_STORE_KEY}`, JSON.stringify(merged));
+  } catch { /* storage blocked */ }
+  return merged;
+}
+
+/**
+ * 开关读的是同一个键。
+ *
+ * 以前设置面板写 `anemone.proactive`、桌宠窗口写 `anemone.petProactive`：
+ * 在主窗口关掉主动搭话，桌宠窗口那份计时器完全不知道，照样会开口。
+ */
+export function readProactiveEnabled() {
+  return readProactiveStoreRaw().enabled !== false;
+}
+
+export function writeProactiveEnabled(value) {
+  const enabled = Boolean(value);
+  writeProactiveStore({ enabled });
+  return enabled;
+}
+
+/** 读一次间隔（设置面板和桌宠窗口都用它，避免两边各写一套解析）。 */
+export function readProactiveInterval() {
+  const stored = readProactiveStoreRaw();
+  return normalizeProactiveInterval(stored.intervalMinutes ?? stored.minMinutes);
+}
+
+/** 只改间隔，不动开关；写回 minMinutes 是为了让旧版本读到时不是默认值。 */
+export function writeProactiveInterval(value) {
+  const minutes = normalizeProactiveInterval(value);
+  writeProactiveStore({ intervalMinutes: minutes, minMinutes: minutes });
+  return minutes;
+}
 
 async function request(action, { characterId, body, signal, wav } = {}) {
   const query = characterId ? `?${new URLSearchParams({ characterId })}` : '';
@@ -199,7 +264,7 @@ export function bindPetDialogue({
   async function synthesize(characterId, text, delivery, signal) {
     const blob = await request('speak', { body: { characterId, text, mood: delivery?.mood,
       rate: delivery?.rate, fragmentInterval: delivery?.fragmentInterval }, signal, wav: true });
-    signal.throwIfAborted();
+    signal?.throwIfAborted?.();
     const url = URL.createObjectURL(blob);
     return playVoice(url, characterId, { rate: delivery?.rate, temporary: true });
   }
@@ -208,12 +273,27 @@ export function bindPetDialogue({
   async function synthesizeBlob(characterId, text, delivery, signal) {
     const blob = await request('speak', { body: { characterId, text, mood: delivery?.mood,
       rate: delivery?.rate, fragmentInterval: delivery?.fragmentInterval }, signal, wav: true });
-    signal.throwIfAborted();
+    /**
+     * 主动搭话没有 AbortController（不是用户发起的一轮对话），signal 是 undefined。
+     * 以前这里直接 `signal.throwIfAborted()`，于是主动搭话在**拿到 wav 之后**抛
+     * TypeError，被 presentSegments 的 .catch(() => '') 吞掉 —— 现象就是自动搭话
+     * 永远只有文字、没有声音，还看不出错在哪。
+     */
+    signal?.throwIfAborted?.();
     return URL.createObjectURL(blob);
   }
 
-  /** 播一段并等到它念完（或超时），多段回复之间靠它排队。 */
-  function playAndWait(url, characterId, { rate = 1, chars = 20 } = {}) {
+  /**
+   * 播一段并等到它念完（或超时），多段回复之间靠它排队。
+   *
+   * 关键点：语音结束的回调是**同步接上下一段**的触发点，超时只是兜底。
+   * 兜底时间按「这段音频的真实时长 + 余量」给，不能按字数估 ——
+   * 短句字数少、估出来的超时却可能比音频还长，多段之间就会多插一段静默。
+   */
+  function playAndWait(url, characterId, { rate = 1, chars = 20, seconds = 0 } = {}) {
+    const expected = Number(seconds) > 0
+      ? (Number(seconds) / Math.max(0.5, Number(rate) || 1)) * 1000
+      : Math.max(2000, chars * 220);
     return new Promise((resolve) => {
       let settled = false;
       const finish = () => {
@@ -223,7 +303,7 @@ export function bindPetDialogue({
         resolve();
       };
       // 播放被浏览器拒绝 / 音频坏了时也要往下走，别把整段对话卡死。
-      const timer = setTimeout(finish, Math.max(3500, chars * 260) + 4000);
+      const timer = setTimeout(finish, expected + 2500);
       let started = false;
       try {
         started = playVoice(url, characterId, { rate, temporary: true, onFinish: finish });
@@ -235,37 +315,164 @@ export function bindPetDialogue({
   }
 
   /**
-   * 一次回复里的多段：一句一句说。
-   * 文本先出来（气泡立刻显示），语音并行合成，按顺序播；上一段念完再出下一段。
+   * 一次回复里的多段：合并成**一条连续的话**说出来。
+   *
+   * 以前是逐段串行：第 1 段念完 → 空一拍 → 第 2 段念完 → 空一拍。观感上像
+   * 一台机器一句一句往外挤，而且每段之间那 1~1.5 秒气泡是空的（实测 1352ms
+   * 拍到空白）。用户要的是「一口气把话说完」。
+   *
+   * 现在的做法：
+   *   1. 先把所有段拼成一条文本（段与段之间换行），一次性显示；
+   *   2. 语音仍然按段合成、按段播放（接口本来就是一段一个 wav），但**不留间隙**：
+   *      下一段的音频在第一段播完的同一时刻接上；
+   *   3. 文字由「所有段的总时长」统一驱动，所以整条话是连续长出来的，
+   *      而不是每段各开一个打字机、中间重新开始。
    */
-  async function presentSegments(segments, characterId, { job, name, source = 'remote', asTurns = true } = {}) {
+  async function presentSegments(segments, characterId, { job, name, source = 'remote', asTurns = true, proactive = false } = {}) {
     const list = Array.isArray(segments) && segments.length ? segments : null;
     if (!list) return false;
     const stillActive = () => (!job || !job.signal?.aborted) && getCharacter()?.id === characterId;
-    const urls = [];
+    let pending = [];
     if (voiceEnabled()) {
-      // 并行准备：第一段在播的时候，后面的已经在合成了。
-      const pending = list.map((segment) => synthesizeBlob(characterId, segment.speech || segment.text, segment.delivery, job?.signal)
-        .catch(() => ''));
-      for (const task of pending) urls.push(await task);
+      // 主动开口没有点击手势：先把音频图谱建起来，否则合成好了也播不出声。
+      if (proactive) {
+        try { audio?.ensureContext?.(); } catch { /* noop */ }
+      }
+      // 并行准备：整条话的音频一次性排队合成，播第一段时后面的已经在路上了。
+      pending = list.map((segment, index) => synthesizeBlob(characterId, segment.speech || segment.text, segment.delivery, job?.signal)
+        .catch((error) => {
+          console.warn(`[pet] 第 ${index + 1} 段语音合成失败：`, error?.message || error);
+          if (proactive && index === 0) notice('语音引擎没接上，这一句只有文字。');
+          return '';
+        }));
     }
-    for (const [index, segment] of list.entries()) {
+
+    // 整条话的文本：多段之间换行，读起来是一段完整的发言。
+    const lines = list.map((segment) => String(segment.text || '').trim()).filter(Boolean);
+    const fullText = lines.join('\n');
+    const spoken = fullText.length > 240 ? `${fullText.slice(0, 240)}…` : fullText;
+    if (!spoken) return false;
+
+    // 聊天记录一次性补齐，不让它在说话过程中一条条往上冒。
+    if (asTurns) {
+      turns = [
+        ...turns,
+        ...list.map((segment) => ({ who: 'actor', text: String(segment.text || '').trim(), source })),
+      ].filter((turn) => turn.text).slice(-16);
+      canClear = true;
+      render();
+    }
+
+    const rate = Number(list[0]?.delivery?.rate) || 1;
+    /**
+     * 语音预算：等太久不出字比"只有文字"更难受，所以只等第一段。
+     * 主动搭话给得短（1.5s）：引擎冷启动要十几秒，不能让她干等着。
+     */
+    const voiceBudget = proactive ? 1500 : 0;
+    const firstUrl = await settleVoice(pending[0], voiceBudget);
+    if (!stillActive()) {
+      if (firstUrl) URL.revokeObjectURL(firstUrl);
+      return false;
+    }
+    // 第一段的真实时长（拿不到就是 0，后面按字数估）。
+    const firstSeconds = firstUrl ? await audioDuration(firstUrl) : 0;
+
+    /**
+     * 整条话该用多久长出来。
+     *
+     * 先给每段一个预估值（有音频用它的真实时长，没有就按字数估），加起来
+     * 就是总时长 —— 一开始就按"整条话"铺，而不是只按第一段铺（那样 39 个字
+     * 会在一秒出头全涌出来，后面两段的声音还在放，字却已经到底了）。
+     * 后面某段真正轮到、拿到准确时长时，再用 extendTo 顺延修正。
+     */
+    const estimate = (index) => {
+      const text = String(list[index]?.text || '');
+      return Math.max(0.7, countSpeechUnits(text) / 9);
+    };
+    const timings = list.map((_, index) => (index === 0
+      ? (firstSeconds > 0 ? firstSeconds / rate : estimate(0))
+      : estimate(index)));
+
+    // 已确定落地的音频（第 0 段此刻就有了，后面轮到谁再补谁）。
+    const urls = [firstUrl];
+    const typing = typeText(spoken, {
+      onUpdate: (partial) => showBubble(partial, name, { typing: true }),
+      unitsPerSecond: 9,
+    });
+    const totalAtStart = timings.reduce((sum, value) => sum + value, 0);
+    if (firstUrl) typing.syncToDuration(totalAtStart);
+    else typing.play();
+
+    /**
+     * 一段接一段地播，中间不留空档。
+     *
+     * 后一段的音频如果还没合成完，就把打字机延长到"它真的接上"为止 ——
+     * 于是文字会继续慢慢往下长，而不是停在某一句上干等（以前每段之间
+     * 那 1~1.5 秒的空白就是这么来的）。
+     */
+    for (const [index, ready] of pending.entries()) {
       if (!stillActive()) break;
-      if (asTurns) {
-        turns = [...turns, { who: 'actor', text: segment.text, source }].slice(-16);
-        canClear = true;
-        render();
+      const text = String(list[index]?.text || '');
+      const units = countSpeechUnits(text);
+      let url = urls[index];
+      // 这段音频的真实时长（秒），交给 playAndWait 做超时兜底。
+      let seconds = index === 0 ? firstSeconds : 0;
+      if (!url && ready) {
+        /**
+         * 轮到它了但合成还没回来：给一个短窗口。
+         * 第一段已经等过预算了（firstUrl 拿到了就在 urls[0] 里），走到这里说明
+         * 它当时就没合成出来，不必再等一次 —— 多等一秒只会让声音和文字错位。
+         * 后面几段给 1.2s：引擎不可用时不该让整段话卡住，文字照常往下长就行。
+         */
+        url = await settleVoice(ready, index === 0 ? 0 : 1200);
+        urls[index] = url;
+        if (!url && stillActive()) {
+          typing.extendTo(timings.reduce((sum, value) => sum + value, 0) + Math.max(0.7, units / 9));
+        }
+        if (url) {
+          seconds = await audioDuration(url);
+          timings[index] = seconds > 0 ? seconds / rate : Math.max(0.7, units / 9);
+          typing.extendTo(timings.reduce((sum, value) => sum + value, 0));
+        }
+      } else if (url && seconds <= 0) {
+        // 已经有音频但时长还没量（第 0 段量过；这里兜住以后新增的分支）。
+        seconds = await audioDuration(url);
+        if (seconds > 0) timings[index] = seconds / rate;
       }
-      showBubble(segment.text.length > 100 ? `${segment.text.slice(0, 100)}…` : segment.text, name);
-      const url = urls[index];
-      if (url) {
-        await playAndWait(url, characterId, { rate: segment.delivery?.rate || 1, chars: [...segment.text].length });
-      } else {
-        // 没语音（关掉了或合成失败）：按字数给一点阅读时间，让多段有节奏。
-        await new Promise((resolve) => setTimeout(resolve, Math.min(4200, Math.max(900, [...segment.text].length * 130))));
+      if (!stillActive()) break;
+      if (!url) {
+        // 这段确实没有语音：按字数留出说话的时间，但文字照常继续长。
+        await new Promise((resolve) => {
+          const started = performance.now();
+          const wait = () => {
+            if (!stillActive() || performance.now() - started > 2600) { resolve(); return; }
+            setTimeout(wait, 100);
+          };
+          setTimeout(wait, 100);
+        });
+        continue;
       }
+      await playAndWait(url, characterId, { rate, chars: text.length, seconds });
     }
+    typing.finish();
     return true;
+  }
+
+  /**
+   * 取一段合成结果。budget > 0 时最多等这么久：超时返回空串（走"只有文字"的路），
+   * 并且把迟到的 blob URL 释放掉。
+   */
+  function settleVoice(task, budget) {
+    if (!task) return Promise.resolve('');
+    if (!(budget > 0)) return task;
+    const timeout = new Promise((resolve) => { setTimeout(() => resolve(''), budget); });
+    return Promise.race([task, timeout]).then((url) => {
+      if (!url) {
+        // 已经放弃等待：等它回来就立刻吊销，免得这些 wav 一直挂在内存里。
+        task.then((late) => { if (late) URL.revokeObjectURL(late); }).catch(() => {});
+      }
+      return url;
+    });
   }
 
   function playSong(song) {
@@ -643,29 +850,36 @@ export function bindPetDialogue({
 
   /* ---- 主动搭话 ---------------------------------------------------------- */
 
-  const PROACTIVE_KEY = 'anemone.petProactive';
-  const PROACTIVE_DEFAULTS = { enabled: true, minMinutes: 22 };
+  const PROACTIVE_KEY = `anemone.${PROACTIVE_STORE_KEY}`;
   let proactiveTimer = 0;
   let lastActivity = Date.now();
   let proactiveReading = null;
 
   function proactiveSettings() {
-    try {
-      const stored = JSON.parse(localStorage.getItem(PROACTIVE_KEY) || '{}');
-      return {
-        enabled: stored.enabled !== false,
-        minMinutes: Math.min(180, Math.max(3, Number(stored.minMinutes) || PROACTIVE_DEFAULTS.minMinutes)),
-      };
-    } catch {
-      return { ...PROACTIVE_DEFAULTS };
-    }
+    const stored = readProactiveStoreRaw();
+    return {
+      enabled: stored.enabled !== false,
+      // 老版本只存过 minMinutes，两个键都认，读旧的不会退回默认值。
+      intervalMinutes: normalizeProactiveInterval(
+        stored.intervalMinutes ?? stored.minMinutes,
+      ),
+    };
   }
 
-  function saveProactiveSettings(patch) {
-    const next = { ...proactiveSettings(), ...patch };
-    try { localStorage.setItem(PROACTIVE_KEY, JSON.stringify(next)); } catch { /* noop */ }
+  function saveProactiveSettings(patch = {}) {
+    const current = proactiveSettings();
+    const enabled = patch.enabled === undefined ? current.enabled : Boolean(patch.enabled);
+    const intervalMinutes = normalizeProactiveInterval(
+      patch.intervalMinutes === undefined ? current.intervalMinutes : patch.intervalMinutes,
+    );
+    writeProactiveStore({
+      enabled,
+      intervalMinutes,
+      // 兼容旧版本读 minMinutes 的地方。
+      minMinutes: intervalMinutes,
+    });
     scheduleProactive();
-    return next;
+    return { enabled, intervalMinutes };
   }
 
   /** 任何互动都算「她在陪你」，把主动说话的计时重来。 */
@@ -676,10 +890,31 @@ export function bindPetDialogue({
 
   function scheduleProactive() {
     clearTimeout(proactiveTimer);
+    proactiveTimer = 0;
     const settings = proactiveSettings();
     if (!settings.enabled) return;
-    const wait = settings.minMinutes * 60_000 + Math.round(Math.random() * 6 * 60_000);
-    proactiveTimer = setTimeout(() => { void fireProactive(); }, wait);
+    const base = settings.intervalMinutes * 60_000;
+    /**
+     * 抖动按间隔成比例，最多 90 秒。
+     * 以前是固定再加 0~6 分钟：定 5 分钟的人实际要等 5~11 分钟，看着像设置没生效。
+     */
+    const jitter = Math.round(Math.min(90_000, base * 0.12) * Math.random());
+    proactiveTimer = setTimeout(() => { void fireProactive(); }, base + jitter);
+  }
+
+  /**
+   * 主动搭话前先把语音引擎拉起来。
+   *
+   * 手动聊天时用户点过按钮，浏览器/引擎都有了"用户意图"，也有几十秒的等待预期；
+   * 主动开口这两样都没有：没有手势，也没人替我们等模型加载。所以这里提前并行
+   * 预热（引擎冷启动要十几秒），否则合成请求会在引擎还没起来时就超时，
+   * 结果只剩文字、没有声音。
+   */
+  function warmVoiceEngine() {
+    if (!voiceEnabled()) return;
+    void request('warm-voice', { body: {} }).catch(() => {});
+    // 没有用户手势时 WebAudio 图谱可能还没建，先建好再播才拿得到口型。
+    try { audio?.ensureContext?.(); } catch { /* noop */ }
   }
 
   function proactiveClaimed() {
@@ -703,11 +938,13 @@ export function bindPetDialogue({
     if (!characterId || busy || pending || chatJob || chat.hidden === false) return;
     if (typeof document !== 'undefined' && document.hidden) return;
     const idleMinutes = Math.round((Date.now() - lastActivity) / 60_000);
-    if (!force && idleMinutes < settings.minMinutes) return;
+    if (!force && idleMinutes < settings.intervalMinutes) return;
     if (!force && proactiveClaimed()) return;
     proactiveReading?.abort?.();
     const controller = new AbortController();
     proactiveReading = controller;
+    // 和生成台词并行：她说话的这十几秒正好用来把引擎叫起来。
+    warmVoiceEngine();
     try {
       const result = await request('proactive', {
         body: { characterId, idleMinutes },
@@ -717,7 +954,9 @@ export function bindPetDialogue({
       // 不打断她的对话：只有还空闲、且没有新消息时才开口。
       if (busy || pending || chatJob || !chat.hidden) return;
       if (!proactiveSettings().enabled) return;
-      await presentSegments(result.segments, characterId, { name: result.name, source: 'proactive' });
+      await presentSegments(result.segments, characterId, {
+        name: result.name, source: 'proactive', proactive: true,
+      });
     } catch { /* 主动搭话失败就安静待着 */ } finally {
       if (proactiveReading === controller) proactiveReading = null;
     }
@@ -741,8 +980,7 @@ export function bindPetDialogue({
       signal.throwIfAborted();
       fillAi(config.dialogue);
       voiceUrl.value = config.voice.url;
-    if (voiceEngineDir) voiceEngineDir.value = config.voice.engineDir || '';
-    if (voiceEngineDir) voiceEngineDir.value = config.voice.engineDir || '';
+      if (voiceEngineDir) voiceEngineDir.value = config.voice.engineDir || '';
       aiMessage.textContent = '未配置时会播放角色的本地台词。';
       if (selectedTab === 'voice') await readVoiceStatus(signal);
       else voiceMessage.textContent = '';
@@ -816,6 +1054,12 @@ export function bindPetDialogue({
   }
 
   scheduleProactive();
+
+  // 主窗口和桌宠窗口各有一份计时器：一边改了间隔 / 开关，另一边立刻重排。
+  window.addEventListener('storage', (event) => {
+    if (event.key !== PROACTIVE_KEY) return;
+    scheduleProactive();
+  });
 
   return {
     openChat() { setOpen(true); },

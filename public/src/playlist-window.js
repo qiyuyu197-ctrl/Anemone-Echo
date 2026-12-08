@@ -51,7 +51,10 @@ const readPlaylists = () => {
       const numbers = [...new Set((Array.isArray(item.songs) ? item.songs : [])
         .map((value) => Number(value))
         .filter((value) => Number.isInteger(value) && value > 0))];
-      return { id, name, songs: numbers };
+      // 主窗口把歌单升级成了条目模型（char:x / local:y）；这里保持兼容：
+      // 有 items 就用条目顺序，没有就用旧的 songs 编号。
+      const items = Array.isArray(item.items) ? item.items.map(String).filter(Boolean) : [];
+      return { id, name, songs: numbers, items };
     })
     .filter(Boolean);
 };
@@ -78,8 +81,26 @@ function currentSongs() {
   }
   const playlist = currentPlaylist();
   if (!playlist) return songs;
-  return playlist.songs.map((number) => songByNumber.get(String(number))).filter(Boolean);
+  return playlistSongsOf(playlist);
 }
+
+/**
+ * 歌单里的角色曲，按歌单顺序。
+ * 本地曲目（local:*）在这个窗口里没有 blob，只能交给主窗口播；这里先跳过，
+ * 但计数用 rawEntryCount 单独报，免得"38 首"跟列表长度对不上。
+ */
+function playlistSongsOf(playlist) {
+  const tokens = playlist.items?.length
+    ? playlist.items
+    : playlist.songs.map((number) => `char:${number}`);
+  return tokens
+    .filter((token) => String(token).startsWith('char:'))
+    .map((token) => songByNumber.get(String(token).slice(5)))
+    .filter(Boolean);
+}
+
+/** 歌单条目总数（含本地曲目），侧栏与头部都用它。 */
+const playlistEntryCount = (playlist) => (playlist?.items?.length || playlist?.songs?.length || 0);
 
 const titleOf = (song) => song?.title?.[playback.language] || song?.title?.ja || song?.title?.en || 'Untitled Echo';
 const artistOf = (song) => song?.artist?.[playback.language] || song?.artist?.ja || song?.artist?.en || 'MementoMori';
@@ -157,7 +178,7 @@ function renderRail() {
       type: 'playlist',
       id: playlist.id,
       name: playlist.name,
-      count: playlist.songs.length,
+      count: playlistEntryCount(playlist),
       cover: '',
       note: '♪',
     }));

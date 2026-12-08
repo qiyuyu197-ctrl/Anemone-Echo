@@ -441,6 +441,77 @@ async function main() {
       if (!preload.includes('ui:scale')) throw new Error('preload.cjs missing display bridge');
       return 'renderer + settings panel + main process';
     });
+    // 主动搭话：间隔设置、共用存储键、桌宠窗口自动播放策略三处都得在。
+    await expect('proactive interval wiring', async () => {
+      const dialogue = await fs.readFile(path.join(PUBLIC, 'src', 'pet-dialogue.js'), 'utf8');
+      for (const token of [
+        'PROACTIVE_INTERVAL_MIN', 'PROACTIVE_INTERVAL_MAX', 'PROACTIVE_INTERVAL_DEFAULT',
+        'readProactiveInterval', 'writeProactiveInterval',
+        // 开关与间隔必须共用一个键：以前设置面板写 proactive、桌宠窗口写 petProactive，
+        // 一边关掉另一边照旧开口。
+        'readProactiveEnabled', 'writeProactiveEnabled', 'PROACTIVE_STORE_KEY',
+        // 主动开口前要预热引擎，否则只剩文字没有声音。
+        'warm-voice',
+      ]) {
+        if (!dialogue.includes(token)) throw new Error(`pet-dialogue.js missing ${token}`);
+      }
+      // 合成函数在主动搭话时拿不到 AbortSignal（没有 controller），必须用可选链。
+      // 先剥掉注释（说明文字会引用这个写法本身），再按函数边界切出函数体。
+      const stripComments = (source) => source
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/^\s*\/\/.*$/gm, '');
+      const clean = stripComments(dialogue);
+      const blocks = clean.split(/\n  (?:async )?function /).slice(1);
+      const targets = blocks.filter((block) => /^synthesize(?:Blob)?\(/.test(block));
+      if (targets.length < 2) throw new Error(`expected 2 synthesize helpers, found ${targets.length}`);
+      for (const block of targets) {
+        if (/(^|[^?.])signal\.throwIfAborted\(\)/.test(block)) {
+          throw new Error('synthesize() calls signal.throwIfAborted() without optional chaining');
+        }
+      }
+      const panel = await fs.readFile(path.join(PUBLIC, 'src', 'settings-panel.js'), 'utf8');
+      for (const token of ['proactiveInterval', 'readProactiveEnabled', 'writeProactiveInterval']) {
+        if (!panel.includes(token)) throw new Error(`settings-panel.js missing ${token}`);
+      }
+      const petHtml = await fs.readFile(path.join(PUBLIC, 'pet.html'), 'utf8');
+      if (!petHtml.includes('id="petProactiveInterval"')) throw new Error('pet.html missing interval slider');
+      const petJs = await fs.readFile(path.join(PUBLIC, 'src', 'pet.js'), 'utf8');
+      if (!petJs.includes('petProactiveInterval')) throw new Error('pet.js does not wire the interval slider');
+      // 桌宠要能无手势出声：窗口必须带 autoplayPolicy。
+      const main = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'main.cjs'), 'utf8');
+      const policies = (main.match(/autoplayPolicy: 'no-user-gesture-required'/g) || []).length;
+      if (policies < 5) throw new Error(`main.cjs has ${policies}/5 autoplayPolicy entries`);
+      return 'interval + shared store + autoplay policy';
+    });
+    // 打字机：文字速度要跟语音时长走，两端共用一套节拍。
+    await expect('typewriter sync wiring', async () => {
+      const module = await fs.readFile(path.join(PUBLIC, 'src', 'typewriter.js'), 'utf8');
+      for (const token of ['typeText', 'audioDuration', 'syncToDuration', 'countSpeechUnits']) {
+        if (!module.includes(token)) throw new Error(`typewriter.js missing ${token}`);
+      }
+      const dialogue = await fs.readFile(path.join(PUBLIC, 'src', 'pet-dialogue.js'), 'utf8');
+      if (!dialogue.includes("from './typewriter.js'")) throw new Error('pet-dialogue.js does not import typewriter.js');
+      for (const token of ['syncToDuration', 'audioDuration']) {
+        if (!dialogue.includes(token)) throw new Error(`pet-dialogue.js missing ${token}`);
+      }
+      // 打字推进时不能重置气泡/字幕的收起计时器。
+      const petJs = await fs.readFile(path.join(PUBLIC, 'src', 'pet.js'), 'utf8');
+      if (!petJs.includes('{ typing = false }')) throw new Error('pet.js showBubble ignores typing flag');
+      const renderer = await fs.readFile(path.join(PUBLIC, 'src', 'app.js'), 'utf8');
+      if (!renderer.includes('{ typing = false }')) throw new Error('app.js showStageCaption ignores typing flag');
+      // 多段必须合并成一条连续的话：以前逐段串行，段间会空 1~1.5 秒。
+      const dialogueSrc = await fs.readFile(path.join(PUBLIC, 'src', 'pet-dialogue.js'), 'utf8');
+      if (!/lines\.join\('\\n'\)/.test(dialogueSrc)) {
+        throw new Error('presentSegments does not merge segments into one continuous text');
+      }
+      if (!dialogueSrc.includes('extendTo')) {
+        throw new Error('presentSegments cannot extend typing when a later segment lags');
+      }
+      // 打字机要能顺延（后段语音晚到）而不倒退。
+      const typewriter = await fs.readFile(path.join(PUBLIC, 'src', 'typewriter.js'), 'utf8');
+      if (!typewriter.includes('extendTo')) throw new Error('typewriter.js missing extendTo');
+      return 'typewriter + merged segments + both caption surfaces';
+    });
     // 字幕模式：DOM 层、渲染函数、样式、设置项都要在（我们这条线的功能）。
     await expect('cinema subtitle wiring', async () => {
       const html = await fs.readFile(path.join(PUBLIC, 'index.html'), 'utf8');
@@ -459,16 +530,18 @@ async function main() {
     });
     // 高保真音频：原生引擎的加载层、IPC 白名单、preload 通道、设置页都要在位。
     await expect('hifi audio wiring', async () => {
-      const engine = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'twilight-audio.cjs'), 'utf8');
-      for (const token of ['twilight_audio_node.node', 'EnumerateDevices', 'SetOutputBackend', 'SetOutputConfig']) {
-        if (!engine.includes(token)) throw new Error(`twilight-audio.cjs missing ${token}`);
+      const engine = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'audio-engine.cjs'), 'utf8');
+      for (const token of ['anemone_audio_node.node', 'EnumerateDevices', 'SetOutputBackend', 'SetOutputConfig']) {
+        if (!engine.includes(token)) throw new Error(`audio-engine.cjs missing ${token}`);
       }
+      const host = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'audio-engine-host.cjs'), 'utf8');
+      if (!host.includes('audio-engine.cjs')) throw new Error('audio-engine-host.cjs missing engine entry');
       const main = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'main.cjs'), 'utf8');
-      for (const token of ["'twilight:overview'", "'twilight:call'", 'ensureTwilightAudio']) {
+      for (const token of ["'audio:overview'", "'audio:call'", 'ensureAudioEngine']) {
         if (!main.includes(token)) throw new Error(`main.cjs missing ${token}`);
       }
       const preload = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'preload.cjs'), 'utf8');
-      if (!preload.includes('twilight:')) throw new Error('preload.cjs missing twilight bridge');
+      if (!preload.includes('audio:')) throw new Error('preload.cjs missing audio bridge');
       const panel = await fs.readFile(path.join(PUBLIC, 'src', 'settings-panel.js'), 'utf8');
       for (const token of ["id: 'audio'", 'refreshAudio', 'selectAudioBackend', 'selectAudioDsd']) {
         if (!panel.includes(token)) throw new Error(`settings-panel.js missing ${token}`);
@@ -494,6 +567,43 @@ async function main() {
         throw new Error('settings-panel.js must wire the EQ importer');
       }
       return 'native engine loader + IPC whitelist + EQ/parametric/OPRA/import';
+    });
+    // 更新：在线检查（GitHub release）+ 离线补丁包（zip + manifest + 逐文件 sha256）
+    await expect('update pipeline', async () => {
+      const updater = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'updater.cjs'), 'utf8');
+      for (const token of ['api.github.com', 'releases/latest', 'anemone-patch', 'sha256', 'safeRelative', 'relaunch']) {
+        if (!updater.includes(token)) throw new Error(`updater.cjs missing ${token}`);
+      }
+      const main = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'main.cjs'), 'utf8');
+      for (const token of ["'updates:check'", "'updates:pick'", "'updates:apply'", "'updates:relaunch'", 'createUpdater']) {
+        if (!main.includes(token)) throw new Error(`main.cjs missing ${token}`);
+      }
+      const preload = await fs.readFile(path.join(ROOT, 'app', 'desktop', 'preload.cjs'), 'utf8');
+      for (const token of ['updates:', 'check:', 'pick:', 'inspect:', 'download:', 'apply:']) {
+        if (!preload.includes(token)) throw new Error(`preload.cjs missing ${token}`);
+      }
+      const panel = await fs.readFile(path.join(PUBLIC, 'src', 'settings-panel.js'), 'utf8');
+      for (const token of ['data-settings-pane="update"', 'data-update-check', 'data-update-pick', 'data-update-apply', 'anemone?.updates']) {
+        if (!panel.includes(token)) throw new Error(`settings-panel.js missing ${token}`);
+      }
+      const builder = await fs.readFile(path.join(ROOT, 'tools', 'build-patch.mjs'), 'utf8');
+      for (const token of ['writeZip', 'anemone-patch', 'public/assets']) {
+        if (!builder.includes(token)) throw new Error(`build-patch.mjs missing ${token}`);
+      }
+      // zip 读写往返：应用侧读的和打包工具写的是同一份实现。
+      const { createRequire } = await import('node:module');
+      const require = createRequire(import.meta.url);
+      const { writeZip, readZip } = require(path.join(ROOT, 'app', 'desktop', 'zip.cjs'));
+      const sample = writeZip([
+        { name: 'manifest.json', data: JSON.stringify({ format: 'anemone-patch', version: '1.2.3' }) },
+        { name: 'public/src/app.js', data: 'x'.repeat(4096) },
+      ]);
+      const back = readZip(sample);
+      if (back.get('manifest.json')?.toString('utf8') !== JSON.stringify({ format: 'anemone-patch', version: '1.2.3' })) {
+        throw new Error('zip manifest round-trip failed');
+      }
+      if (back.get('public/src/app.js')?.length !== 4096) throw new Error('zip payload round-trip failed');
+      return 'release check + zip patch + per-file sha256 + settings UI';
     });
   } catch (error) {
     fail('server checks', error.message);

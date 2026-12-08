@@ -34,6 +34,13 @@
           <strong>换人</strong>
           <button type="button" class="wp-dock__close" data-dock-close aria-label="关闭">×</button>
         </header>
+        <div class="wp-dock__favbar">
+          <button type="button" class="wp-dock__favtoggle" id="dockCastFavOnly" aria-pressed="false" title="只看收藏的角色">
+            <span aria-hidden="true">★</span>
+            <b>收藏</b>
+            <em id="dockCastFavCount" hidden></em>
+          </button>
+        </div>
         <label class="wp-dock__search"><input type="search" id="dockCastSearch" placeholder="角色名 / 编号" aria-label="搜索角色"></label>
         <div class="wp-dock__list" id="dockCastList" role="list"></div>
       </div>

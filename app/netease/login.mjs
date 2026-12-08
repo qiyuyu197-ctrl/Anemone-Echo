@@ -1566,6 +1566,40 @@ export async function resolveTrackAudio(identity, id, { level = 'auto' } = {}) {
     if (got && !got.trial) best = got;
   }
 
+  /* D. eapi 全灭但账号其实能听：换 weapi（网页播放器那套传输）再问一次。
+   *
+   * 实测（同一账号、同一首歌、同一时刻）：eapi 的 player/url/v1 对所有档位都回
+   * `-460 检测到您的网络环境存在风险，请稍后再试`，而 weapi 的同名接口直接给出
+   * 320kbps 的地址（HTTP 206 + audio/mpeg）。这不是版权问题，是 eapi 这条传输被风控。
+   * 所以只换传输、不换歌：同一首歌、同一个账号、同一个版本。 */
+  if (!best) {
+    for (const lv of ['lossless', 'exhigh', 'standard']) {
+      try {
+        const res = await weapiRequest('/api/song/enhance/player/url/v1', {
+          ids: JSON.stringify([key]),
+          level: lv,
+          encodeType: lv === 'lossless' ? 'flac' : 'mp3',
+        }, identity);
+        const body = res.body || {};
+        const d = Array.isArray(body.data) ? body.data[0] : body.data;
+        if (Number(body.code) !== 200 || !d?.url) continue;
+        const gotLevel = String(d.level || lv).toLowerCase();
+        best = {
+          url: d.url,
+          via: `weapi@${gotLevel}`,
+          level: gotLevel,
+          requested: lv,
+          bitrate: Number(d.br) || 0,
+          bytes: Number(d.size) || 0,
+          type: d.type || (gotLevel === 'lossless' ? 'flac' : 'mp3'),
+          trial: !!d.freeTrialInfo,
+          transport: 'weapi',
+        };
+        break;
+      } catch { /* 换下一档 */ }
+    }
+  }
+
   if (best) {
     // 有损结果（exhigh / higher / standard）只缓存 60 秒：网易云的档位会随请求波动，
     // 撞上一次 128k 不该把这首歌锁死 10 分钟（用户会以为"切档没效果"）。
@@ -1577,9 +1611,11 @@ export async function resolveTrackAudio(identity, id, { level = 'auto' } = {}) {
     }
     return best;
   }
+  // 所有档位、两条传输都拿不到：只有这时才认定「这首确实播不了」。
+  const detail = lastError?.tried?.join('、') || `code ${lastError?.code || '?'}`;
   throw new NeteaseError(
-    `这个账号拿不到这首的音频（${lastError?.tried?.join('、') || `code ${lastError?.code || '?'}`}，可能没匹配到 / 版权受限）`,
-    { code: lastError?.code, status: 404 },
+    '网易云没有返回这首的可播放地址（可能已被风控或下架）',
+    { code: lastError?.code, status: 404, detail },
   );
 }
 

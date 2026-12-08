@@ -211,6 +211,89 @@ button:focus-visible {
   color: var(--dock-ink);
 }
 
+/* 换人列表里的一行：主按钮 + 右侧收藏星。
+ * 星不能塞进 .dock-row（按钮套按钮是非法结构），所以外面多一层定位容器。 */
+.dock-item {
+  position: relative;
+  display: flex;
+  flex: none;
+}
+.dock-item .dock-row {
+  flex: 1 1 auto;
+  width: 100%;
+  padding-right: 32px;
+}
+
+.dock-fav {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 1px solid transparent;
+  color: rgba(243, 232, 214, .45);
+  font-size: calc(12px * var(--font-scale, 1));
+  line-height: 1;
+  opacity: .75;
+  transition: opacity .15s ease, color .15s ease, background .15s ease, border-color .15s ease;
+}
+.dock-item:hover .dock-fav,
+.dock-item:focus-within .dock-fav,
+.dock-fav.is-on { opacity: 1; }
+.dock-fav:hover { background: rgba(255, 246, 232, .14); color: #ffe6b8; }
+.dock-fav.is-on { color: #f0c46a; }
+.dock-fav:focus-visible { outline: 1px solid rgba(255, 236, 200, .8); outline-offset: 1px; }
+
+/* 「只看收藏」开关：放在换人标题下面、搜索框上面。 */
+.wp-dock__favbar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  padding: 8px 0 0;
+}
+
+.wp-dock__favtoggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid rgba(255, 246, 232, .16);
+  border-radius: 8px;
+  background: rgba(255, 246, 232, .05);
+  color: #e4d3b6;
+  font-size: calc(11px * var(--font-scale, 1));
+  letter-spacing: .04em;
+  line-height: 1;
+  transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+.wp-dock__favtoggle span {
+  font-size: calc(12.5px * var(--font-scale, 1));
+  color: rgba(243, 232, 214, .55);
+}
+.wp-dock__favtoggle b { font-weight: 400; }
+.wp-dock__favtoggle em {
+  font-style: normal;
+  font-size: calc(9.5px * var(--font-scale, 1));
+  opacity: .85;
+}
+.wp-dock__favtoggle em[hidden] { display: none; }
+.wp-dock__favtoggle:hover {
+  background: var(--dock-hover);
+  border-color: rgba(255, 240, 214, .34);
+  color: var(--dock-ink-strong);
+}
+.wp-dock__favtoggle.is-active {
+  border-color: rgba(240, 196, 106, .62);
+  background: rgba(240, 196, 106, .18);
+  color: #f6d995;
+}
+.wp-dock__favtoggle.is-active span { color: #f6d995; }
+
 .dock-row:hover,
 .dock-row:focus-visible {
   background: var(--dock-hover);

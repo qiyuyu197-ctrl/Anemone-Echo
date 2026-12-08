@@ -1,6 +1,10 @@
 import { Storage, esc } from './util.js';
 import { importEqText } from './eq-import.js';
 import {
+  PROACTIVE_INTERVAL_DEFAULT, PROACTIVE_INTERVAL_MAX, PROACTIVE_INTERVAL_MIN,
+  readProactiveEnabled, readProactiveInterval, writeProactiveEnabled, writeProactiveInterval,
+} from './pet-dialogue.js';
+import {
   FONT_SCALE_MAX, FONT_SCALE_MIN, normalizeFontScale, saveFontScale,
 } from './font-scale.js';
 import {
@@ -27,6 +31,7 @@ const TABS = [
   { id: 'audio', label: '音频' },
   { id: 'wallpaper', label: '壁纸' },
   { id: 'pet', label: '桌宠' },
+  { id: 'update', label: '更新' },
   { id: 'global', label: '全局' },
 ];
 
@@ -96,6 +101,49 @@ const PANEL_MARKUP = `
           <div class="settings-panel__copy"><strong>主动搭话</strong><p>安静一段时间后，她会自己开口说一句；有互动就重新计时。</p></div>
           <label class="switch"><input type="checkbox" data-setting="proactive"><span></span></label>
         </div>
+        <div class="settings-panel__row" data-proactive-interval-row>
+          <div class="settings-panel__copy"><strong>主动搭话间隔</strong><p data-setting-hint="proactiveInterval">安静多少分钟后她开口。桌宠窗口与首页共用这个值。</p></div>
+          <div class="settings-panel__range">
+            <input type="range" min="${PROACTIVE_INTERVAL_MIN}" max="${PROACTIVE_INTERVAL_MAX}" step="1" data-setting-range="proactiveInterval">
+            <output data-setting-output="proactiveInterval" data-output-unit="分钟">${PROACTIVE_INTERVAL_DEFAULT}分钟</output>
+          </div>
+        </div>
+        <div class="settings-panel__row">
+          <div class="settings-panel__copy"><strong>播放面板</strong><p>左边一张方形封面、右边滚动歌词（快捷键 C）；面板打开时不显示角色立绘，两种歌词显示方式通用。</p></div>
+          <label class="switch"><input type="checkbox" data-setting="coverMode"><span></span></label>
+        </div>
+        <div class="settings-panel__row">
+          <div class="settings-panel__copy"><strong>显示角色立绘</strong><p>关掉之后舞台上只剩封面与字幕，适合纯听歌（快捷键 L）。</p></div>
+          <label class="switch"><input type="checkbox" data-setting="stageLive2d"><span></span></label>
+        </div>
+        <div class="settings-panel__row">
+          <div class="settings-panel__copy"><strong>自定义背景</strong><p>导入自己的图片当舞台背景，最多 12 张；不支持内置图库。</p></div>
+          <div class="settings-backdrop__actions">
+            <button type="button" class="settings-panel__action" data-backdrop-import>选择图片</button>
+            <button type="button" class="settings-panel__action" data-backdrop-clear>恢复默认</button>
+          </div>
+        </div>
+        <div class="settings-panel__row" data-backdrop-row>
+          <div class="settings-panel__copy"><strong>幻灯片轮播</strong><p>把导入的图当成一个合集，按顺序切换（至少导入 2 张）。切换时淡入淡出，窗口最小化时暂停。</p></div>
+          <label class="switch"><input type="checkbox" data-setting="backdropSlideshow"><span></span></label>
+        </div>
+        <div class="settings-panel__row" data-backdrop-row>
+          <div class="settings-panel__copy"><strong>轮播间隔</strong><p>每张停留多久，5 ~ 600 秒都能填。只有打开轮播时才生效。</p></div>
+          <div class="settings-panel__range">
+            <input type="range" min="5" max="600" step="1" data-setting-range="backdropInterval">
+            <input class="settings-panel__number" type="number" min="5" max="600" step="1" data-setting-number="backdropInterval" aria-label="轮播间隔（秒）">
+            <output data-setting-output="backdropInterval" data-output-unit=" 秒">30 秒</output>
+          </div>
+        </div>
+        <div class="settings-panel__row" data-backdrop-row>
+          <div class="settings-panel__copy"><strong>背景清晰度</strong><p>100 用原图；往下会烘焙一层模糊，低配机更省一点。</p></div>
+          <div class="settings-panel__range">
+            <input type="range" min="0" max="100" step="1" data-setting-range="backdropClarity">
+            <output data-setting-output="backdropClarity">100%</output>
+          </div>
+        </div>
+        <div class="settings-backdrop" data-backdrop-list></div>
+        <p class="settings-panel__note" data-backdrop-note hidden></p>
       </section>
 
       <section class="settings-panel__pane" role="tabpanel" data-settings-pane="playback" hidden>
@@ -273,6 +321,38 @@ const PANEL_MARKUP = `
         <pre class="settings-audio-report" data-audio-report hidden></pre>
       </section>
 
+      <section class="settings-panel__pane" role="tabpanel" data-settings-pane="update">
+        <div class="settings-panel__row">
+          <div class="settings-panel__copy">
+            <strong>版本</strong>
+            <p>当前 <b data-update-current>—</b><span data-update-latest></span></p>
+          </div>
+          <button type="button" class="settings-panel__action" data-update-check>检查更新</button>
+        </div>
+
+        <p class="settings-panel__note" data-update-status>点「检查更新」联网查询最新版本；没有网络时可以直接用离线更新包。</p>
+        <pre class="settings-update__notes" data-update-notes hidden></pre>
+        <div class="settings-panel__row" data-update-download hidden>
+          <div class="settings-panel__copy">
+            <strong>下载并安装</strong>
+            <p data-update-package>—</p>
+          </div>
+          <button type="button" class="settings-panel__action" data-update-install-online>下载并安装</button>
+        </div>
+        <div class="settings-update__progress" data-update-progress hidden><span></span></div>
+
+        <div class="settings-panel__row">
+          <div class="settings-panel__copy">
+            <strong>离线更新包</strong>
+            <p>选择一个 .zip 补丁包，逐文件校验 sha256 通过后才会覆盖安装并重启，不需要联网。</p>
+          </div>
+          <button type="button" class="settings-panel__action" data-update-pick>选择安装包</button>
+        </div>
+        <p class="settings-panel__note" data-update-package-state>还没有选择安装包。</p>
+        <button type="button" class="settings-panel__action settings-update__apply" data-update-apply hidden>安装并重启</button>
+        <p class="settings-panel__note settings-update__hint" data-update-backup hidden></p>
+      </section>
+
       <div class="settings-panel__foot">
         <button type="button" class="settings-panel__action" data-settings-action="open-data">查看数据目录</button>
         <span class="settings-panel__version" data-settings-version></span>
@@ -283,6 +363,23 @@ const PANEL_MARKUP = `
 
 function readBoolean(key, fallback) {
   return Storage.read(key, fallback) !== false;
+}
+
+/**
+ * 滑块右侧那个数值。默认按百分比显示（界面缩放、字号、Live2D 大小都是百分数），
+ * 主动搭话间隔是分钟，靠 data-output-unit 换单位。
+ */
+function formatRangeOutput(output, value) {
+  const unit = output?.dataset?.outputUnit || '%';
+  const key = output?.dataset?.settingOutput || '';
+  const number = Number(value);
+  // 轮播间隔顺便说人话：90 秒 → "90 秒（1 分 30 秒）"，填大数时不用自己换算。
+  if (key === 'backdropInterval' && Number.isFinite(number) && number >= 60) {
+    const min = Math.floor(number / 60);
+    const rest = number % 60;
+    return `${number}${unit}（${rest ? `${min} 分 ${rest} 秒` : `${min} 分钟`}）`;
+  }
+  return `${value}${unit}`;
 }
 
 function readPresentationStop() {
@@ -296,7 +393,20 @@ function readValues() {
     skipIntro: readBoolean('skipIntro', false),
     autoMemory: readBoolean('autoMemory', true),
     lowMode: readBoolean('lowMode', false),
-    proactive: readBoolean('proactive', true),
+    proactive: readProactiveEnabled(),
+    proactiveInterval: readProactiveInterval(),
+    // 封面播放面板 / 立绘开关 / 背景清晰度：都存在各自的键里。
+    coverMode: Storage.read('coverMode', false) === true,
+    stageLive2d: Storage.read('stageNoLive2d', false) !== true,
+    backdropSlideshow: Storage.read('customBackdropSlideshow', false) === true,
+    backdropInterval: (() => {
+      const value = Number(Storage.read('customBackdropInterval', 30));
+      return Number.isFinite(value) ? Math.min(600, Math.max(5, Math.round(value))) : 30;
+    })(),
+    backdropClarity: (() => {
+      const value = Number(Storage.read('customBackdropClarity', 100));
+      return Number.isFinite(value) ? Math.min(100, Math.max(0, Math.round(value))) : 100;
+    })(),
     characterMusicBound: readBoolean('characterMusicBound', true),
     presentationStop: readPresentationStop(),
     playbackFade: readBoolean('playbackFade', true),
@@ -338,6 +448,19 @@ export function mountSettingsPanel(host, adapter = {}) {
   const find = (selector) => panel.querySelector(selector);
   const toast = (text, ms) => adapter.toast?.(text, ms);
 
+  /**
+   * 主动搭话间隔：写进 `anemone.petProactive`，再通知当前界面的对话实例重排计时器。
+   *
+   * 两个窗口各有一份 `bindPetDialogue`，写 localStorage 会触发对方的 storage 事件，
+   * 所以桌宠窗口那一份不用额外通知。
+   */
+  function applyProactiveInterval(value, { refresh = false } = {}) {
+    const minutes = writeProactiveInterval(value);
+    adapter.apply?.('proactiveInterval', minutes);
+    if (refresh) refreshGeneral();
+    return minutes;
+  }
+
   function setTab(id) {
     const next = TABS.some((tab) => tab.id === id) ? id : 'general';
     state.tab = next;
@@ -371,10 +494,38 @@ export function mountSettingsPanel(host, adapter = {}) {
       const key = input.dataset.settingRange;
       if (key in values) input.value = String(values[key]);
     });
+    // 下拉框（目前只有背景轮播间隔）：按值回填。
+    panel.querySelectorAll('[data-setting-select]').forEach((select) => {
+      const key = select.dataset.settingSelect;
+      if (!(key in values)) return;
+      const wanted = String(values[key]);
+      const has = [...select.options].some((option) => option.value === wanted);
+      if (has) select.value = wanted;
+    });
+    // 与滑块配对的可填数字框。
+    panel.querySelectorAll('[data-setting-number]').forEach((field) => {
+      const key = field.dataset.settingNumber;
+      if (key in values) field.value = String(values[key]);
+    });
     panel.querySelectorAll('[data-setting-output]').forEach((output) => {
       const key = output.dataset.settingOutput;
-      if (key in values) output.textContent = `${values[key]}%`;
+      if (key in values) output.textContent = formatRangeOutput(output, values[key]);
     });
+
+    // 主动搭话关掉时，间隔滑块跟着变灰：避免看着能调却永远不生效。
+    const intervalRow = find('[data-proactive-interval-row]');
+    if (intervalRow) {
+      const on = Boolean(values.proactive);
+      intervalRow.classList.toggle('is-muted', !on);
+      const slider = intervalRow.querySelector('[data-setting-range]');
+      if (slider) slider.disabled = !on;
+      const hint = find('[data-setting-hint="proactiveInterval"]');
+      if (hint) {
+        hint.textContent = on
+          ? '安静多少分钟后她开口。桌宠窗口与首页共用这个值。'
+          : '主动搭话已关闭，打开上面的开关后这项才生效。';
+      }
+    }
 
     const usButton = panel.querySelector('[data-setting-segment="voiceLang"] button[data-value="us"]');
     const voiceAvailable = adapter.voiceAvailableUs
@@ -404,6 +555,31 @@ export function mountSettingsPanel(host, adapter = {}) {
   }
 
   function setSwitch(key, value) {
+    // 主动搭话开关和桌宠窗口共用 `anemone.petProactive`，不能按 key 直接写。
+    if (key === 'proactive') {
+      const enabled = writeProactiveEnabled(value);
+      adapter.apply?.('proactive', enabled);
+      return;
+    }
+    // 背景轮播的存在 customBackdrop* 键里（和 custom-backdrop.js 保持一致）。
+    if (key === 'backdropSlideshow') {
+      const on = value === true;
+      Storage.write('customBackdropSlideshow', on);
+      adapter.apply?.('backdropSlideshow', on);
+      return;
+    }
+    if (key === 'backdropInterval') {
+      const seconds = Math.min(600, Math.max(5, Math.round(Number(value) || 30)));
+      Storage.write('customBackdropInterval', seconds);
+      adapter.apply?.('backdropInterval', seconds);
+      return;
+    }
+    if (key === 'backdropClarity') {
+      const clarity = Math.min(100, Math.max(0, Math.round(Number(value) || 0)));
+      Storage.write('customBackdropClarity', clarity);
+      adapter.apply?.('backdropClarity', clarity);
+      return;
+    }
     Storage.write(key, value);
     adapter.apply?.(key, value);
   }
@@ -535,12 +711,214 @@ export function mountSettingsPanel(host, adapter = {}) {
   async function refreshVersion() {
     const node = find('[data-settings-version]');
     if (!node) return;
+    let version = '';
     try {
-      const version = await adapter.version?.();
+      version = await adapter.version?.();
       node.textContent = version ? `Anemone Echo ${version}` : '';
     } catch {
       node.textContent = '';
     }
+    const current = find('[data-update-current]');
+    if (current) current.textContent = version ? `v${version}` : '—';
+  }
+
+  /* ── 更新：在线检查 + 离线补丁包 ─────────────────────────────────────
+   * 检查走 GitHub release；安装只认 anemone-patch 格式的 zip，
+   * 每个文件先对 sha256，全部通过才写盘，写完重启。 */
+  const updateState = { report: null, pkg: null, busy: false };
+  const updateApi = () => window.anemone?.updates || null;
+
+  function setUpdateStatus(text, kind = '') {
+    const node = find('[data-update-status]');
+    if (!node) return;
+    node.textContent = text || '';
+    node.dataset.state = kind;
+  }
+
+  function setUpdateBusy(busy) {
+    updateState.busy = Boolean(busy);
+    for (const selector of ['[data-update-check]', '[data-update-pick]', '[data-update-install-online]', '[data-update-apply]']) {
+      const node = find(selector);
+      if (node) node.disabled = updateState.busy;
+    }
+  }
+
+  function renderUpdateReport(report) {
+    const latest = find('[data-update-latest]');
+    const downloadRow = find('[data-update-download]');
+    const packageText = find('[data-update-package]');
+    const notes = find('[data-update-notes]');
+    if (latest) {
+      latest.textContent = report?.latest && report.latest !== report.current ? ` → 最新 v${report.latest}` : '';
+    }
+    if (notes) {
+      const text = String(report?.notes || '').trim();
+      notes.textContent = text;
+      notes.hidden = !text;
+    }
+    const available = Boolean(report?.hasUpdate && report?.package?.url);
+    if (downloadRow) downloadRow.hidden = !available;
+    if (packageText && available) {
+      const mb = report.package.size ? `${(report.package.size / 1024 / 1024).toFixed(2)} MB` : '';
+      packageText.textContent = `${report.package.name}${mb ? ` · ${mb}` : ''}${report.package.sha256 ? ' · 已带校验值' : ''}`;
+    }
+  }
+
+  async function checkUpdates() {
+    const api = updateApi();
+    if (!api) {
+      setUpdateStatus('更新只在桌面版（安装版）里可用；当前是浏览器预览。', 'warn');
+      return;
+    }
+    if (updateState.busy) return;
+    setUpdateBusy(true);
+    setUpdateStatus('正在查询最新版本…');
+    try {
+      const report = await api.check();
+      updateState.report = report;
+      if (!report?.ok) {
+        setUpdateStatus(report?.error || '检查失败，请稍后再试。', 'error');
+        renderUpdateReport(null);
+        return;
+      }
+      renderUpdateReport(report);
+      if (report.hasUpdate) {
+        setUpdateStatus(report.package?.url
+          ? `发现新版本 v${report.latest}，可以下载安装，也可以使用离线更新包。`
+          : `发现新版本 v${report.latest}，发布页里没有补丁包，请到发布页下载安装包。`, 'ok');
+      } else {
+        setUpdateStatus(`已是最新版本（v${report.current}）。`, 'ok');
+      }
+    } catch (error) {
+      setUpdateStatus(`检查失败：${error?.message || error}`, 'error');
+    } finally {
+      setUpdateBusy(false);
+    }
+  }
+
+  function renderUpdateProgress(progress) {
+    const bar = find('[data-update-progress]');
+    if (!bar) return;
+    const total = Number(progress?.total) || 0;
+    const received = Number(progress?.received) || 0;
+    if (!received) { bar.hidden = true; return; }
+    bar.hidden = false;
+    const span = bar.querySelector('span');
+    const ratio = total ? Math.min(1, received / total) : 0;
+    if (span) span.style.width = `${Math.round(ratio * 100)}%`;
+    bar.dataset.label = total
+      ? `${(received / 1024 / 1024).toFixed(1)} / ${(total / 1024 / 1024).toFixed(1)} MB`
+      : `${(received / 1024 / 1024).toFixed(1)} MB`;
+  }
+
+  async function installOnline() {
+    const api = updateApi();
+    const report = updateState.report;
+    if (!api || !report?.package?.url) return;
+    if (updateState.busy) return;
+    setUpdateBusy(true);
+    setUpdateStatus('正在下载更新包…');
+    try {
+      const downloaded = await api.download(report.package);
+      if (!downloaded?.ok) {
+        setUpdateStatus(`下载失败：${downloaded?.error || '未知原因'}`, 'error');
+        return;
+      }
+      const applied = await api.apply(downloaded.file, { allowSame: false });
+      if (!applied?.ok) {
+        setUpdateStatus(`安装失败：${applied?.error || '未知原因'}`, 'error');
+        return;
+      }
+      setUpdateStatus(`已安装 v${applied.version}（${applied.written} 个文件），正在重启…`, 'ok');
+      setTimeout(() => { void api.relaunch?.(); }, 800);
+    } catch (error) {
+      setUpdateStatus(`安装失败：${error?.message || error}`, 'error');
+    } finally {
+      setUpdateBusy(false);
+      renderUpdateProgress(null);
+    }
+  }
+
+  function renderPickedPackage(state) {
+    const node = find('[data-update-package-state]');
+    const applyButton = find('[data-update-apply]');
+    const backup = find('[data-update-backup]');
+    if (backup) { backup.hidden = true; backup.textContent = ''; }
+    if (!state?.report) {
+      if (node) node.textContent = '还没有选择安装包。';
+      if (applyButton) applyButton.hidden = true;
+      return;
+    }
+    const report = state.report;
+    if (!report.ok) {
+      if (node) node.textContent = `这个包不能用：${report.error || '校验失败'}`;
+      if (applyButton) applyButton.hidden = true;
+      return;
+    }
+    const same = report.same;
+    const older = report.older;
+    const mb = `${(report.bytes / 1024 / 1024).toFixed(2)} MB`;
+    if (node) {
+      node.textContent = `v${report.version} · ${report.files} 个文件 · ${mb} · 校验通过`
+        + (older ? '（比当前版本旧）' : same ? '（与当前版本相同）' : '');
+    }
+    if (applyButton) {
+      applyButton.hidden = older;
+      applyButton.textContent = same ? '重新安装并重启' : '安装并重启';
+    }
+  }
+
+  async function pickPackage() {
+    const api = updateApi();
+    if (!api) {
+      setUpdateStatus('更新只在桌面版（安装版）里可用；当前是浏览器预览。', 'warn');
+      return;
+    }
+    if (updateState.busy) return;
+    try {
+      const picked = await api.pick();
+      if (!picked || picked.canceled) return;
+      updateState.pkg = picked.report || null;
+      renderPickedPackage(updateState.pkg ? { report: updateState.pkg } : null);
+      if (picked.report?.ok) setUpdateStatus('安装包校验通过，点下面的按钮安装并重启。', 'ok');
+    } catch (error) {
+      setUpdateStatus(`读取安装包失败：${error?.message || error}`, 'error');
+    }
+  }
+
+  async function applyPackage() {
+    const api = updateApi();
+    const report = updateState.pkg;
+    if (!api || !report?.ok) return;
+    if (updateState.busy) return;
+    setUpdateBusy(true);
+    setUpdateStatus('正在安装…');
+    try {
+      const applied = await api.apply(report.file, { allowSame: report.same });
+      if (!applied?.ok) {
+        setUpdateStatus(`安装失败：${applied?.error || '未知原因'}`, 'error');
+        return;
+      }
+      const backup = find('[data-update-backup]');
+      if (backup) {
+        backup.hidden = false;
+        backup.textContent = applied.written
+          ? `已替换 ${applied.written} 个文件${applied.skipped ? `，${applied.skipped} 个未变` : ''}${applied.backupDir ? `；原文件备份在 ${applied.backupDir}` : ''}。`
+          : '所有文件都已经是这个版本，未做改动。';
+      }
+      setUpdateStatus(`已安装 v${applied.version}，正在重启…`, 'ok');
+      setTimeout(() => { void api.relaunch?.(); }, 900);
+    } catch (error) {
+      setUpdateStatus(`安装失败：${error?.message || error}`, 'error');
+    } finally {
+      setUpdateBusy(false);
+    }
+  }
+
+  function bindUpdateProgress() {
+    const api = updateApi();
+    if (!api?.onProgress) return;
+    try { api.onProgress(renderUpdateProgress); } catch { /* 旧版 preload */ }
   }
 
   /* ── 高保真音频（原生引擎） ─────────────────────────────────────────
@@ -1060,11 +1438,19 @@ export function mountSettingsPanel(host, adapter = {}) {
     void refreshShortcuts();
     void refreshVersion();
     void refreshAudio();
+    renderPickedPackage(updateState.pkg ? { report: updateState.pkg } : null);
+    bindUpdateProgress();
   }
 
   panel.addEventListener('click', async (event) => {
     const tab = event.target.closest('[data-settings-tab]');
     if (tab) { setTab(tab.dataset.settingsTab); return; }
+
+    // ── 更新页 ──────────────────────────────────────────────────────
+    if (event.target.closest('[data-update-check]')) { await checkUpdates(); return; }
+    if (event.target.closest('[data-update-install-online]')) { await installOnline(); return; }
+    if (event.target.closest('[data-update-pick]')) { await pickPackage(); return; }
+    if (event.target.closest('[data-update-apply]')) { await applyPackage(); return; }
 
     // ── 高保真音频页的按钮 ──────────────────────────────────────────
     const backend = event.target.closest('[data-audio-backend]');
@@ -1187,8 +1573,49 @@ export function mountSettingsPanel(host, adapter = {}) {
   });
 
   panel.addEventListener('change', (event) => {
+    // 下拉框先处理：它们没有 data-setting，走不到下面的开关分支。
+    const select = event.target.closest('[data-setting-select]');
+    if (select) {
+      setSwitch(select.dataset.settingSelect, select.value);
+      refreshGeneral();
+      return;
+    }
+    // 数字输入框（轮播间隔的精确值）：和滑块写同一个键。
+    const numberField = event.target.closest('[data-setting-number]');
+    if (numberField) {
+      const key = numberField.dataset.settingNumber;
+      const min = Number(numberField.min) || 0;
+      const max = Number(numberField.max) || 1e9;
+      const value = Math.min(max, Math.max(min, Math.round(Number(numberField.value) || min)));
+      numberField.value = String(value);
+      setSwitch(key, value);
+      refreshGeneral();
+      return;
+    }
+    /**
+     * 普通滑块在松手（change）时落盘。
+     *
+     * 之前只有 fontScale / scale / uiScale 在拖动时就写，其余（背景清晰度、
+     * 轮播间隔）压根没有提交路径 —— 界面上的数字会动，值却没存下来。
+     * 这里统一兜住，排除已经在别处提交过的那几个。
+     */
+    const range = event.target.closest('[data-setting-range]');
+    if (range) {
+      const key = range.dataset.settingRange;
+      if (key && !['proactiveInterval', 'fontScale', 'scale', 'uiScale'].includes(key)) {
+        setSwitch(key, range.value);
+        refreshGeneral();
+      }
+      return;
+    }
     const input = event.target.closest('[data-setting]');
     if (!input) {
+      // 主动搭话间隔：拖动只是预览，松手才真正落盘。
+      const interval = event.target.closest('[data-setting-range="proactiveInterval"]');
+      if (interval) {
+        applyProactiveInterval(interval.value, { refresh: true });
+        return;
+      }
       // 音频页的原生控件
       const dsd = event.target.closest('[data-audio-dsd]');
       if (dsd) { void selectAudioDsd(dsd.value); return; }
@@ -1251,7 +1678,14 @@ export function mountSettingsPanel(host, adapter = {}) {
     if (!input) return;
     const key = input.dataset.settingRange;
     const output = panel.querySelector(`[data-setting-output="${key}"]`);
-    if (output) output.textContent = `${input.value}%`;
+    if (output) output.textContent = formatRangeOutput(output, input.value);
+    // 滑块旁边那个可填数字框跟着走，两边始终显示同一个值。
+    const paired = panel.querySelector(`[data-setting-number="${key}"]`);
+    if (paired) paired.value = String(input.value);
+    if (key === 'proactiveInterval') {
+      // 拖动时只更新数字，松手（change）才落盘并重排计时器，免得一直重设定时器。
+      return;
+    }
     if (key === 'fontScale') {
       const value = saveFontScale(input.value);
       adapter.apply?.('fontScale', value);
@@ -1276,6 +1710,11 @@ export function mountSettingsPanel(host, adapter = {}) {
       return;
     }
     if (key === 'voiceLang' || key === 'memoryLang' || key === 'wallpaperFps') {
+      refreshGeneral();
+      return;
+    }
+    // 主动搭话的开关和间隔在桌宠窗口里也能改，滑块要跟着走。
+    if (key === 'petProactive') {
       refreshGeneral();
       return;
     }

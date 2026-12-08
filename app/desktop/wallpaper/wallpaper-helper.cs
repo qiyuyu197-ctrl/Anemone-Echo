@@ -364,7 +364,7 @@ internal static class AnemoneWallpaperHelper
                 SetWindowPos(_window, defView, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
-        ResizeToParent();
+        ApplyPlacement();
         Emit("attached", "\"mode\":\"" + _mode + "\",\"parent\":\"" + Escape(parentClass) + "\"");
         return true;
     }
@@ -412,24 +412,62 @@ internal static class AnemoneWallpaperHelper
 
     private static int _lastWidth = -1;
     private static int _lastHeight = -1;
+    private static int _lastX = -1;
+    private static int _lastY = -1;
 
-    private static void ResizeToParent()
+    /// <summary>
+    /// 目标矩形（物理像素，虚拟桌面坐标）。多显示器时必须按显示器摆放：
+    /// 桌面层（WorkerW）的客户区横跨**所有**屏幕，无脑铺满就会让界面横跨两台显示器，
+    /// 画布变成 4456×940 那种尺寸，人物正好落在两块屏的接缝上。
+    /// 主进程把要占的那块屏幕的 workArea 传进来，这里只把窗口摆到那个矩形上。
+    /// </summary>
+    private static RECT _targetRect;
+    private static bool _hasTargetRect;
+
+    private static void SetTargetRect(int x, int y, int width, int height)
     {
-        RECT rect;
-        if (!GetClientRect(_target, out rect)) return;
-        var width = Math.Max(1, rect.Right - rect.Left);
-        var height = Math.Max(1, rect.Bottom - rect.Top);
-        // 看门狗每 5 秒都会调这里：尺寸没变就别重设窗口 + 强制重绘
-        // （InvalidateRect/UpdateWindow 会让整个 1920x1080 重画一遍，还会闪）。
-        if (width == _lastWidth && height == _lastHeight) return;
+        _targetRect = new RECT { Left = x, Top = y, Right = x + Math.Max(1, width), Bottom = y + Math.Max(1, height) };
+        _hasTargetRect = true;
+        _lastWidth = -1;
+        _lastHeight = -1;
+        _lastX = -1;
+        _lastY = -1;
+    }
+
+    private static void ApplyPlacement()
+    {
+        RECT parentClient;
+        if (!GetClientRect(_target, out parentClient)) return;
+        var parentOrigin = new POINT { X = 0, Y = 0 };
+        ClientToScreen(_target, ref parentOrigin);
+
+        int x = 0;
+        int y = 0;
+        int width = Math.Max(1, parentClient.Right - parentClient.Left);
+        int height = Math.Max(1, parentClient.Bottom - parentClient.Top);
+
+        if (_hasTargetRect)
+        {
+            width = Math.Max(1, _targetRect.Right - _targetRect.Left);
+            height = Math.Max(1, _targetRect.Bottom - _targetRect.Top);
+            // 子窗口坐标相对父客户区，所以要先减掉父客户区在屏幕上的原点。
+            x = _targetRect.Left - parentOrigin.X;
+            y = _targetRect.Top - parentOrigin.Y;
+        }
+
+        // 看门狗每 5 秒都会调这里：位置尺寸都没变就别重设窗口 + 强制重绘
+        // （InvalidateRect/UpdateWindow 会让整块屏幕重画一遍，还会闪）。
+        if (x == _lastX && y == _lastY && width == _lastWidth && height == _lastHeight) return;
+        _lastX = x;
+        _lastY = y;
         _lastWidth = width;
         _lastHeight = height;
+
         // 窗口身上还挂着非客户区（Electron / DWM 那圈看不见的边框），
-        // 直接按父客户区设尺寸，客户区就小一圈 —— 1920 的桌面上左右各露 7px、
-        // 底下露 7px，看着就是"壁纸没铺满"。
-        // 这里先按父客户区放一次，量出非客户区到底有多厚，再把窗口往外撑、
-        // 往左上挪，直到**客户区**正好压在父客户区上。
-        SetWindowPos(_window, IntPtr.Zero, 0, 0, width, height,
+        // 直接按目标尺寸设，客户区就小一圈 —— 屏幕边缘会露一条缝。
+        // 先按目标矩形放一次，量出非客户区厚度，再把窗口往外撑、往左上挪，
+        // 直到**客户区**正好压在目标矩形上。
+        SetWindowPos(_window, IntPtr.Zero, x, y, width, height,
             SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         RECT windowRect;
         RECT clientRect;
@@ -443,7 +481,7 @@ internal static class AnemoneWallpaperHelper
             var insetTop = origin.Y - windowRect.Top;
             if (extraX > 0 || extraY > 0 || insetLeft != 0 || insetTop != 0)
             {
-                SetWindowPos(_window, IntPtr.Zero, -insetLeft, -insetTop,
+                SetWindowPos(_window, IntPtr.Zero, x - insetLeft, y - insetTop,
                     width + Math.Max(0, extraX), height + Math.Max(0, extraY),
                     SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
             }
@@ -527,7 +565,7 @@ internal static class AnemoneWallpaperHelper
         }
         // 父窗口没变，但 z 序可能被 explorer 重排过：壁纸浮到图标层上面就会盖住桌面图标。
         KeepBelowDefView();
-        ResizeToParent();
+        ApplyPlacement();
     }
 
     private static readonly string[] UiClassDenylist =
@@ -928,7 +966,7 @@ internal static class AnemoneWallpaperHelper
         }
         if (args.Length == 0 || args[0] != "attach")
         {
-            Console.Error.WriteLine("usage: AnemoneWallpaperHelper.exe attach --hwnd <handle> [--forward-mouse] [--zguard]");
+            Console.Error.WriteLine("usage: AnemoneWallpaperHelper.exe attach --hwnd <handle> [--rect x y w h] [--forward-mouse] [--zguard]");
             return 2;
         }
         long hwnd = 0;
@@ -938,6 +976,20 @@ internal static class AnemoneWallpaperHelper
             {
                 case "--hwnd":
                     if (index + 1 < args.Length) hwnd = ParseHwnd(args[++index]);
+                    break;
+                case "--rect":
+                    // --rect X Y W H（物理像素、虚拟桌面坐标）：只占某一块显示器。
+                    if (index + 4 < args.Length)
+                    {
+                        int rx, ry, rw, rh;
+                        if (int.TryParse(args[index + 1], out rx) && int.TryParse(args[index + 2], out ry)
+                            && int.TryParse(args[index + 3], out rw) && int.TryParse(args[index + 4], out rh)
+                            && rw > 0 && rh > 0)
+                        {
+                            SetTargetRect(rx, ry, rw, rh);
+                        }
+                        index += 4;
+                    }
                     break;
                 case "--forward-mouse":
                     _forwardMouse = true;
@@ -990,6 +1042,22 @@ internal static class AnemoneWallpaperHelper
                     if (command == "cover")
                     {
                         Emit("cover", "\"visible\":" + (IsWindowVisibleAtSamples() ? "true" : "false"));
+                        continue;
+                    }
+                    if (command.StartsWith("rect "))
+                    {
+                        // 换屏幕 / 改分辨率后主进程会发新的目标矩形，这里就地重摆一次。
+                        var parts = command.Split(' ');
+                        int rx, ry, rw, rh;
+                        if (parts.Length >= 5
+                            && int.TryParse(parts[1], out rx) && int.TryParse(parts[2], out ry)
+                            && int.TryParse(parts[3], out rw) && int.TryParse(parts[4], out rh)
+                            && rw > 0 && rh > 0)
+                        {
+                            SetTargetRect(rx, ry, rw, rh);
+                            ApplyPlacement();
+                            Emit("rect", "\"x\":" + rx + ",\"y\":" + ry + ",\"width\":" + rw + ",\"height\":" + rh);
+                        }
                         continue;
                     }
                     if (command == "foreground")

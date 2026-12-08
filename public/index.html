@@ -31,6 +31,8 @@
 </head>
 <body>
   <div class="world" aria-hidden="true">
+    <!-- 自定义背景（自己导入的图）。没有选中时隐藏，完全不影响默认的水彩世界观。 -->
+    <div class="world__custom" id="worldCustom" hidden></div>
     <div class="world__artwrap">
       <img class="world__art" id="theatreArt" alt="" draggable="false">
       <img class="world__art" id="theatreArtNext" alt="" draggable="false">
@@ -149,6 +151,8 @@
 
           <div class="stage__tools">
             <button type="button" id="btnToggleLyrics" title="显示或隐藏歌词" aria-controls="stageLyrics" aria-pressed="true"><img src="/assets/gameui/icon_music.png" alt=""><span>歌词</span></button>
+            <button type="button" id="btnCoverMode" title="播放面板（C）" aria-pressed="false"><span class="stage-cover-glyph" aria-hidden="true"></span><span>播放面板</span></button>
+            <button type="button" id="btnStageLive2d" title="隐藏角色立绘（L）" aria-pressed="true"><span class="stage-figure-glyph" aria-hidden="true"></span><span>立绘</span></button>
             <button type="button" id="btnStageExpand" title="隐藏界面（H）" aria-label="隐藏界面"><span class="stage-eye" aria-hidden="true"></span></button>
             <button type="button" id="btnStageActions" title="角色操作（舞台右键）" aria-label="角色操作" aria-expanded="false" aria-controls="stageActions" aria-haspopup="menu"><span class="stage-orbit" aria-hidden="true"></span></button>
           </div>
@@ -167,7 +171,29 @@
             </div>
           </aside>
 
+          <!--
+            「封面 + 歌词」播放模式：左边专辑封面，右边滚动歌词。
+            和右边的 stage-lyrics 是同一份歌词数据，只是换一种呈现；
+            两种布局由 body 上的 is-lyrics-cover 切换，不会同时出现。
+          -->
+          <section class="cover-mode" id="coverMode" aria-label="播放面板" hidden>
+            <div class="cover-mode__art">
+              <div class="cover-mode__disc" id="coverModeDisc">
+                <img id="coverModeArt" alt="" draggable="false">
+                <span class="cover-mode__note" id="coverModeNote" aria-hidden="true">♪</span>
+              </div>
+              <h2 class="cover-mode__title" id="coverModeTitle">还没有在放的曲子</h2>
+              <p class="cover-mode__meta" id="coverModeMeta"></p>
+            </div>
+            <div class="cover-mode__lyrics">
+              <div class="lyrics-scroll cover-mode__scroll" id="coverModeScroll" tabindex="0" aria-label="滚动歌词">
+                <div class="lyrics-list" id="coverModeLyrics"></div>
+              </div>
+            </div>
+          </section>
+
           <div class="cinema-caption" id="cinemaCaption" aria-live="polite" hidden></div>
+
           <div class="stage__bottom-fade" aria-hidden="true"></div>
         </div>
 
@@ -208,7 +234,7 @@
             <div>
               <h2>选择角色</h2>
             </div>
-            <div class="cast-drawer__meta"><label class="search-box cast-search"><img src="/assets/gameui/icon_search.png" alt=""><input id="castSearch" type="search" placeholder="角色名 / 编号" aria-label="搜索角色"></label><span id="railIndex"></span><button type="button" id="btnCastClose" aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button></div>
+            <div class="cast-drawer__meta"><label class="search-box cast-search"><img src="/assets/gameui/icon_search.png" alt=""><input id="castSearch" type="search" placeholder="角色名 / 编号" aria-label="搜索角色"></label><button type="button" class="cast-drawer__fav" id="btnCastFavOnly" aria-pressed="false" aria-label="只看收藏的角色" title="只看收藏的角色"><span aria-hidden="true">★</span><em id="castFavCount" hidden></em></button><span id="railIndex"></span><button type="button" id="btnCastClose" aria-label="关闭"><img src="/assets/gameui/icon_close.png" alt=""></button></div>
           </div>
           <div class="theatre__rail" id="characterRail" aria-label="可选角色"></div>
         </section>
@@ -553,8 +579,19 @@
             <button type="button" data-lang="en">EN</button>
           </div>
           <button type="button" class="soft-btn" id="btnSongMode" title="切换播放模式"><img src="/assets/gameui/music_repeat.png" alt=""><span id="songModeLabel">列表</span></button>
+          <button type="button" class="playerbar__mode" id="btnNowQueue" title="正在播放" aria-label="正在播放列表" aria-expanded="false" aria-controls="nowQueuePanel">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M4 12h10M4 17h6"/><circle cx="17.5" cy="16" r="2.4"/><path d="M19.9 16V7.4l2.1-.7"/></svg>
+          </button>
           <button type="button" class="playerbar__mode" id="btnPlayerLyrics" title="编辑歌词" aria-label="编辑歌词"><img src="/assets/gameui/icon_edit.png" alt=""></button>
         </div>
+      </section>
+      <section class="now-queue" id="nowQueuePanel" hidden aria-label="正在播放">
+        <header class="now-queue__head">
+          <span class="now-queue__title">正在播放</span>
+          <em class="now-queue__source" id="nowQueueSource">—</em>
+          <button type="button" class="now-queue__close" id="btnNowQueueClose" aria-label="收起播放列表">×</button>
+        </header>
+        <div class="now-queue__list" id="nowQueueList" role="list"></div>
       </section>
     </footer>
 

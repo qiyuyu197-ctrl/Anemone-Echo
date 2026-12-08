@@ -41,6 +41,8 @@ function createWallpaperController({
   getStore,           // () => { get(key, fallback), set(key, value) }
   helperDir,          // 编译产物与日志的目录（app.getPath('userData')/tools/wallpaper）
   getUiScale = () => 100, // () => 界面缩放百分比（页面缩放 = 倍率 / 100）
+  // 壁纸只占一块屏幕：返回该屏幕的物理像素矩形（虚拟桌面坐标），没有就铺满桌面层。
+  getTargetRect = () => null,
   log = console,
 } = {}) {
   let helper = null;
@@ -81,6 +83,33 @@ function createWallpaperController({
 
   desired = enabled();
 
+  /** 主进程给的"这次壁纸占哪块屏"，做一次规范化：没有/非法就返回 null。 */
+  function readTargetRect() {
+    let rect = null;
+    try { rect = getTargetRect?.(); } catch { rect = null; }
+    if (!rect) return null;
+    const x = Math.round(Number(rect.x));
+    const y = Math.round(Number(rect.y));
+    const width = Math.round(Number(rect.width));
+    const height = Math.round(Number(rect.height));
+    if (![x, y, width, height].every((value) => Number.isFinite(value))) return null;
+    if (width <= 0 || height <= 0) return null;
+    return { x, y, width, height };
+  }
+
+  /**
+   * 换屏幕 / 改分辨率后调用：把新的目标矩形交给 helper，就地重摆窗口。
+   * 没有 helper（还没挂上）就只记下来，下次 attach 时带过去。
+   */
+  function setTargetRect() {
+    const rect = readTargetRect();
+    if (!rect || !helper || !attached) return rect;
+    try {
+      helper.stdin.write(`rect ${rect.x} ${rect.y} ${rect.width} ${rect.height}\n`);
+    } catch { /* 管道已关，等下一次重挂 */ }
+    return rect;
+  }
+
   /** 用系统自带的 csc 编译 helper（只编译一次，产物留在数据目录）。 */
   function ensureHelper() {
     if (helperPath && fs.existsSync(helperPath)) return helperPath;
@@ -115,6 +144,8 @@ function createWallpaperController({
       error: lastError,
       degraded,
       helper: Boolean(helper),
+      // 当前占的是哪块屏（物理像素）：多屏排查时一眼就能看出有没有占到别的屏幕上。
+      rect: readTargetRect(),
     };
   }
 
@@ -457,6 +488,10 @@ function createWallpaperController({
       return false;
     }
     const args = ['attach', '--hwnd', String(hwnd), '--zguard'];
+    // 多显示器：桌面层横跨所有屏幕，必须告诉 helper 只占哪一块，
+    // 否则界面会被摊成"两块屏宽"的画布，人物正好卡在接缝上。
+    const target = readTargetRect();
+    if (target) args.push('--rect', String(target.x), String(target.y), String(target.width), String(target.height));
     if (forwardMouse()) args.push('--forward-mouse');
     let child;
     try {
@@ -651,6 +686,28 @@ function createWallpaperController({
     return report();
   }
 
+  /**
+   * 重新挂一次壁纸，但不碰用户意图（不改 desired、不写 wallpaper_mode）。
+   * 换屏 / 改缩放 / 唤醒之后 WorkerW 可能已经是新的一层，旧父窗口还在但不出帧，
+   * 表现就是整片白。这里重开 helper 重新 SetParent，状态机走 attaching → on。
+   */
+  async function reattach() {
+    if (!desired) return report();
+    if (phase === 'attaching' || phase === 'detaching') return report();
+    if (!helper && !attached) return report();
+    killHelper();
+    attached = false;
+    parented = false;
+    phase = 'attaching';
+    broadcast('wallpaper:state', report());
+    try {
+      await transitionOn();
+    } catch (error) {
+      lastError = String(error?.message || error);
+    }
+    return report();
+  }
+
   function dispose() {
     stopHeartbeat();
     if (reattachTimer) {
@@ -669,6 +726,8 @@ function createWallpaperController({
     detach: () => setEnabled(false),
     setEnabled,
     setForwardMouse,
+    setTargetRect,
+    reattach,
     dispose,
     probeCursor,
     probeCover,
@@ -681,3 +740,4 @@ function createWallpaperController({
 }
 
 module.exports = { createWallpaperController };
+

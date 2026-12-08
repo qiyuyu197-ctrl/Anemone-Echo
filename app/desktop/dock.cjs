@@ -33,7 +33,10 @@ const POLL_IDLE_MS = 280;
 const DISMISS_COOLDOWN_MS = 1800;
 
 function createDockWindow({
-  app, screen, url, onAction, isDesktopCursor, getUiScale = () => 100, log = console,
+  app, screen, url, onAction, isDesktopCursor, getUiScale = () => 100,
+  // 面板贴在「壁纸那块屏」的右上角；没给就退回主显示器。
+  getArea = null,
+  log = console,
 }) {
   let win = null;
   let shown = false;
@@ -64,7 +67,7 @@ function createDockWindow({
   }
 
   function bounds(name = view) {
-    const area = screen.getPrimaryDisplay().workArea;
+    const area = (typeof getArea === 'function' ? getArea() : null) || screen.getPrimaryDisplay().workArea;
     const size = sizeFor(name);
     const height = Math.min(size.height, Math.max(320, area.height - 24));
     return {

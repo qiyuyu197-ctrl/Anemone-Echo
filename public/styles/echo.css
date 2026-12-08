@@ -243,6 +243,36 @@
   box-shadow: inset 0 0 0 1px rgba(176, 138, 85, .16);
 }
 
+/**
+ * 播放面板打开时，工具栏按钮换成「无底板」的悬浮样式。
+ *
+ * 三个等高方角按钮并排时，下沿会连成一条整整齐齐的横线，正好压在歌词上方，
+ * 看着像一条分割线。去掉底板（边框 / 渐变底色 / 投影）后这排字就只是字，
+ * 不再构成横线；按下态改用一个圆角小底衬，仍然看得出开关状态。
+ */
+body.is-lyrics-cover .stage__tools button {
+  border-color: transparent;
+  background: none;
+  box-shadow: none;
+  color: var(--echo-ink-soft);
+  text-shadow: 0 1px 12px rgba(255, 251, 244, .92), 0 0 24px rgba(255, 248, 236, .6);
+}
+body.is-lyrics-cover .stage__tools button:hover {
+  border-color: transparent;
+  background: rgba(255, 253, 248, .5);
+  border-radius: 999px;
+  box-shadow: none;
+  color: var(--echo-wine);
+}
+body.is-lyrics-cover .stage__tools button[aria-pressed="true"] {
+  border-color: transparent;
+  background: rgba(253, 246, 232, .72);
+  border-radius: 999px;
+  box-shadow: none;
+  color: var(--echo-wine);
+  text-shadow: none;
+}
+
 /* The monologue seal floats beside the character. */
 .stage__monologue {
   border-color: var(--echo-gold-line);
@@ -3018,3 +3048,550 @@ body.is-song-dragging * {
   min-height: 0;
   overflow-y: auto;
 }
+
+/* ── 角色收藏 ────────────────────────────────────────────────────────────────
+ * 列表里每个角色右上角一颗星（☆ 未收藏 / ★ 已收藏），抽屉头部的 ★ 切"只看收藏"。
+ * 星放在 .rail-item 包装层里，而不是塞进 .rail-thumb 按钮内部——按钮里再套按钮
+ * 是非法结构，键盘和读屏都会乱。 */
+.rail-item {
+  position: relative;
+  display: flex;
+  flex: 0 0 76px;
+  width: 76px;
+}
+.rail-item .rail-thumb { flex: 1 1 auto; width: 100%; }
+
+.rail-fav {
+  position: absolute;
+  top: 0;
+  right: 2px;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid rgba(116, 33, 47, .16);
+  border-radius: 50%;
+  background: rgba(253, 249, 242, .95);
+  color: rgba(116, 33, 47, .45);
+  font-size: calc(11px * var(--font-scale, 1));
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity .15s ease, color .15s ease, transform .15s ease;
+}
+/* 横排时只在悬停 / 聚焦 / 已收藏时露出星星，138 颗星全亮会把列表刷花。 */
+.rail-item:hover .rail-fav,
+.rail-item:focus-within .rail-fav,
+.rail-fav.is-on { opacity: 1; }
+.rail-fav.is-on { color: #b9811f; border-color: rgba(185, 129, 31, .55); background: #fff8e8; }
+.rail-fav:hover { transform: scale(1.12); }
+.rail-fav:focus-visible { outline: 2px solid rgba(185, 129, 31, .68); outline-offset: 1px; }
+
+/* 抽屉头部的"只看收藏"按钮：跟搜索框、计数同一行，不跟标题抢位置。
+   注意选择器要压过 .cast-drawer__meta button（那是 30×30 的圆形图标按钮样式，
+   display:grid 会把星和数字竖着叠起来）。 */
+.cast-drawer__meta .cast-drawer__fav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--echo-line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--echo-muted);
+  font-size: calc(11px * var(--font-scale, 1));
+  line-height: 1;
+  cursor: pointer;
+  transition: background .18s ease, color .18s ease, border-color .18s ease;
+}
+.cast-drawer__meta .cast-drawer__fav span { font-size: calc(12.5px * var(--font-scale, 1)); }
+.cast-drawer__meta .cast-drawer__fav em {
+  font-style: normal;
+  font-size: calc(9.5px * var(--font-scale, 1));
+  opacity: .85;
+}
+.cast-drawer__meta .cast-drawer__fav em[hidden] { display: none; }
+.cast-drawer__meta .cast-drawer__fav:hover { border-color: var(--echo-wine); color: var(--echo-wine); }
+.cast-drawer__meta .cast-drawer__fav.is-active {
+  border-color: var(--echo-wine);
+  background: var(--echo-wine);
+  color: #fffaf2;
+}
+.cast-drawer__meta .cast-drawer__fav.is-active em { color: #fffaf2; }
+
+/* 空态：列表是 flex 容器，空的 <p> 得自己撑开一行，不然会挤成一条竖条。 */
+.theatre__rail > .cast-empty {
+  flex: 1 1 auto;
+  padding: 4px 4px 6px;
+  color: var(--echo-muted);
+  font-size: calc(10px * var(--font-scale, 1));
+  line-height: 1.75;
+}
+body.is-wallpaper .theatre__rail > .cast-empty { color: #c8b398; }
+
+/* 壁纸那根竖条：星贴在每一行最右边，常态就淡淡的露着（没有 hover 提示也能发现）。 */
+body.is-wallpaper .rail-item { flex: 0 0 auto; width: 100%; }
+body.is-wallpaper .rail-item .rail-thumb { flex: 1 1 auto; }
+body.is-wallpaper .rail-fav {
+  top: 50%;
+  right: 0;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 18px;
+  border-color: transparent;
+  background: transparent;
+  color: rgba(243, 232, 214, .5);
+  font-size: calc(10px * var(--font-scale, 1));
+  opacity: .6;
+}
+body.is-wallpaper .rail-item:hover .rail-fav,
+body.is-wallpaper .rail-item:focus-within .rail-fav { opacity: 1; color: #f6d995; }
+body.is-wallpaper .rail-fav.is-on {
+  opacity: 1;
+  color: #f0c46a;
+  border-color: transparent;
+  background: transparent;
+}
+body.is-wallpaper .rail-fav:hover { transform: translateY(-50%) scale(1.15); }
+/* 名字别跑到星下面。 */
+body.is-wallpaper .rail-thumb span { padding-right: 18px; }
+
+body.is-wallpaper .cast-drawer__meta .cast-drawer__fav {
+  width: auto;
+  height: 22px;
+  padding: 0 6px;
+  border-color: rgba(255, 246, 232, .28);
+  color: #f2e3c9;
+  font-size: calc(10px * var(--font-scale, 1));
+}
+body.is-wallpaper .cast-drawer__meta .cast-drawer__fav:hover {
+  border-color: rgba(255, 246, 232, .58);
+  background: rgba(255, 246, 232, .12);
+}
+body.is-wallpaper .cast-drawer__meta .cast-drawer__fav.is-active {
+  border-color: rgba(240, 196, 106, .72);
+  background: rgba(240, 196, 106, .2);
+  color: #f6d995;
+}
+
+/* ── 歌单混排：本地曲目行 ────────────────────────────────────────────────────
+ * 自建歌单里可以同时收角色曲和本机导入的音频。本地行沿用 .song-card 的排版，
+ * 只换封面形状与一个很小的来源标记，避免和角色曲混在一起分不出来。 */
+.song-card--local .song-card__cover {
+  border-radius: 8px;
+  background: rgba(255, 252, 246, .7);
+}
+.song-card--local .song-card__cover img { object-fit: contain; padding: 6px; filter: brightness(.42) sepia(.18); }
+.song-card--local .song-card__info span { letter-spacing: .02em; }
+.song-card--local.is-selected {
+  border-color: rgba(118, 43, 57, .22);
+  background: linear-gradient(90deg, rgba(118, 43, 57, .07), rgba(118, 43, 57, .01));
+}
+
+/* 本地曲目面板里的"＋ 歌单"按钮：跟"设为开场曲"排在一起，别把行撑开。 */
+.local-track__acts [data-local-action="add"] { white-space: nowrap; }
+body.is-wallpaper .song-card--local .song-card__cover img { filter: brightness(1.4) saturate(.5); }
+
+/* 空歌单的引导块：一句话 + 一个能直接点的按钮，别只留一行灰字。 */
+.missing-empty--action { display: grid; gap: 10px; justify-items: center; padding: 34px 20px; }
+.missing-empty__btn { margin-top: 4px; min-height: 30px; }
+
+/* ── 正在播放列表（播放条右上角那颗队列按钮） ─────────────────────────────
+ * 面板贴在播放条上方，列出这一轮真正在播的队列：自建歌单（含本地曲目）、
+ * 本地曲目、在线曲目或整个曲库；点哪条就从哪条开始播。 */
+.now-queue {
+  position: fixed;
+  right: max(24px, calc(50vw - 380px));
+  bottom: 118px;
+  z-index: 62;
+  width: min(360px, calc(100vw - 48px));
+  max-height: min(52vh, 430px);
+  display: flex;
+  flex-direction: column;
+  padding: 10px 12px 8px;
+  border: 1px solid rgba(176, 138, 85, .34);
+  border-radius: 14px;
+  background: linear-gradient(168deg, rgba(253, 249, 242, .98), rgba(244, 235, 222, .98));
+  box-shadow: 0 22px 54px rgba(30, 18, 14, .26);
+  animation: nowQueueIn .22s var(--echo-ease, ease);
+}
+.now-queue[hidden] { display: none; }
+@keyframes nowQueueIn { from { opacity: 0; translate: 0 8px; } to { opacity: 1; translate: 0 0; } }
+
+.now-queue__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 0 0 8px;
+  border-bottom: 1px solid var(--echo-line);
+}
+.now-queue__title {
+  font-size: calc(12px * var(--font-scale, 1));
+  letter-spacing: .1em;
+  color: var(--echo-ink, #3f2b23);
+}
+.now-queue__source {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-style: normal;
+  font-size: calc(10px * var(--font-scale, 1));
+  color: var(--echo-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.now-queue__close {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid var(--echo-line);
+  color: var(--echo-wine);
+  font-size: calc(14px * var(--font-scale, 1));
+  line-height: 1;
+  cursor: pointer;
+}
+.now-queue__close:hover { background: var(--echo-wine); color: #fffaf2; border-color: var(--echo-wine); }
+
+.now-queue__list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 0 2px;
+  scrollbar-width: thin;
+}
+.now-queue__row {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  text-align: left;
+  cursor: pointer;
+  color: var(--echo-ink, #3f2b23);
+  transition: background .15s ease, border-color .15s ease, color .15s ease;
+}
+.now-queue__row:hover,
+.now-queue__row:focus-visible { background: rgba(255, 252, 246, .9); border-color: rgba(176, 138, 85, .34); }
+.now-queue__row.is-active {
+  background: rgba(118, 43, 57, .08);
+  border-color: rgba(118, 43, 57, .2);
+  color: var(--echo-wine);
+}
+.now-queue__index {
+  font-family: var(--display);
+  font-size: calc(11px * var(--font-scale, 1));
+  letter-spacing: .08em;
+  color: var(--echo-muted);
+}
+.now-queue__row.is-active .now-queue__index { color: var(--echo-wine); }
+.now-queue__copy { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.now-queue__copy strong {
+  font-size: calc(12.5px * var(--font-scale, 1));
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.now-queue__copy small {
+  font-size: calc(9.5px * var(--font-scale, 1));
+  color: var(--echo-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.now-queue__time {
+  font-size: calc(9.5px * var(--font-scale, 1));
+  color: var(--echo-muted);
+  letter-spacing: .03em;
+}
+.now-queue__empty {
+  padding: 18px 8px;
+  text-align: center;
+  font-size: calc(10.5px * var(--font-scale, 1));
+  color: var(--echo-muted);
+}
+
+/* 播放条上的队列按钮：和歌词按钮同一套尺寸，只是换成线性图标。 */
+.playerbar__mode svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  color: rgba(79, 56, 45, .62);
+}
+.playerbar__mode.is-on svg { color: var(--echo-wine); }
+
+@media (max-width: 900px) {
+  .now-queue { right: 12px; left: 12px; width: auto; bottom: 104px; }
+}
+
+/* ═══════════════════════ 封面播放模式 ═══════════════════════
+ *
+ * 和 lucky-koi 主页同一种读法：左边一张大封面 + 曲名，右边是铺满高度的滚动歌词。
+ * 这是「舞台」的另一种排版，不是新页面；打开时立绘会收起（见 app.js 的
+ * applyStageLayout：is-cover-only 会连立绘一起隐藏），所以整块舞台都让给封面与歌词。
+ *
+ * 由 body.is-lyrics-cover 控制。
+ */
+.cover-mode {
+  position: absolute;
+  z-index: 6;
+  left: clamp(28px, 4vw, 72px);
+  right: clamp(28px, 4vw, 72px);
+  top: calc(var(--topbar) + 26px);
+  bottom: calc(var(--dock) + 20px);
+  /* 左封面 / 右歌词两栏。封面列固定宽度，歌词吃掉剩下的全部。 */
+  display: grid;
+  grid-template-columns: minmax(220px, 320px) minmax(0, 1fr);
+  align-items: center;
+  /* 两栏之间的留白放宽一点，歌词整体就往右压，不再挤在封面边上 */
+  column-gap: clamp(56px, 9vw, 180px);
+  padding: 0;
+  pointer-events: none;
+}
+.cover-mode[hidden] { display: none; }
+
+/* ── 左栏：封面 + 曲名 ── */
+.cover-mode__art {
+  display: grid;
+  justify-items: start;
+  align-content: center;
+  row-gap: 14px;
+  pointer-events: auto;
+  text-align: left;
+  min-width: 0;
+}
+.cover-mode__disc {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 1;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: linear-gradient(150deg, rgba(38, 28, 26, .92), rgba(74, 56, 48, .86));
+  box-shadow:
+    0 24px 60px rgba(40, 26, 22, .42),
+    inset 0 0 0 1px rgba(255, 246, 232, .14);
+}
+.cover-mode__disc img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.cover-mode__disc img:not([src]), .cover-mode__disc img[src=""] { display: none; }
+.cover-mode__note {
+  position: absolute;
+  font-size: calc(44px * var(--font-scale, 1));
+  color: rgba(255, 249, 240, .7);
+  text-shadow: 0 0 20px rgba(0, 0, 0, .4);
+}
+.cover-mode__disc img:not([src]) ~ .cover-mode__note,
+.cover-mode__disc img[src=""] ~ .cover-mode__note { display: block; }
+
+.cover-mode__title {
+  max-width: 100%;
+  font-size: calc(clamp(21px, 2vw, 32px) * var(--font-scale, 1));
+  font-weight: 700;
+  line-height: 1.22;
+  letter-spacing: .01em;
+  color: var(--echo-ink);
+  text-shadow: 0 2px 22px rgba(255, 251, 244, .9), 0 0 40px rgba(255, 248, 236, .6);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.cover-mode__meta {
+  max-width: 100%;
+  font-size: calc(11.5px * var(--font-scale, 1));
+  letter-spacing: .06em;
+  color: var(--echo-muted);
+  text-shadow: 0 1px 14px rgba(255, 251, 244, .86);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── 右栏：铺满高度的滚动歌词 ── */
+.cover-mode__lyrics {
+  position: relative;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  pointer-events: auto;
+  /* 歌词块靠右站：左边界对齐到舞台偏右的位置，右边界贴住右侧留白。
+     以前它紧挨着封面，整页重心全压在左边。
+     宽度收窄到 46vw：块本身贴着右边，字才不会横跨整个舞台中部。 */
+  margin-left: auto;
+  width: min(720px, 46vw);
+  max-width: none;
+  padding-right: clamp(0px, 2vw, 48px);
+}
+.cover-mode__lyrics::before {
+  content: "";
+  position: absolute;
+  inset: -4% -6%;
+  z-index: -1;
+  border-radius: 22px;
+  background: radial-gradient(64% 70% at 50% 50%, rgba(255, 251, 245, .82), rgba(255, 251, 245, .42) 55%, rgba(255, 251, 245, 0) 80%);
+  pointer-events: none;
+}
+
+.cover-mode__scroll {
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+  padding: 0 10px;
+  text-align: left;
+}
+.cover-mode .lyric-line,
+.cover-mode .lyric-line.is-active {
+  text-align: left;
+  font-size: calc(clamp(17px, 1.62vw, 26px) * var(--font-scale, 1));
+  font-weight: 600;
+  line-height: 1.55;
+  padding: 7px 4px;
+}
+.cover-mode .lyric-line.is-active {
+  background: none;
+  box-shadow: inset 3px 0 0 var(--echo-wine);
+  padding-left: 14px;
+}
+.cover-mode .lyric-line__trans {
+  font-size: .62em;
+  font-weight: 400;
+}
+
+/* 播放面板开着时右侧那列歌词不出现（内容已经搬到面板里） */
+body.is-lyrics-cover .stage-lyrics { display: none; }
+body.is-lyrics-cover .stage__intro { display: none; }
+
+/**
+ * 字幕模式 + 播放面板：三段式构图 —— 左封面 / 正中字幕 / 右立绘。
+ *
+ * 封面沿用滚动歌词模式那一栏（同样宽度、同样左边距、同样垂直居中）；
+ * 面板自己的滚动歌词在这里**收起来**，因为字幕模式要的是"一次一句"，
+ * 正中间放的是 .cinema-caption 那行字幕（见下面的居中规则），
+ * 立绘再往右让开（app.js 的 applyStagePan 里有额外的右移量）。
+ */
+body.is-cover-with-cinema .cover-mode {
+  grid-template-columns: minmax(200px, 320px) minmax(0, 1fr);
+  column-gap: clamp(24px, 3vw, 56px);
+  right: clamp(30%, 32vw, 38%);
+}
+/* 面板里的滚动歌词不出现：字幕模式下用底部那行字幕代替 */
+body.is-cover-with-cinema .cover-mode__lyrics { display: none; }
+
+/* 字幕模式 + 面板：字幕挪到画面正中间，而不是底部 */
+body.is-cover-with-cinema .cinema-caption {
+  bottom: auto;
+  top: 50%;
+  translate: -50% -50%;
+  /* 夹在封面与立绘之间，窄一点才不会压到两边 */
+  width: min(52%, 720px);
+  text-align: center;
+}
+
+/* 窄屏 / 竖屏：改成上下排，封面缩小 */
+@media (max-width: 980px) {
+  .cover-mode {
+    left: 14px; right: 14px;
+    top: calc(var(--topbar) + 16px);
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    row-gap: 12px;
+    align-items: stretch;
+  }
+  .cover-mode__art { grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: 14px; }
+  .cover-mode__disc { width: clamp(96px, 24vw, 132px); }
+  .cover-mode__title { font-size: calc(clamp(16px, 4.4vw, 22px) * var(--font-scale, 1)); }
+}
+
+/* 字幕模式原本还有一套「左圆圈封面 / 右立绘」的卡片（.cinema-cover），
+ * 和播放面板重复，已经整体撤掉：现在两种歌词显示方式都用同一个
+ * 「方形封面 + 右侧滚动歌词」的面板（.cover-mode）。 */
+
+/* 关掉立绘：只剩封面 + 字幕。用 visibility 而不是纯 opacity，
+   这样画布不再参与合成（省一份开销），恢复时也不会出现中间帧。 */
+body.is-stage-no-live2d .stage__live2d {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity .3s var(--ease), visibility 0s linear .3s;
+}
+body.is-stage-no-live2d .stage__loading { display: none; }
+
+/* 舞台工具栏上「播放面板」按钮的图标。
+ *
+ * 造型取自用户给的参考图：四条边都在中间断开，只剩四个角标（⌜ ⌝ ⌞ ⌟）组成的方框，
+ * 读起来像"取景框 / 沉浸切换"，而不是一个实心方块。
+ * 用 8 条渐变色块拼出四个角：每个角由一横一竖两条短线组成，
+ * 比用伪元素更稳（一个元素只能挂 before/after 两个，凑不出四个角）。 */
+.stage-cover-glyph {
+  width: 13px;
+  height: 13px;
+  display: block;
+  flex: 0 0 auto;
+  background-repeat: no-repeat;
+  background-image:
+    /* 左上角 */
+    linear-gradient(currentColor, currentColor),
+    linear-gradient(currentColor, currentColor),
+    /* 右上角 */
+    linear-gradient(currentColor, currentColor),
+    linear-gradient(currentColor, currentColor),
+    /* 左下角 */
+    linear-gradient(currentColor, currentColor),
+    linear-gradient(currentColor, currentColor),
+    /* 右下角 */
+    linear-gradient(currentColor, currentColor),
+    linear-gradient(currentColor, currentColor);
+  background-position:
+    left top, left top,
+    right top, right top,
+    left bottom, left bottom,
+    right bottom, right bottom;
+  background-size:
+    4.6px 1.4px, 1.4px 4.6px,
+    4.6px 1.4px, 1.4px 4.6px,
+    4.6px 1.4px, 1.4px 4.6px,
+    4.6px 1.4px, 1.4px 4.6px;
+}
+
+/* 「立绘」开关按钮上的小人图标 */
+.stage-figure-glyph {
+  width: 13px; height: 13px; display: block; position: relative;
+}
+.stage-figure-glyph::before {
+  content: ""; position: absolute; left: 50%; top: 0;
+  width: 4.5px; height: 4.5px; margin-left: -2.25px;
+  border: 1.4px solid currentColor; border-radius: 50%;
+}
+.stage-figure-glyph::after {
+  content: ""; position: absolute; left: 50%; bottom: 0;
+  width: 9px; height: 6px; margin-left: -4.5px;
+  border: 1.4px solid currentColor; border-bottom: 0;
+  border-radius: 5px 5px 0 0;
+}
+#btnStageLive2d.is-off { opacity: .52; }
+#btnStageLive2d.is-off .stage-figure-glyph { opacity: .6; }
