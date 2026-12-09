@@ -59,7 +59,7 @@ closeSync(fd);
 
 const appVersion = versionArg || (String(payloadZip).match(/(\d+\.\d+\.\d+)/) || [])[1] || '';
 const readme = [
-  `Anemone Echo ${appVersion} · 银莲花回响`,
+  `Anemone Echo ${appVersion} · 银莲花回旋`,
   '',
   '安装方法',
   '  1. 把全部文件（Anemone-Echo-Setup.exe + payload.001…）放在同一个文件夹里；',
