@@ -864,9 +864,15 @@ export class Live2DActor {
       // The game happily crops the top of her hair on a tall phone screen. On a
       // landscape window that would hide her face behind the header, so only the
       // minimum nudge needed to keep her silhouette in frame is applied.
+      //
+      // 但这个修正只在「模型整体装得进视口」时才有意义。壁纸满幅会把 scale
+      // 放大到铺满整屏，renderedHeight 远超视口高度 —— 这时无论 focus.y 取什么值
+      // 头顶都会出界，于是每一次都被推回同一个 positionY，拖动就变成"只能左右、
+      // 上下完全不动"。所以模型本身比视口高时跳过这层修正，让 focus.y 说了算。
       const naturalTop = positionY + rotatedOffsetY - renderedHeight * 0.5;
       const safeTop = height * 0.012;
-      if (naturalTop < safeTop) positionY += safeTop - naturalTop;
+      const canFitVertically = renderedHeight <= height;
+      if (canFitVertically && naturalTop < safeTop) positionY += safeTop - naturalTop;
       this.model.position.set(positionX, positionY);
       centerX = positionX + rotatedOffsetX;
       centerY = positionY + rotatedOffsetY;

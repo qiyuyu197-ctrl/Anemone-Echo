@@ -5610,8 +5610,19 @@ function applyWallpaperFps() {
   stageActor.applyIdleFps?.(performance.now());
 }
 
+/**
+ * 壁纸里要不要显示歌词。
+ *
+ * 默认**显示**。这一项最早默认隐藏（怕歌词挡桌面），但歌词本来就是壁纸模式
+ * 的核心内容，用户装它就是想在桌面看词；默认藏起来只会让人以为是坏了。
+ * 想藏的话右上角面板有开关，也可以写成 true 显式关掉。
+ *
+ * 注意：这里只认明确写过的 false/true。读不到（null）走默认值 true——
+ * 判断写成 `!== false` 而不是 `=== true`，就是为了让"没设置过"等于显示。
+ */
 function wallpaperHideLyrics() {
-  return Storage.read('wallpaperHideLyrics', true) !== false;
+  const stored = Storage.read('wallpaperHideLyrics', false);
+  return stored === true;
 }
 
 function applyWallpaperLyrics() {
@@ -6042,6 +6053,24 @@ function bindWallpaperControls() {
       state.uiScaleMode = normalizeUiScaleMode(Storage.read('uiScaleMode', state.uiScaleMode));
       state.uiScalePercent = normalizeUiScalePercent(Storage.read('uiScale', state.uiScalePercent));
       syncUiScaleUi();
+    } else if (key === 'coverMode' || key === 'stageNoLive2d') {
+      /**
+       * 播放面板 / 立绘开关。
+       *
+       * 这两项（以及下面的自定义背景）是后来加的，但独立设置窗口改动时只会写
+       * localStorage —— 那边没有 apply 回调，主窗口收不到「应用」指令。
+       * 结果是设置里点了没反应，只有重启才生效。这里按存储值重排一次版式。
+       */
+      applyStageLayout();
+    } else if (key === 'customBackdropActive' || key === 'customBackdropImports') {
+      // 换了背景图 / 导入或删除了一张：重画背景层并重排轮播序列。
+      void applyBackdrop({ instant: true });
+      refreshBackdropSettings();
+      applyBackdropSlideshow();
+    } else if (key === 'customBackdropClarity') {
+      void applyBackdrop({ instant: true });
+    } else if (key === 'customBackdropSlideshow' || key === 'customBackdropInterval') {
+      applyBackdropSlideshow();
     }
   });
   // The dock window reads these snapshots and plays songs through the main

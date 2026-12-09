@@ -410,7 +410,9 @@ function readValues() {
     characterMusicBound: readBoolean('characterMusicBound', true),
     presentationStop: readPresentationStop(),
     playbackFade: readBoolean('playbackFade', true),
-    wallpaperHideLyrics: readBoolean('wallpaperHideLyrics', true),
+    // 壁纸歌词默认显示（和 app.js 的 wallpaperHideLyrics() 保持一致）：
+    // 这项是"隐藏歌词"的开关，没设置过时应该是关着的。
+    wallpaperHideLyrics: readBoolean('wallpaperHideLyrics', false),
     wallpaperFullBleed: readBoolean('wallpaperFullBleed', true),
     fontScale: normalizeFontScale(Storage.read('fontScale', 100)),
     scale: Math.max(62, Math.min(180, Number(Storage.read('scale', 100)) || 100)),

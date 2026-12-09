@@ -366,7 +366,9 @@ body.is-lyrics-cover .stage__tools button[aria-pressed="true"] {
   border-radius: 6px;
   transform: none;
   text-wrap: pretty;
-  text-shadow: 0 1px 10px rgba(255, 250, 242, .9), 0 0 22px rgba(255, 250, 242, .55);
+  /* 以前这里挂了两层白色光晕（10px + 22px），字看起来是浮在一团白雾里。
+     去掉之后字形边缘干净，靠 .stage-lyrics::before 那层整列纸面保证可读性。 */
+  text-shadow: none;
   transition: color .25s, opacity .25s, background .25s, box-shadow .25s;
 }
 .lyric-line { color: #40302a; opacity: .62; }
@@ -3485,6 +3487,19 @@ body.is-wallpaper .song-card--local .song-card__cover img { filter: brightness(1
 /* 播放面板开着时右侧那列歌词不出现（内容已经搬到面板里） */
 body.is-lyrics-cover .stage-lyrics { display: none; }
 body.is-lyrics-cover .stage__intro { display: none; }
+/**
+ * 壁纸模式的例外，只给「滚动歌词 + 播放面板」这一档。
+ *
+ * 播放面板把歌词搬进面板右栏了，窗口里收掉右侧那列是对的；但壁纸铺在桌面上时
+ * 用户要的就是"她 + 歌词"，所以壁纸下让面板和滚动歌词并存。
+ *
+ * 字幕模式**不给**例外：那一档的歌词归正中间那行字幕，滚动歌词必须让开。
+ * 用 :not(.is-lyrics-cinema) 把字幕档排除掉，否则「字幕 + 面板」会同时出现
+ * 滚动歌词和字幕，桌面上两份歌词叠在一起。
+ */
+body.is-lyrics-cover.is-wallpaper:not(.is-lyrics-cinema) .stage-lyrics {
+  display: flex;
+}
 
 /**
  * 字幕模式 + 播放面板：三段式构图 —— 左封面 / 正中字幕 / 右立绘。
